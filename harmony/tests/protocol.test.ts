@@ -1,0 +1,624 @@
+// PhoneBridge 鸿蒙端协议与纯逻辑单元测试。
+// 由 tests/run-tests.mjs 把 entry/src/main/ets 下的纯逻辑 .ets 复制成 .ts 后，用 Node 24 原生 TS 支持运行。
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { test } from 'node:test';
+
+import { ProtocolError } from '../entry/src/main/ets/phonebridge/protocol/ProtocolError';
+import { VirtualPath } from '../entry/src/main/ets/phonebridge/protocol/VirtualPath';
+import { RangeKind, parseRange } from '../entry/src/main/ets/phonebridge/protocol/HttpRange';
+import { encodeUtf8, decodeUtf8, containsNul, toHex } from '../entry/src/main/ets/phonebridge/protocol/Utf8';
+import { sha256 } from '../entry/src/main/ets/phonebridge/protocol/Sha256';
+import { FsNode, RootFs, ServedRoot } from '../entry/src/main/ets/phonebridge/protocol/Types';
+import { entryJson, infoJson, rootInfoJson } from '../entry/src/main/ets/phonebridge/protocol/Dtos';
+import { discoveryReplyJson, DISCOVERY_PROBE } from '../entry/src/main/ets/phonebridge/protocol/DiscoveryProtocol';
+import { encodeAdvert, gattInfoJson } from '../entry/src/main/ets/phonebridge/protocol/BleRendezvous';
+import { parseRequestHead } from '../entry/src/main/ets/phonebridge/protocol/HttpParse';
+import { ProtocolRouter, jsonErrorResponse } from '../entry/src/main/ets/phonebridge/protocol/ProtocolRouter';
+import { LinkStatus, ComponentState, P2pPhase, RootBadge } from '../entry/src/main/ets/phonebridge/service/LinkStatus';
+import { buildHomeModel, ServicePhase } from '../entry/src/main/ets/phonebridge/model/HomeModel';
+import { dedupeFileName, sanitizeFileName, splitExtension } from '../entry/src/main/ets/phonebridge/storage/FileNaming';
+
+// ---------------------------------------------------------------------------
+// 内存目录树：实现 RootFs，行为与 HarmonyRootFs 一致
+// ---------------------------------------------------------------------------
+
+interface FakeEntry {
+  node: FsNode;
+  children: FakeEntry[];
+}
+
+function makeTree(): Map<string, FakeEntry> {
+  const now = 1765780000000;
+  const mk = (name: string, isDir: boolean, size: number, mime: string, kids: FakeEntry[] = [], mtime: number | null = now): FakeEntry => {
+    const e: FakeEntry = { node: new FsNode(name, name, isDir, isDir ? 0 : size, mtime, mime), children: kids };
+    return e;
+  };
+  const readme = mk('readme.md', false, 20, 'text/markdown');
+  const notes = mk('notes.txt', false, 5, 'text/plain');
+  const bin = mk('blob.bin', false, 10, 'application/octet-stream');
+  const empty = mk('empty.txt', false, 0, 'text/plain', [], null);
+  const noMime = mk('noext', false, 3, '');
+  const nul = mk('nul.bin', false, 4, 'text/plain');
+  const big = mk('big.txt', false, 1048577, 'text/plain');
+  const sub = mk('Sub', true, 0, 'inode/directory', [mk('a.txt', false, 1, 'text/plain'), mk('inner.md', false, 2, 'text/markdown')]);
+  const subLower = mk('alpha', true, 0, 'inode/directory', [mk('x.log', false, 2, 'text/plain')]);
+  const camera = mk('Camera', true, 0, 'inode/directory', [mk('IMG_0001.jpg', false, 12, 'image/jpeg')]);
+
+  const blobContent = new Map<string, Uint8Array>();
+  blobContent.set('/files/blob.bin', encodeUtf8('0123456789'));
+  blobContent.set('/files/readme.md', encodeUtf8('hello # PhoneBridge!'));
+  blobContent.set('/files/notes.txt', encodeUtf8('hello'));
+  blobContent.set('/files/nul.bin', new Uint8Array([0x61, 0x00, 0x62, 0x63]));
+  blobContent.set('/files/noext', encodeUtf8('xyz'));
+  blobContent.set('/files/Sub/a.txt', encodeUtf8('a'));
+  blobContent.set('/files/Sub/inner.md', encodeUtf8('hi'));
+  blobContent.set('/camera/IMG_0001.jpg', encodeUtf8('0123456789ab'));
+
+  const rootFiles = mk('files', true, 0, 'inode/directory', [bin, sub, notes, readme, subLower, empty, noMime, nul, big]);
+  const rootCamera = mk('camera', true, 0, 'inode/directory', [camera]);
+  const rootMap = new Map<string, FakeEntry>();
+  rootMap.set('/files', rootFiles);
+  rootMap.set('/camera', rootCamera);
+  // blobContent map 通过闭包传给 FakeRootFs
+  (rootMap as unknown as { blobContent: Map<string, Uint8Array> }).blobContent = blobContent;
+  (rootMap as unknown as { bigNode: FsNode }).bigNode = big.node;
+  return rootMap;
+}
+
+class FakeRootFs implements RootFs {
+  private root: FakeEntry;
+  private base: string;
+  private blobs: Map<string, Uint8Array>;
+  private bigNode: FsNode;
+
+  constructor(root: FakeEntry, base: string, blobs: Map<string, Uint8Array>, bigNode: FsNode) {
+    this.root = root;
+    this.base = base;
+    this.blobs = blobs;
+    this.bigNode = bigNode;
+  }
+
+  rootNode(): FsNode {
+    return new FsNode(this.base, this.root.node.name, true, 0, this.root.node.mtimeMs, 'inode/directory');
+  }
+
+  children(dir: FsNode): FsNode[] {
+    const entry = this.find(this.root, dir.locator);
+    if (entry === null) {
+      return [];
+    }
+    return entry.children.map((c: FakeEntry) => new FsNode(this.join(dir.locator, c.node.name), c.node.name, c.node.isDir, c.node.size, c.node.mtimeMs, c.node.mime));
+  }
+
+  resolve(relative: string[]): FsNode | null {
+    let cur: FakeEntry | null = this.root;
+    let path = this.base;
+    for (const seg of relative) {
+      if (cur === null || !cur.node.isDir) {
+        return null;
+      }
+      const next = cur.children.find((c: FakeEntry) => c.node.name === seg) ?? null;
+      if (next === null) {
+        return null;
+      }
+      cur = next;
+      path = this.join(path, seg);
+    }
+    if (cur === null) {
+      return null;
+    }
+    return new FsNode(path, cur.node.name, cur.node.isDir, cur.node.size, cur.node.mtimeMs, cur.node.mime);
+  }
+
+  readRange(node: FsNode, offset: number, maxBytes: number): Uint8Array {
+    if (node.locator === this.bigNode.name || node.size > 1048576) {
+      // big.txt：返回 offset 起全 0 的 maxBytes 字节（不真正分配大数组）
+      return new Uint8Array(Math.min(maxBytes, Math.max(0, 1048577 - offset)));
+    }
+    const data = this.blobs.get(node.locator);
+    if (data === undefined) {
+      return new Uint8Array(0);
+    }
+    return data.slice(offset, Math.min(data.length, offset + maxBytes));
+  }
+
+  private join(a: string, b: string): string {
+    return a + '/' + b;
+  }
+
+  private find(entry: FakeEntry, locator: string): FakeEntry | null {
+    const prefix = this.base;
+    if (locator === prefix) {
+      return entry;
+    }
+    if (!locator.startsWith(prefix + '/')) {
+      return null;
+    }
+    const rel = locator.substring(prefix.length + 1).split('/');
+    let cur: FakeEntry = entry;
+    for (const seg of rel) {
+      const next = cur.children.find((c: FakeEntry) => c.node.name === seg);
+      if (next === undefined) {
+        return null;
+      }
+      cur = next;
+    }
+    return cur;
+  }
+}
+
+function makeRouter(): ProtocolRouter {
+  const tree = makeTree();
+  const blobs = (tree as unknown as { blobContent: Map<string, Uint8Array> }).blobContent;
+  const bigNode = (tree as unknown as { bigNode: FsNode }).bigNode;
+  const filesRoot = tree.get('/files') as FakeEntry;
+  const cameraRoot = tree.get('/camera') as FakeEntry;
+  const roots: ServedRoot[] = [
+    new ServedRoot('files', 'Download', new FakeRootFs(filesRoot, '/files', blobs, bigNode)),
+    new ServedRoot('camera', 'Camera', new FakeRootFs(cameraRoot, '/camera', blobs, bigNode))
+  ];
+  return new ProtocolRouter(roots, 'tok123', 'harmony-test', 'Test Phone', 'harmony');
+}
+
+const TOKEN = 'tok123';
+
+function get(router: ProtocolRouter, target: string, headers: Record<string, string> | null = null) {
+  const h: Record<string, string> = { authorization: 'Bearer ' + TOKEN };
+  if (headers !== null) {
+    for (const k of Object.keys(headers)) {
+      h[k] = headers[k];
+    }
+  }
+  let head = 'GET ' + target + ' HTTP/1.1\r\n';
+  for (const k of Object.keys(h)) {
+    head += k + ': ' + h[k] + '\r\n';
+  }
+  return router.handle(parseRequestHead(head));
+}
+
+function method(router: ProtocolRouter, m: string, target: string) {
+  return router.handle(parseRequestHead(m + ' ' + target + ' HTTP/1.1\r\nauthorization: Bearer ' + TOKEN + '\r\n'));
+}
+
+function bodyText(body: Uint8Array | null): string {
+  return body === null ? '' : decodeUtf8(body);
+}
+
+function parseBody(body: Uint8Array | null): any {
+  return JSON.parse(bodyText(body));
+}
+
+function expectProtocolError(fn: () => unknown, status: number, code: string): void {
+  let caught: unknown = null;
+  try {
+    fn();
+  } catch (e) {
+    caught = e;
+  }
+  assert.ok(caught instanceof ProtocolError, 'expected ProtocolError, got ' + String(caught));
+  const pe = caught as ProtocolError;
+  assert.equal(pe.status, status);
+  assert.equal(pe.code, code);
+}
+
+// ---------------------------------------------------------------------------
+// VirtualPath
+// ---------------------------------------------------------------------------
+
+test('VirtualPath: root, segments and join', () => {
+  assert.deepEqual(VirtualPath.parse('/'), []);
+  assert.equal(VirtualPath.join([]), '/');
+  assert.deepEqual(VirtualPath.parse('/files/Download/a.pdf'), ['files', 'Download', 'a.pdf']);
+  assert.equal(VirtualPath.join(['files', 'Download', 'a.pdf']), '/files/Download/a.pdf');
+});
+
+test('VirtualPath: rejects missing/relative/illegal segments', () => {
+  expectProtocolError(() => VirtualPath.parse(undefined), 400, 'bad_request');
+  expectProtocolError(() => VirtualPath.parse('files/x'), 400, 'invalid_path');
+  expectProtocolError(() => VirtualPath.parse('/a/../b'), 400, 'invalid_path');
+  expectProtocolError(() => VirtualPath.parse('/a//b'), 400, 'invalid_path');
+  expectProtocolError(() => VirtualPath.parse('/a/'), 400, 'invalid_path');
+  expectProtocolError(() => VirtualPath.parse('/a/./b'), 400, 'invalid_path');
+  expectProtocolError(() => VirtualPath.parse('/a\\b'), 400, 'invalid_path');
+  expectProtocolError(() => VirtualPath.parse('/a\u0000b'), 400, 'invalid_path');
+});
+
+// ---------------------------------------------------------------------------
+// HttpRange
+// ---------------------------------------------------------------------------
+
+test('HttpRange: absent/unsupported header means full content', () => {
+  assert.equal(parseRange(null, 10).kind, RangeKind.Full);
+  assert.equal(parseRange(undefined, 10).kind, RangeKind.Full);
+  assert.equal(parseRange('   ', 10).kind, RangeKind.Full);
+  assert.equal(parseRange('items=0-3', 10).kind, RangeKind.Full);
+  assert.equal(parseRange('bytes=-', 10).kind, RangeKind.Full);
+});
+
+test('HttpRange: partial forms', () => {
+  assert.deepEqual(parseRange('bytes=0-3', 10), { kind: RangeKind.Partial, start: 0, endInclusive: 3 });
+  assert.deepEqual(parseRange('bytes=5-', 10), { kind: RangeKind.Partial, start: 5, endInclusive: 9 });
+  assert.deepEqual(parseRange('bytes=-3', 10), { kind: RangeKind.Partial, start: 7, endInclusive: 9 });
+  assert.deepEqual(parseRange('bytes=-100', 10), { kind: RangeKind.Partial, start: 0, endInclusive: 9 });
+  assert.deepEqual(parseRange('bytes=0-100', 10), { kind: RangeKind.Partial, start: 0, endInclusive: 9 });
+  assert.deepEqual(parseRange('bytes=0-0', 1), { kind: RangeKind.Partial, start: 0, endInclusive: 0 });
+});
+
+test('HttpRange: unsatisfiable', () => {
+  assert.equal(parseRange('bytes=10-', 10).kind, RangeKind.Unsatisfiable);
+  assert.equal(parseRange('bytes=0-', 0).kind, RangeKind.Unsatisfiable);
+  assert.equal(parseRange('bytes=5-2', 10).kind, RangeKind.Unsatisfiable);
+});
+
+// ---------------------------------------------------------------------------
+// UTF-8 / SHA-256
+// ---------------------------------------------------------------------------
+
+test('UTF-8: encode/decode round trip, surrogates and replacement', () => {
+  const s = '你好 PhoneBridge 😀 é';
+  const bytes = encodeUtf8(s);
+  assert.equal(decodeUtf8(bytes), s);
+  assert.equal(containsNul(bytes), false);
+  assert.equal(containsNul(new Uint8Array([0x61, 0x00])), true);
+  // 非法 UTF-8：单独的 0xFF 与截断的三字节序列都替换为 U+FFFD
+  assert.equal(decodeUtf8(new Uint8Array([0xFF])), '\uFFFD');
+  assert.equal(decodeUtf8(new Uint8Array([0xE4, 0xBD])), '\uFFFD\uFFFD');
+  // 与 Node 标准解码一致
+  const weird = new Uint8Array([0x61, 0xC3, 0x28, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80, 0xED, 0xA0, 0x80]);
+  assert.equal(decodeUtf8(weird), new TextDecoder('utf-8').decode(weird));
+});
+
+test('SHA-256 matches node:crypto for known vectors', () => {
+  const vectors = ['', 'abc', 'android-c4564091dfcc', 'harmony-abcdef123456', 'x'.repeat(1000)];
+  for (const v of vectors) {
+    const mine = toHex(sha256(encodeUtf8(v)));
+    const ref = createHash('sha256').update(v, 'utf8').digest('hex');
+    assert.equal(mine, ref, 'sha256 mismatch for ' + v.length + ' chars');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// DTO / discovery / BLE rendezvous
+// ---------------------------------------------------------------------------
+
+test('entryJson shapes follow protocol and omit unknown fields', () => {
+  const file = new FsNode('x', 'a.txt', false, 12, 111, 'text/plain');
+  assert.equal(JSON.stringify(entryJson('/files/a.txt', 'a.txt', file)),
+    '{"path":"/files/a.txt","name":"a.txt","kind":"file","size":12,"mtimeMs":111,"mime":"text/plain"}');
+  const dir = new FsNode('x', 'Download', true, 0, null, '');
+  assert.equal(JSON.stringify(entryJson('/download', 'download', dir)),
+    '{"path":"/download","name":"download","kind":"dir","size":0}');
+  const unknown = new FsNode('x', 'x.bin', false, -1, null, '');
+  assert.equal(JSON.stringify(entryJson('/files/x.bin', 'x.bin', unknown)),
+    '{"path":"/files/x.bin","name":"x.bin","kind":"file","size":0,"mime":"application/octet-stream"}');
+});
+
+test('infoJson carries protoVersion, roots and limits, never token', () => {
+  const json = JSON.stringify(infoJson('0.1', 'harmony-abc', 'Pura 80', 'harmony',
+    [rootInfoJson('files', 'Download'), rootInfoJson('camera', 'Camera')], 12345));
+  assert.ok(json.includes('"protoVersion":"0.1"'));
+  assert.equal(json,
+    '{"protoVersion":"0.1","deviceId":"harmony-abc","deviceName":"Pura 80","platform":"harmony",' +
+    '"roots":[{"alias":"files","name":"Download","path":"/files"},{"alias":"camera","name":"Camera","path":"/camera"}],' +
+    '"limits":{"maxTextReadBytes":262144,"maxTextFileBytes":1048576,"maxListLimit":1000,"maxSearchLimit":500},"timeMs":12345}');
+});
+
+test('discovery reply and advert bytes match docs/protocol.md', () => {
+  assert.equal(DISCOVERY_PROBE, 'PHONEBRIDGE_DISCOVER 1');
+  assert.equal(discoveryReplyJson('harmony-1', 'LMR-AL00', 8787),
+    '{"phonebridge":1,"deviceId":"harmony-1","deviceName":"LMR-AL00","platform":"harmony","port":8787}');
+
+  const deviceId = 'android-c4564091dfcc';
+  const payload = encodeAdvert(deviceId, 8787, '192.168.43.1', true);
+  assert.equal(payload.length, 14);
+  assert.deepEqual(Array.from(payload.slice(0, 10)), [0x50, 0x4C, 1, 3, 0x53, 0x22, 192, 168, 43, 1]);
+  const digest = createHash('sha256').update(deviceId, 'utf8').digest();
+  assert.deepEqual(Array.from(payload.slice(10, 14)), Array.from(digest.subarray(0, 4)));
+
+  const noIp = encodeAdvert(deviceId, 9001, null, false);
+  assert.deepEqual(Array.from(noIp.slice(0, 10)), [0x50, 0x4C, 1, 0, 0x29, 0x23, 0, 0, 0, 0]);
+  const badIp = encodeAdvert(deviceId, 8787, '999.1.1.1', false);
+  assert.equal(badIp[3], 0);
+});
+
+test('GATT info JSON carries no passphrase/token and matches Android shapes', () => {
+  assert.equal(gattInfoJson(true, '192.168.49.1', 'DIRECT-x', 'PhoneBridge', 8787, 'LMR-AL00'),
+    '{"v":1,"ready":true,"port":8787,"deviceName":"LMR-AL00","goIp":"192.168.49.1","ssid":"DIRECT-x","p2pDeviceName":"PhoneBridge"}');
+  assert.equal(gattInfoJson(false, null, null, null, 8787, 'LMR-AL00'),
+    '{"v":1,"ready":false,"port":8787,"deviceName":"LMR-AL00"}');
+  assert.equal(gattInfoJson(true, '192.168.49.1', ' ', '', 8787, 'LMR-AL00'),
+    '{"v":1,"ready":true,"port":8787,"deviceName":"LMR-AL00","goIp":"192.168.49.1"}');
+});
+
+// ---------------------------------------------------------------------------
+// HTTP 请求头解析
+// ---------------------------------------------------------------------------
+
+test('parseRequestHead: method casing, query decoding, first duplicate wins, lowercase headers', () => {
+  const req = parseRequestHead('get /v1/fs/list?path=%2Ffiles%2FSub%20Dir&limit=5&limit=9&q=a+b HTTP/1.1\r\n' +
+    'Authorization: Bearer tok\r\nX-Test: 1\r\nX-Test: 2');
+  assert.equal(req.method, 'GET');
+  assert.equal(req.path, '/v1/fs/list');
+  assert.equal(req.query.get('path'), '/files/Sub Dir');
+  assert.equal(req.query.get('limit'), '5');
+  assert.equal(req.query.get('q'), 'a b');
+  assert.equal(req.headers.get('authorization'), 'Bearer tok');
+  assert.equal(req.headers.get('x-test'), '2');
+  expectProtocolError(() => parseRequestHead('GARBAGE'), 400, 'bad_request');
+  expectProtocolError(() => parseRequestHead('GET /x?path=%E0%A4%A HTTP/1.1'), 400, 'bad_request');
+});
+
+// ---------------------------------------------------------------------------
+// 路由与端点
+// ---------------------------------------------------------------------------
+
+test('auth: missing or wrong bearer token is 401; status JSON never leaks token', () => {
+  const router = makeRouter();
+  const noAuth = router.handle(parseRequestHead('GET /v1/info HTTP/1.1'));
+  assert.equal(noAuth.status, 401);
+  assert.equal(parseBody(noAuth.body).error.code, 'unauthorized');
+  const wrong = get(router, '/v1/info', { authorization: 'Bearer nope' });
+  assert.equal(wrong.status, 401);
+  const info = get(router, '/v1/info');
+  assert.equal(info.status, 200);
+  assert.ok(!bodyText(info.body).includes(TOKEN));
+  const parsed = parseBody(info.body);
+  assert.equal(parsed.deviceId, 'harmony-test');
+  assert.equal(parsed.platform, 'harmony');
+  assert.equal(parsed.roots.length, 2);
+  assert.equal(parsed.roots[0].path, '/files');
+});
+
+test('methods: write ops on /v1/fs/* are read_only, other non-GET is 405', () => {
+  const router = makeRouter();
+  const put = method(router, 'PUT', '/v1/fs/content?path=/files/readme.md');
+  assert.equal(put.status, 400);
+  assert.equal(parseBody(put.body).error.code, 'read_only');
+  const del = method(router, 'DELETE', '/v1/fs/content?path=/files/readme.md');
+  assert.equal(del.status, 400);
+  const post = method(router, 'POST', '/v1/info');
+  assert.equal(post.status, 405);
+  assert.equal(parseBody(post.body).error.code, 'method_not_allowed');
+  const unknownGet = get(router, '/v2/nope');
+  assert.equal(unknownGet.status, 404);
+  assert.equal(parseBody(unknownGet.body).error.code, 'not_found');
+  const unknownPost = method(router, 'POST', '/v2/nope');
+  assert.equal(unknownPost.status, 405);
+  const unknownV1 = get(router, '/v1/nope');
+  assert.equal(unknownV1.status, 404);
+  assert.equal(parseBody(unknownV1.body).error.code, 'not_found');
+});
+
+test('list: root list, sorting, pagination and error paths', () => {
+  const router = makeRouter();
+  const root = parseBody(get(router, '/v1/fs/list?path=/').body);
+  assert.equal(root.path, '/');
+  assert.deepEqual(root.entries.map((e: any) => e.path), ['/files', '/camera']);
+  assert.equal(root.entries[0].kind, 'dir');
+  assert.equal(root.nextOffset, null);
+
+  const files = parseBody(get(router, '/v1/fs/list?path=%2Ffiles').body);
+  assert.deepEqual(files.entries.map((e: any) => e.name),
+    ['alpha', 'Sub', 'big.txt', 'blob.bin', 'empty.txt', 'noext', 'notes.txt', 'nul.bin', 'readme.md']);
+  assert.equal(files.entries[1].kind, 'dir');
+  assert.equal(files.entries[1].size, 0);
+  assert.equal(files.entries[2].size, 1048577);
+  assert.equal(files.nextOffset, null);
+
+  const page = parseBody(get(router, '/v1/fs/list?path=%2Ffiles&offset=1&limit=3').body);
+  assert.deepEqual(page.entries.map((e: any) => e.name), ['Sub', 'big.txt', 'blob.bin']);
+  assert.equal(page.nextOffset, 4);
+  const tail = parseBody(get(router, '/v1/fs/list?path=%2Ffiles&offset=7&limit=100').body);
+  assert.deepEqual(tail.entries.map((e: any) => e.name), ['nul.bin', 'readme.md']);
+  assert.equal(tail.nextOffset, null);
+  const beyond = parseBody(get(router, '/v1/fs/list?path=%2Ffiles&offset=99').body);
+  assert.deepEqual(beyond.entries, []);
+
+  const fileAsDir = get(router, '/v1/fs/list?path=%2Ffiles%2Freadme.md');
+  assert.equal(fileAsDir.status, 400);
+  assert.equal(parseBody(fileAsDir.body).error.code, 'not_a_directory');
+  assert.equal(get(router, '/v1/fs/list?path=%2Fnope').status, 404);
+  assert.equal(get(router, '/v1/fs/list?path=%2Ffiles%2Fmissing').status, 404);
+  assert.equal(parseBody(get(router, '/v1/fs/list?path=%2Ffiles&limit=0').body).error.code, 'bad_request');
+  assert.equal(parseBody(get(router, '/v1/fs/list?path=%2Ffiles&limit=1001').body).error.code, 'bad_request');
+  assert.equal(parseBody(get(router, '/v1/fs/list?path=%2Ffiles&limit=abc').body).error.code, 'bad_request');
+  assert.equal(parseBody(get(router, '/v1/fs/list').body).error.code, 'bad_request');
+});
+
+test('stat: root, root dir, nested file and 404', () => {
+  const router = makeRouter();
+  assert.deepEqual(parseBody(get(router, '/v1/fs/stat?path=/').body), { path: '/', name: '/', kind: 'dir', size: 0 });
+  const rootDir = parseBody(get(router, '/v1/fs/stat?path=%2Ffiles').body);
+  assert.equal(rootDir.path, '/files');
+  assert.equal(rootDir.name, 'files');
+  assert.equal(rootDir.kind, 'dir');
+  const file = parseBody(get(router, '/v1/fs/stat?path=%2Ffiles%2Freadme.md').body);
+  assert.equal(JSON.stringify(file),
+    '{"path":"/files/readme.md","name":"readme.md","kind":"file","size":20,"mtimeMs":1765780000000,"mime":"text/markdown"}');
+  assert.equal(get(router, '/v1/fs/stat?path=%2Ffiles%2Fzzz').status, 404);
+  assert.equal(get(router, '/v1/fs/stat?path=%2Funknown%2Fx').status, 404);
+});
+
+test('search: name substring across roots, kind/root/limit filters', () => {
+  const router = makeRouter();
+  const all = parseBody(get(router, '/v1/fs/search?q=md').body);
+  assert.deepEqual(all.matches.map((m: any) => m.path), ['/files/readme.md', '/files/Sub/inner.md']);
+  assert.equal(all.truncated, false);
+  assert.ok(all.visited > 0);
+
+  const cameraHit = parseBody(get(router, '/v1/fs/search?q=IMG&root=%2Fcamera').body);
+  assert.deepEqual(cameraHit.matches.map((m: any) => m.path), ['/camera/Camera/IMG_0001.jpg']);
+
+  const onlyFiles = parseBody(get(router, '/v1/fs/search?q=md&kind=file&root=%2Ffiles').body);
+  assert.deepEqual(onlyFiles.matches.map((m: any) => m.path), ['/files/readme.md', '/files/Sub/inner.md']);
+
+  const dirs = parseBody(get(router, '/v1/fs/search?q=a&kind=dir').body);
+  assert.ok(dirs.matches.every((m: any) => m.kind === 'dir'));
+  assert.ok(dirs.matches.some((m: any) => m.path === '/files/alpha'));
+
+  const limited = parseBody(get(router, '/v1/fs/search?q=txt&limit=2').body);
+  assert.equal(limited.matches.length, 2);
+  assert.equal(limited.truncated, true);
+
+  assert.equal(parseBody(get(router, '/v1/fs/search').body).error.code, 'bad_request');
+  assert.equal(parseBody(get(router, '/v1/fs/search?q=a&kind=weird').body).error.code, 'bad_request');
+  const notDir = get(router, '/v1/fs/search?q=a&root=%2Ffiles%2Freadme.md');
+  assert.equal(notDir.status, 400);
+  assert.equal(parseBody(notDir.body).error.code, 'not_a_directory');
+});
+
+test('read_text: slicing, truncation, NUL rejection, size limits and errors', () => {
+  const router = makeRouter();
+  const full = parseBody(get(router, '/v1/fs/read_text?path=%2Ffiles%2Freadme.md').body);
+  assert.deepEqual(full, { path: '/files/readme.md', encoding: 'utf-8', offset: 0, bytesRead: 20, totalSize: 20, truncated: false, text: 'hello # PhoneBridge!' });
+
+  const part = parseBody(get(router, '/v1/fs/read_text?path=%2Ffiles%2Freadme.md&offset=6&limit=5').body);
+  assert.equal(part.text, '# Pho');
+  assert.equal(part.bytesRead, 5);
+  assert.equal(part.truncated, true);
+
+  const eof = parseBody(get(router, '/v1/fs/read_text?path=%2Ffiles%2Freadme.md&offset=20').body);
+  assert.deepEqual(eof, { path: '/files/readme.md', encoding: 'utf-8', offset: 20, bytesRead: 0, totalSize: 20, truncated: false, text: '' });
+
+  const empty = parseBody(get(router, '/v1/fs/read_text?path=%2Ffiles%2Fempty.txt').body);
+  assert.equal(empty.bytesRead, 0);
+  assert.equal(empty.totalSize, 0);
+
+  const nul = get(router, '/v1/fs/read_text?path=%2Ffiles%2Fnul.bin');
+  assert.equal(nul.status, 415);
+  assert.equal(parseBody(nul.body).error.code, 'not_text');
+
+  const tooBig = get(router, '/v1/fs/read_text?path=%2Ffiles%2Fbig.txt');
+  assert.equal(tooBig.status, 413);
+  assert.equal(parseBody(tooBig.body).error.code, 'too_large');
+
+  const dir = get(router, '/v1/fs/read_text?path=%2Ffiles');
+  assert.equal(dir.status, 400);
+  assert.equal(parseBody(dir.body).error.code, 'not_a_file');
+  const rootRead = get(router, '/v1/fs/read_text?path=/');
+  assert.equal(parseBody(rootRead.body).error.code, 'not_a_file');
+});
+
+test('content: full, Range 206, suffix/open ranges, 416 and invalid header fallback', () => {
+  const router = makeRouter();
+  const full = get(router, '/v1/fs/content?path=%2Ffiles%2Fblob.bin');
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('Content-Length'), '10');
+  assert.equal(full.headers.get('Accept-Ranges'), 'bytes');
+  assert.equal(full.headers.get('Content-Type'), 'application/octet-stream');
+  assert.equal(full.stream?.offset, 0);
+  assert.equal(full.stream?.length, 10);
+
+  const r1 = get(router, '/v1/fs/content?path=%2Ffiles%2Fblob.bin', { Range: 'bytes=0-3' });
+  assert.equal(r1.status, 206);
+  assert.equal(r1.headers.get('Content-Range'), 'bytes 0-3/10');
+  assert.equal(r1.headers.get('Content-Length'), '4');
+  assert.equal(r1.stream?.offset, 0);
+  assert.equal(r1.stream?.length, 4);
+
+  const suffix = get(router, '/v1/fs/content?path=%2Ffiles%2Fblob.bin', { Range: 'bytes=-3' });
+  assert.equal(suffix.status, 206);
+  assert.equal(suffix.headers.get('Content-Range'), 'bytes 7-9/10');
+
+  const open = get(router, '/v1/fs/content?path=%2Ffiles%2Fblob.bin', { Range: 'bytes=5-' });
+  assert.equal(open.status, 206);
+  assert.equal(open.headers.get('Content-Range'), 'bytes 5-9/10');
+
+  const invalid = get(router, '/v1/fs/content?path=%2Ffiles%2Fblob.bin', { Range: 'bytes=abc' });
+  assert.equal(invalid.status, 200);
+
+  const unsat = get(router, '/v1/fs/content?path=%2Ffiles%2Fblob.bin', { Range: 'bytes=99-' });
+  assert.equal(unsat.status, 416);
+  assert.equal(unsat.headers.get('Content-Range'), 'bytes */10');
+  assert.equal(parseBody(unsat.body).error.code, 'range_not_satisfiable');
+
+  const empty = get(router, '/v1/fs/content?path=%2Ffiles%2Fempty.txt');
+  assert.equal(empty.status, 200);
+  assert.equal(empty.headers.get('Content-Length'), '0');
+  assert.equal(empty.stream?.length, 0);
+
+  const dir = get(router, '/v1/fs/content?path=%2Ffiles');
+  assert.equal(dir.status, 400);
+  assert.equal(parseBody(dir.body).error.code, 'not_a_file');
+});
+
+test('jsonErrorResponse builds protocol-shaped errors with extra headers', () => {
+  const headers = new Map<string, string>();
+  headers.set('Content-Range', 'bytes */5');
+  const resp = jsonErrorResponse(416, 'range_not_satisfiable', 'range not satisfiable for size 5', headers);
+  assert.equal(resp.status, 416);
+  assert.equal(resp.headers.get('Content-Range'), 'bytes */5');
+  assert.equal(bodyText(resp.body), '{"error":{"code":"range_not_satisfiable","message":"range not satisfiable for size 5"}}');
+});
+
+// ---------------------------------------------------------------------------
+// 首页模型 / 共享目录
+// ---------------------------------------------------------------------------
+
+test('HomeModel: stopped, running, failed phases and endpoint lines', () => {
+  const roots = [new RootBadge('files', '共享文件夹', 1)];
+
+  const stopped = buildHomeModel(new LinkStatus(), roots, true, []);
+  assert.equal(stopped.phase, ServicePhase.Stopped);
+  assert.equal(stopped.stateText, '未运行');
+  assert.equal(stopped.chipText, '● 未运行');
+  assert.equal(stopped.mainText, '启动服务');
+  assert.equal(stopped.mainEnabled, true);
+  assert.equal(stopped.endpointsText, '启动后在此显示');
+  assert.equal(stopped.detail, '已配置 1 个共享目录，点击下方按钮启动服务');
+
+  const emptyRoots = buildHomeModel(new LinkStatus(), [], true, []);
+  assert.equal(emptyRoots.mainEnabled, false);
+  assert.equal(emptyRoots.detail, '先导入文件，再启动服务');
+
+  const running = new LinkStatus();
+  running.running = true;
+  running.port = 8787;
+  running.keepAlive = true;
+  running.p2p = P2pPhase.On;
+  running.p2pIp = '192.168.49.1';
+  running.p2pNetwork = 'DIRECT-xy';
+  const m = buildHomeModel(running, roots, true, [
+    { iface: 'wlan0', ip: '192.168.1.101' },
+    { iface: 'p2p-wlan0-0', ip: '192.168.49.1' }
+  ]);
+  assert.equal(m.phase, ServicePhase.Running);
+  assert.equal(m.chipText, '● 运行中');
+  assert.equal(m.mainText, '断开连接');
+  assert.equal(m.showKeepAliveChip, true);
+  assert.equal(m.detail, '端口 8787 · 1 个共享目录 · 后台长时任务运行中，锁屏不掉线 · P2P 192.168.49.1');
+  assert.equal(m.endpointsText, 'http://192.168.1.101:8787\nhttp://192.168.49.1:8787   ← P2P 直连');
+  assert.equal(m.p2pText, 'Wi-Fi P2P：已开启 · DIRECT-xy · 192.168.49.1');
+  assert.equal(m.endpointsActive, true);
+
+  const failed = new LinkStatus();
+  failed.error = 'HTTP 端口 8787 绑定失败';
+  const fm = buildHomeModel(failed, roots, true, []);
+  assert.equal(fm.phase, ServicePhase.Failed);
+  assert.equal(fm.chipText, '● 启动失败');
+  assert.equal(fm.detail, '启动失败：HTTP 端口 8787 绑定失败');
+
+  const p2pOff = new LinkStatus();
+  const off = buildHomeModel(p2pOff, roots, false, []);
+  assert.equal(off.p2pText, 'Wi-Fi P2P：已关闭（仅同一 Wi-Fi / 热点可用）');
+  const noEndpoints = buildHomeModel(running, roots, true, []);
+  assert.ok(noEndpoints.endpointsText.startsWith('未发现可用的 IPv4 地址'));
+  assert.equal(ComponentState.On, 2);
+});
+
+test('FileNaming: sanitize, split extension and dedupe', () => {
+  assert.equal(sanitizeFileName('a/b\\c\u0000.txt'), 'abc.txt');
+  assert.equal(sanitizeFileName('  report.pdf  '), 'report.pdf');
+  assert.equal(sanitizeFileName('.'), 'file');
+  assert.equal(sanitizeFileName(''), 'file');
+  assert.equal(sanitizeFileName('..'), 'file');
+  assert.deepEqual(splitExtension('a.txt'), ['a', '.txt']);
+  assert.deepEqual(splitExtension('photo'), ['photo', '']);
+  assert.deepEqual(splitExtension('.hidden'), ['.hidden', '']);
+  assert.deepEqual(splitExtension('report.tar.gz'), ['report.tar', '.gz']);
+  assert.equal(dedupeFileName('a.txt', new Set()), 'a.txt');
+  assert.equal(dedupeFileName('a.txt', new Set(['a.txt'])), 'a-2.txt');
+  assert.equal(dedupeFileName('a.txt', new Set(['a.txt', 'a-2.txt'])), 'a-3.txt');
+  assert.equal(dedupeFileName('photo', new Set(['photo'])), 'photo-2');
+});

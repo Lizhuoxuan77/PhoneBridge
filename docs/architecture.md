@@ -313,3 +313,33 @@ dev.phonebridge.app
 - 不做多 flavor、动态特性模块、KMP；业务层不引入协程与 DI 框架（协程只用于 Compose UI 内的 `LaunchedEffect`）。
 - 传输不按未来可能出现的 USB/热点再预拆模块；新传输进 `:transport` 新子包即可。
 - P1 的配对/TLS 属于协议扩展：进 `:core:protocol`（新增命名空间）与 `:transport`（连接层），不新开模块。
+
+## 9. 鸿蒙端实现（harmony/，2026-12-16）
+
+`harmony/` 是协议 v0.1 的 ArkTS 实现（HarmonyOS 6.0+ / API 20+），与 Android 端、电脑端 `phonebridge-mcp` 互通，PC 侧零改动。详细说明见 `harmony/README.md`。
+
+### 9.1 分层（单 HAP 模块 `entry`，按目录分层）
+
+- `ets/phonebridge/protocol/`：纯逻辑内核（不 import 任何 `@kit.*`），`ProtocolRouter` 负责认证 + 路由 + 6 个端点，`VirtualPath` / `HttpRange` / `Dtos` / `BleRendezvous` / `DiscoveryProtocol` / `HttpParse` / `Utf8` / `Sha256` 与 Android `:core:protocol` 逐条对应；根存储走 `RootFs` SPI（`protocol/Types.ets`）。
+- `ets/phonebridge/storage/`：`AppSettings`（preferences：令牌/P2P 开关/设备 ID）、`SharedFolder`（沙箱共享文件夹导入/删除）、`HarmonyFs`（`RootFs` 的 fileIo 实现，MIME 按扩展名推断）、`FileNaming`（纯逻辑文件名清洗/去重）。
+- `ets/phonebridge/lan/`：`PhoneHttpServer`（`TCPSocketServer` 上自实现 HTTP/1.1 短连接 + 分块流式输出 + 出错重绑）、`DiscoveryResponder`（`UDPSocket` 8788，出错重建）。
+- `ets/phonebridge/nearby/`：`BleAdvertiser`（`ble.startAdvertising`，Manufacturer Data 0xFFFF 14 字节）、`BleGattServer`（`ble.createGattServer` + `characteristicRead` 应答）、`BleRendezvousNode`、`P2pGroupOwner`（`wifiManager.createGroup` + 轮询 `getCurrentGroup`）。
+- `ets/phonebridge/service/`：`LinkOrchestrator`（传输状态机与 StatusStore 唯一写入方；`LinkController` 单例负责长时任务、常驻通知、WantAgent 断开、文件导入/删除）。
+- `ets/pages/Index.ets` + `ets/phonebridge/ui/Theme.ets`：ArkUI 首页，`HomeModel` 纯函数决定全部展示文案。
+
+依赖方向与 Android 相同：`pages → service → {lan, nearby, storage} → protocol`；`protocol` 不知道平台 API。
+
+### 9.2 与 Android 端的架构取舍
+
+- **共享来源**：手机形态的 HarmonyOS 第三方应用无法长期授权任意目录（`DocumentSelectMode.FOLDER` 仅 2in1/PC/TV；`persistPermission` 依赖 ACL 权限 `FILE_ACCESS_PERSIST`）。鸿蒙端因此以**沙箱共享文件夹 `/files`**为主：系统选择器（FILE 模式，可多选）选文件 → 复制副本进 `<filesDir>/shared`（永久可读、无需受限权限）；设备支持 `FolderObtain` syscap 时额外暴露公共 `/download`、`/documents` 目录。App 不再需要任何受限权限，`module.json5` 只申请 4 个系统权限 + `ACCESS_BLUETOOTH`（user_grant）。
+- **后台保活**：`PARTIAL_WAKE_LOCK` → 长时任务 `backgroundTaskManager.startBackgroundRunning(ctx, BackgroundMode.DATA_TRANSFER, wantAgent)`（`module.json5` 声明 `backgroundModes: ["dataTransfer"]`、`KEEP_BACKGROUND_RUNNING`）。
+- **通知**：`notificationManager.publish`（`SERVICE_INFORMATION`，`isOngoing`）+ `actionButtons: [{ title: '断开连接', wantAgent }]`；WantAgent 以 `want.parameters.pbAction='stop'` 拉起 `EntryAbility`，`EntryAbility.onCreate/onNewWant` + `LinkController.handleWant` 执行停止。系统另显示一条长时任务自身通知。
+- **HTTP 栈**：HarmonyOS 无内置 HTTP 服务端，`TCPSocketServer` 仅给 TCP 连接；`PhoneHttpServer` 负责请求头累积/解析（≤16 KiB，对应 Android 16 KiB 行上限）、`Connection: close` 响应封帧、`Content-Length` UTF-8 字节长度、文件按 64 KiB 分块 `RootFs.readRange` 写出。`TCPSocketServer.close()` 自 API 20 起提供，故 `compatibleSdkVersion=6.0.0(20)`。
+- **非致命降级**：UDP / BLE / P2P 失败只改各自 `ComponentState`/`P2pPhase` 并写日志；HTTP 绑定失败仍为致命错误（`failStart` 发布 `error`）。
+
+### 9.3 验证
+
+- `hvigorw assembleHap` 通过（API 24 SDK，`compatibleSdkVersion 6.0.0(20)`），unsigned HAP 约 454 KB。
+- `harmony/tests/run-tests.mjs`：DevEco 自带 TypeScript 4.9.5 编译纯逻辑 `.ets` → CommonJS，`node --test` 跑 22 项全部通过。
+- 模拟器（HarmonyOS 6.1.1(24)，Pura 90 x86_64）运行时实测：安装/启动/导入 PDF/启动服务/长时任务与通知/通知栏「断开连接」/后台 20 s/熄屏 40 s；`hdc fport` 后逐项核对 401、200、206 Range、415、400 `read_only`；`packages/phonebridge-mcp/test/e2e-device.mjs`（新增，可复用于真机）9 项检查通过。
+- 未验证：真机 BLE 广播/GATT、Wi-Fi P2P（模拟器无对应能力，日志已确认降级路径生效）、真实跨机 UDP 发现应答（模拟器 NAT 无法注入；只确认 8788 绑定与报文单测）。

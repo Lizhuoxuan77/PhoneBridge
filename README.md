@@ -10,6 +10,7 @@
 phonebridge/
 ├─ docs/protocol.md              # 协议 v0.1 规范 + MCP 工具表
 ├─ docs/architecture.md          # App 代码模块架构（7 个 Gradle 模块 / 分层 / 依赖规则 / 迁移顺序）
+├─ docs/product-plan.html        # 产品体验规划（可访问范围 / 默认目录取舍 / 选择器改版 / MCP 能力路线）
 ├─ packages/phonebridge-mcp/           # 电脑端：MCP 服务器（TypeScript）+ 模拟手机
 │  ├─ src/index.ts               # stdio 入口（MCP 宿主拉起）
 │  ├─ src/server.ts              # 6 个 phonebridge_* 工具
@@ -24,7 +25,12 @@ phonebridge/
    ├─ transport/                 # :transport    lan/(PhoneHttpServer + UDP DiscoveryResponder) · nearby/(BLE 广播/GATT + P2P GO)
    ├─ core/runtime/              # :core:runtime LinkStatus/StatusStore · LinkLog · LinkCommand/LinkActions · 传输接口(LanNode/BleNode/P2pNode) · Net · PermissionGate
    ├─ core/storage/              # :core:storage SafFs(实现 RootFs) · ShareStore · AppSettings · DirectoryBrowser · ServedRoots
-   └─ core/protocol/             # :core:protocol 纯 Kotlin/JVM：VirtualPath · DTO/JsonWriter · HttpRange · RootFs SPI · DiscoveryProtocol · BleRendezvous（+ 13 项 JUnit 单测）
+│  └─ core/protocol/             # :core:protocol 纯 Kotlin/JVM：VirtualPath · DTO/JsonWriter · HttpRange · RootFs SPI · DiscoveryProtocol · BleRendezvous（+ 13 项 JUnit 单测）
+└─ harmony/                      # 手机端伴侣 App（HarmonyOS 6.0+ / ArkTS，详见 harmony/README.md）
+   ├─ entry/src/main/ets/phonebridge/protocol/   # 纯逻辑协议内核：6 个 /v1 端点、Range、UDP 发现、BLE 报文（与 Android 字节级兼容）
+   ├─ entry/src/main/ets/phonebridge/{lan,nearby,service,storage,model,ui}/
+   │                                             # TCPSocketServer HTTP/1.1 服务、UDP 发现、BLE 广播+GATT、P2P GO、长时任务+通知、ArkUI 首页
+   └─ tests/                     # 22 项 Node 协议/模型单测（run-tests.mjs）
 ```
 
 ## 电脑端快速开始
@@ -130,9 +136,33 @@ cd android
 
 首次使用会请求通知权限（Android 13+）、「附近设备」权限（Android 12+，用于 BLE 广播）、「附近 Wi-Fi 设备」权限（Android 13+）或定位权限（Android 12 及以下，用于 Wi-Fi P2P）；拒绝「附近设备」只影响 BLE 与 P2P，不影响 UDP 发现和手动地址。App 只申请 SAF 读权限，不申请全盘存储权限，也不扫描附近的 BLE 设备。
 
+## 手机端（HarmonyOS NEXT）
+
+源码在 [`harmony/`](harmony/README.md)，是同一协议的 ArkTS 实现，**电脑端 `phonebridge-mcp` 配置不变**（同一 `PHONEBRIDGE_TOKEN`，同一组 `/v1` 接口、UDP 8788、BLE 广播 14 字节与 GATT 会合报文、P2P GO 角色），`/v1/info` 的 `platform` 为 `harmony`。
+
+```bash
+cd harmony
+export DEVECO_SDK_HOME="D:/deveco/DevEco Studio/sdk"
+node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
+  --mode module -p product=default -p module=entry@default -p buildMode=debug --no-daemon
+node tests/run-tests.mjs                    # 22 项协议单测
+```
+
+要点（细节、差异表与验证记录见 `harmony/README.md`）：
+
+- **可访问范围**：必选根 `/files` = 应用沙箱共享文件夹（首页「＋ 导入文件」调系统选择器多选文件，复制副本进来；原文件不动）；
+  设备支持 `FolderObtain` 时自动追加 `/download`（公共下载）与 `/documents`（公共文档）。不需要 `FILE_ACCESS_PERSIST` 等 ACL 受限权限。
+- **构建/安装**：API 24 SDK 编译通过，`compatibleSdkVersion 6.0.0(20)`（`TCPSocketServer.close` 需 API 20）；命令行产物为 unsigned HAP，
+  模拟器可直接安装，真机用 DevEco 自动签名或自备证书即可。
+- **后台**：长时任务 `DATA_TRANSFER` + 常驻通知（`SERVICE_INFORMATION`，展开后有「断开连接」按钮，WantAgent 带 `pbAction=stop` 拉起 EntryAbility 处理）。
+- **已在 HarmonyOS 6.1.1(24) 模拟器实测**：导入 PDF → 启动服务 → `hdc fport tcp:18787 tcp:8787` 后 `curl` 逐项核对 401/200/206/415/400 `read_only`；
+  PC MCP 端到端脚本 `packages/phonebridge-mcp/test/e2e-device.mjs` 9 项检查通过（status/list/stat/search/read_text/fetch+sha256）；
+  通知「断开连接」停止监听；回桌面 20 s、熄屏 40 s 后仍可读文件。BLE 广播/GATT、Wi-Fi P2P 与真实跨机 UDP 发现因模拟器无对应能力/网络隔离尚未真机验证（代码已做降级并记日志）。
+
 ## 当前限制（P0，诚实清单）
 
-- **Android App 已编译通过，但尚未在真机/模拟器上跑过运行时验证**（本机没有可用的真机与 AVD）；电脑侧 + 协议已用 mock 手机端到端验证。
+- **Android 端**已编译通过，但尚未在真机/模拟器上跑过运行时验证（本机没有可用的真机与 AVD）；电脑侧 + 协议已用 mock 手机端到端验证。
+  **HarmonyOS 端**已在 6.1.1 模拟器完成上述运行时验证（数字/文字均为实测），但 BLE 广播/GATT 与 Wi-Fi P2P 只经过编译与降级路径验证，未在真机跑通。
 - 链路是明文 HTTP + Bearer 令牌，仅适合同一可信局域网。不要在公共 Wi-Fi 用。
 - 只读；没有写/删除/新建接口（会返回 `read_only`）。
 - 只暴露 App 里选中的目录（最多 20 个，每个一个虚拟根），不读相册库、短信、通讯录等；选父目录和子目录会各自成为一个根。

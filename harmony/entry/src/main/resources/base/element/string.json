@@ -1,0 +1,20 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "PhoneBridge 手机端：把手机中选定的文件夹只读地共享给同一局域网内的电脑 Agent"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "PhoneBridge 文件外设服务"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "PhoneBridge"
+    },
+    {
+      "name": "bluetooth_permission_reason",
+      "value": "用于在附近没有同一 Wi-Fi 时通过低功耗蓝牙广播与 GATT 会合信息，帮助电脑找到本机"
+    }
+  ]
+}
