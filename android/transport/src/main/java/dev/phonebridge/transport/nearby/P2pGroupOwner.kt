@@ -72,7 +72,7 @@ class P2pGroupOwner(context: Context, private val log: (String) -> Unit) : P2pNo
             override fun onSuccess() {
                 if (stopped) return
                 log("Wi-Fi P2P 组已创建，正在读取组信息…")
-                requestGroup(mgr, ch, onReady, onError)
+                requestGroup(mgr, ch, onReady, onError, 0)
             }
 
             override fun onFailure(reason: Int) {
@@ -108,15 +108,19 @@ class P2pGroupOwner(context: Context, private val log: (String) -> Unit) : P2pNo
         ch: WifiP2pManager.Channel,
         onReady: (ip: String, networkName: String?, ownerName: String?) -> Unit,
         onError: (String) -> Unit,
+        attempt: Int,
     ) {
         try {
             mgr.requestGroupInfo(ch) { group ->
-                if (!stopped) {
-                    if (group == null) {
-                        onError("已创建 Wi-Fi P2P 组但读不到组信息")
-                    } else {
-                        awaitAddress(group.networkName, ownerNameOf(group), onReady)
-                    }
+                if (stopped) return@requestGroupInfo
+                when {
+                    group != null -> awaitAddress(group.networkName, ownerNameOf(group), onReady)
+                    // Group info can be null for a short moment right after createGroup(); retry.
+                    attempt < MAX_GROUP_INFO_ATTEMPTS -> mainHandler.postDelayed(
+                        { if (!stopped) requestGroup(mgr, ch, onReady, onError, attempt + 1) },
+                        GROUP_INFO_RETRY_MS,
+                    )
+                    else -> onError("已创建 Wi-Fi P2P 组但读不到组信息")
                 }
             }
         } catch (e: SecurityException) {
@@ -187,5 +191,7 @@ class P2pGroupOwner(context: Context, private val log: (String) -> Unit) : P2pNo
     companion object {
         const val P2P_DEVICE_NAME = "PhoneBridge"
         private const val DEFAULT_GO_IP = "192.168.49.1"
+        private const val MAX_GROUP_INFO_ATTEMPTS = 5
+        private const val GROUP_INFO_RETRY_MS = 300L
     }
 }

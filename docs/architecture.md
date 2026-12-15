@@ -3,6 +3,8 @@
 状态：已落地（2026-12-15 19:10）。范围：**仅 `android/` 手机 App 的 Kotlin 代码与资源**；电脑端 `packages/` 不在本文。协议细节见 [`protocol.md`](protocol.md)。
 
 > **实现状态**：7 个 Gradle 模块已按本文拆完并可构建（`./gradlew assembleDebug` 通过，APK 989,993 字节）。`./gradlew :core:protocol:test` 13 项 JVM 单测通过。与原提案的差异：① 页面渲染逻辑暂留 `MainActivity`/`DirectoryPickerActivity`（`HomePresenter`/`PickerSelection` 纯化留作下一步）；② 传输对象由 `LinkOrchestrator` 直接创建，`AppGraph` 只持有 `AppSettings`/`ShareStore`/`LinkLog`/`StatusStore`，`PhoneBridgeApp` 实现 `LinkHost` 接口供 `:feature:link` 与 `:service` 访问；③ 协议测试是内置 `ProtocolTest`，`contract/fixtures` 目录尚未建。第 0 节"现状"描述的是拆分前的原状。
+>
+> **UI 已迁移到 Jetpack Compose（2026-12-15 晚）**：`:feature:link` 两个页面全部改为 Compose（Material3，`compose-bom:2025.12.01` + `activity-compose:1.11.0`），`res/layout/*` 与 `bg_*/card_bg` XML drawable 已删除；`gradle.properties` 打开 `android.useAndroidX=true`，根构建加 `org.jetbrains.kotlin.plugin.compose`。ADR-5/6/7、3.6 节与第 7 节已同步更新。
 
 ## 0. 拆分前的现状与要解决的问题
 
@@ -199,23 +201,32 @@ dev.phonebridge.service
 
 ### 3.6 `:feature:link`（namespace `dev.phonebridge.feature.link`）
 
-一个功能域模块，内含两个页面与共用 kit；`AndroidManifest.xml` 声明两个 Activity（`MainActivity` 带 LAUNCHER intent-filter）。
+一个功能域模块，内含两个页面与共用 kit，UI 全部是 Jetpack Compose（无 XML 布局）；`AndroidManifest.xml` 声明两个 Activity（`MainActivity` 带 LAUNCHER intent-filter）。
 
 ```
-dev.phonebridge.feature.link   （当前已实现；Presenter 纯化留作下一步）
-├─ home/MainActivity.kt      视图绑定 + 文案拼装：onStart 订阅 host.statusStore / onStop 注销（状态即时刷新），
-│                            日志 1 Hz ticker；不读写 prefs，服务控制走 LinkService.command(...)
-├─ picker/DirectoryPickerActivity.kt  渲染 + 事件转发：浏览/IO 走 DirectoryBrowser，持久化走 ShareStore，
-│                            别名校验/保留走 ShareStore.allocateAlias（saveAndFinish 内联）
-└─ kit/EdgeToEdge.kt         applyEdgeToEdge（浅色系统栏图标 + Android 15+ insets）
-res/layout：activity_main, item_shared_root, activity_directory_picker, item_picker_dir
-res/drawable：bg_*, card_bg, ic_folder（ic_stat_* 通知图标在 :service）
+dev.phonebridge.feature.link   （Compose 实现，2026-12-15）
+├─ home/MainActivity.kt      ComponentActivity 薄壳：applyPhoneBridgeEdgeToEdge + setContent { PhoneBridgeTheme { HomeRoute(...) } }
+├─ home/HomeScreen.kt        HomeRoute（状态宿主：ON_START/ON_STOP 订阅 host.statusStore、日志 1 Hz LaunchedEffect ticker、
+│                            权限请求、rememberLauncherForActivityResult 收 picker 结果、发 LinkCommand）
+│                            + HomeScreen（无状态渲染）+ Header/StatusCard/ConnectionCard/SharedRootsSection/TransportSection/LogSection
+├─ home/HomeModel.kt         纯 Kotlin：buildHomeModel(status, roots, p2pEnabled, endpoints) → HomeModel（所有文案/阶段/按钮可用性），JVM 可测
+├─ picker/DirectoryPickerActivity.kt  ComponentActivity 薄壳：持有 DirectoryBrowser 生命周期 + DirectoryPickerState，setContent
+├─ picker/DirectoryPickerState.kt     @Stable 状态模型（Compose snapshot state）：勾选表(LinkedHashMap 语义)、locations、stack、rows；
+│                                     浏览/IO 走 DirectoryBrowser，持久化走 ShareStore，别名走 ShareStore.allocateAlias
+├─ picker/DirectoryPickerScreen.kt    DirectoryPickerRoute（SAF 启动器 ACTION_OPEN_DOCUMENT_TREE、BackHandler=上一级、
+│                                     首次自动拉起授权）+ DirectoryPickerScreen（Toolbar/LocationBar/PathBar/DirectoryCard/Summary）
+├─ kit/Theme.kt              Pb 色板（照搬原 XML 颜色）、PbCard/PbPill/PbSectionTitle/PbCodeSurface/FolderIcon、PhoneBridgeTheme
+└─ kit/EdgeToEdge.kt         ComponentActivity.applyPhoneBridgeEdgeToEdge() = enableEdgeToEdge(透明系统栏 + 深色图标)；
+                             Compose 侧用 WindowInsets.safeDrawing 自行避让系统栏/刘海
+res/drawable：仅 ic_folder.xml（Compose painterResource 引用；ic_stat_* 通知图标在 :service）
 ```
 
-- 页面不再读写 `SharedPreferences`：`AppSettings` 拿 token/p2p，`ShareStore` 拿共享目录。
-- 页面不再 `startService(Intent(...))`：统一 `startForegroundService(LinkService.command(this, LinkCommand.START))`、`startService(LinkService.command(this, STOP/RELOAD_ROOTS))`。
+- 页面不读写 `SharedPreferences`：`AppSettings` 拿 token/p2p，`ShareStore` 拿共享目录。
+- 页面不直接拼 Intent：统一 `startForegroundService(LinkService.command(this, LinkCommand.START))`、`startService(LinkService.command(this, STOP/RELOAD_ROOTS))`。
 - `ShareStore.saveRoots` 等写操作由 picker 完成并 `RESULT_OK`；home 收到结果后按是否运行发 `RELOAD_ROOTS` 或 `STOP`，空列表不传 Intent 额外数据。
-- 后续可选：把 `MainActivity` 的文案/颜色决策抽成纯 `HomePresenter`、把 picker 的勾选模型抽成 `PickerSelection`，两者可在 JVM 单测。
+- 线程模型不变：`DirectoryBrowser`（单 IO 执行器 + 主线程回调）→ 回调里写 snapshot state → 重组；`StatusStore` 监听仍在主线程。
+- 已抽出的纯逻辑：`HomeModel`（文案/阶段决策，`HomeModelTest` 6 项 JVM 单测）；picker 的状态机是 `DirectoryPickerState`（依赖 Android `ContentResolver`/`DirectoryBrowser`，暂为真机/仪器测试覆盖，未拆纯 JVM 单测）。
+- 后续可选：把 picker 的勾选/别名映射（`save()` 的合并规则）再抽成不依赖 Android 的 `PickerSelection` 做 JVM 单测；抽 `:ui:kit` 时 `kit/Theme.kt` 是现成起点。
 
 ### 3.7 `:app`（namespace / applicationId `dev.phonebridge.app`）
 
@@ -235,9 +246,9 @@ dev.phonebridge.app
 - **ADR-2 `:core:protocol` 独立为纯 JVM**：协议规则是双端最容易漂移的部分，纯 JVM 可毫秒级单测（`VirtualPath`、`Range`、`advert` 14 字节、DTO 输出）；服务端只写 JSON，自带 `JsonWriter` 不引第三方。
 - **ADR-3 用实例化的 `StatusStore` + `LinkLog` 取代 `object LinkState`**：写者唯一（orchestrator），读者只订阅；`ComponentState` 能表达"HTTP 正常、BLE 降级、P2P 失败"。测试里可 new 一个 store 注入。
 - **ADR-4 依赖倒置**：`RootFs` SPI 放 protocol、`LanNode/BleNode/P2pNode` 接口放 runtime，`transport` 只实现接口；`storage` 提供 `RootFs` 实现与 `ServedRoot` 组装。结果是 `transport` 不依赖 `storage`，`PhoneHttpServer` 可脱离 Android 单测。
-- **ADR-5 页面逻辑纯化**：`HomePresenter`、`PickerSelection` 不依赖 Android 组件，Activity 只做绑定；线程切换统一放 `DirectoryBrowser`（IO 执行器 + 主线程回调）。
-- **ADR-6 资源归属**：全部布局/drawable 在 `:feature:link`（库模块访问不到 app 模块资源）；主题、颜色、文案、启动图标在 `:app`。`ic_stat_link`/`ic_stat_disconnect` 通知图标放 `:service` 的 res（通知由 service 构建）。
-- **ADR-7 仍不引入 AndroidX / DI / Compose / 协程**：沿用平台 View、手工 `AppGraph`、`Handler` 主线程 + 单 IO 执行器 + 连接处理缓存线程池；`StatusStore` 监听在主线程回调，与现有实现模型一致。
+- **ADR-5 页面逻辑纯化**：`buildHomeModel` / `HomeModel` 不依赖 Android 组件（JVM 单测 6 项）；Activity 只做绑定，Compose 无状态 UI 只读模型。picker 的勾选/导航状态机在 `DirectoryPickerState`（依赖 `DirectoryBrowser`/`ShareStore`）；线程切换统一放 `DirectoryBrowser`（IO 执行器 + 主线程回调）。
+- **ADR-6 资源归属**：UI 全部 Compose，`:feature:link` 只剩 `ic_folder.xml` 一个 vector（`painterResource` 引用）；主题、颜色、文案、启动图标在 `:app`。`ic_stat_link`/`ic_stat_disconnect` 通知图标放 `:service` 的 res（通知由 service 构建）。
+- **ADR-7 UI 用 Jetpack Compose，业务层不引框架**：`gradle.properties` 开 `android.useAndroidX=true`；`:feature:link` 接入 `org.jetbrains.kotlin.plugin.compose`（随 Kotlin 2.2.10）、`compose-bom:2025.12.01`（ui/foundation/material3 1.10.0/1.4.0）、`activity-compose:1.11.0`。仍不引入 DI / Hilt、Lifecycle ViewModel、Navigation；服务/存储/传输层保持平台 API + `Handler` + 线程池，协程只出现在 Compose 的 `LaunchedEffect`（日志 1 Hz ticker、权限请求）里。
 
 ## 5. 线程与生命周期规则
 
@@ -282,11 +293,23 @@ dev.phonebridge.app
 - APK 合并清单检查：`PhoneBridgeApp`、`MainActivity`（LAUNCHER）、`DirectoryPickerActivity`、`LinkService`（`connectedDevice`、`stopWithTask=false`）、`WAKE_LOCK` 在内的 15 条权限均在。
 - `lintDebug`：`:transport` 仍报既有的 BLE `MissingPermission` 类错误（拆分前就存在；权限声明在 `:app`，库模块单独 lint 看不到合并清单）；无新增业务逻辑类 error。
 - **未做**：真机/模拟器运行时回归（本机无 AVD 镜像），行为回归清单同上一轮（多目录、通知断开、锁屏保活）。
-- **待办（可选）**：抽 `HomePresenter`/`PickerSelection`、`contract/fixtures` 双端回放、给 `:transport` 的 `PhoneHttpServer` 加内存 `RootFs` 的 JVM 集成测试。
+- **待办（可选）**：抽 `PickerSelection`（picker 保存/别名合并规则的纯 JVM 版）、`contract/fixtures` 双端回放、给 `:transport` 的 `PhoneHttpServer` 加内存 `RootFs` 的 JVM 集成测试。
+
+### 7.1 UI 迁移到 Jetpack Compose（2026-12-15 晚）
+
+一次把 `:feature:link` 两个页面从平台 View + XML 换成 Compose，视觉与交互按原布局 1:1 复刻（色值、圆角、字号、spacing、文案不变）：
+
+- 构建：`gradle.properties` `android.useAndroidX=true`；根 `build.gradle.kts` 加 `org.jetbrains.kotlin.plugin.compose` 2.2.10；`feature/link/build.gradle.kts` 开 `buildFeatures.compose = true`，接入 `compose-bom:2025.12.01`、`activity-compose:1.11.0`、`ui`/`foundation`/`material3`，并加 `testImplementation junit:4.13.2`。
+- 代码：`MainActivity`/`DirectoryPickerActivity` 改为 `ComponentActivity` + `setContent`；新增 `HomeModel.kt`、`HomeScreen.kt`、`DirectoryPickerState.kt`、`DirectoryPickerScreen.kt`、`kit/Theme.kt`；`kit/EdgeToEdge.kt` 改为 `enableEdgeToEdge` 封装，Compose 侧用 `WindowInsets.safeDrawing`。
+- 删除：`res/layout/*`（4 个）、`res/drawable/bg_*` 与 `card_bg.xml`（9 个）；保留 `ic_folder.xml`。
+- 平台 API 对应：`startActivityForResult`/`onActivityResult` → `rememberLauncherForActivityResult`；`ListView`/`BaseAdapter` → `LazyColumn`；`Switch`/`CheckBox` → Material3 `Switch`/`Checkbox`；`OnBackInvokedCallback` + `onBackPressed` → `BackHandler`；`textIsSelectable` → `SelectionContainer`；`Handler` 1 Hz ticker → `LaunchedEffect` + `delay(1000)`；`onStart/onStop` 订阅 → `LifecycleEventObserver` + `DisposableEffect`。
+- 验证：`./gradlew assembleDebug` **BUILD SUCCESSFUL**；APK `app/build/outputs/apk/debug/app-debug.apk` **11,061,973 字节**（debug 不混淆，Compose runtime/material3 带来的体积增长；旧 APK 966K/990K）；`./gradlew :feature:link:testDebugUnitTest` **6 tests, 0 failures**（`HomeModelTest`）；`./gradlew :core:protocol:test` 13 tests 通过；合并清单仍含 `MainActivity`(LAUNCHER)、`DirectoryPickerActivity`、`LinkService`。
+- **未做**：真机/模拟器运行时回归（本机无连接设备与 AVD 镜像）——首帧、系统栏 insets、圆盘勾选、SAF 授权往返、旋转后状态保持需在真机核对。
+- 已知取舍：Compose 没有原 XML 的逐像素保证，行高用近似 `lineHeight`；饼图/波纹用 Material 默认 ripple（比原 `ripple` drawable 略大）；`DirectoryPickerState` 未做进程死亡恢复（`rememberSaveable`/`SavedStateHandle`），与迁移前一致（依赖 `configChanges` 不重建）。
 
 ## 8. 边界与暂不做
 
 - 只有 1 个 feature，不提前拆 `:ui:kit`、`:feature:home`、`:feature:picker`；出现第二个功能域（如配对页、设置页）时再从 `:feature:link` 抽 kit。
-- 不做多 flavor、动态特性模块、Compose、协程、KMP。
+- 不做多 flavor、动态特性模块、KMP；业务层不引入协程与 DI 框架（协程只用于 Compose UI 内的 `LaunchedEffect`）。
 - 传输不按未来可能出现的 USB/热点再预拆模块；新传输进 `:transport` 新子包即可。
 - P1 的配对/TLS 属于协议扩展：进 `:core:protocol`（新增命名空间）与 `:transport`（连接层），不新开模块。

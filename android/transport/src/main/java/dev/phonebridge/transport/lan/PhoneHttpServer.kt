@@ -45,12 +45,16 @@ import java.util.concurrent.Executors
  */
 class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
 
+    @Volatile
     private var serverSocket: ServerSocket? = null
     private var pool: ExecutorService? = null
     private var discovery: DiscoveryResponder? = null
 
     @Volatile
     private var running = false
+
+    @Volatile
+    private var boundPort: Int = 0
 
     @Volatile
     private var roots: List<ServedRoot> = emptyList()
@@ -74,20 +78,15 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         this.deviceId = device.deviceId
         this.deviceName = device.deviceName
 
-        val ss = ServerSocket()
-        try {
-            ss.reuseAddress = true
-            ss.bind(InetSocketAddress(port))
-        } catch (e: Exception) {
-            runCatching { ss.close() }
-            throw LinkFailure.Fatal("HTTP 端口 $port 绑定失败：${e.message ?: e.javaClass.simpleName}")
-        }
+        // Binding failure is fatal: the service cannot serve at all.
+        val ss = bindServer(port)
         serverSocket = ss
         running = true
         val executor = Executors.newCachedThreadPool()
         pool = executor
         val bound = ss.localPort
-        executor.execute { acceptLoop(ss, executor) }
+        boundPort = bound
+        executor.execute { acceptLoop(executor) }
 
         // UDP discovery is optional: failure only degrades discovery, HTTP keeps serving.
         discovery?.stop()
@@ -113,13 +112,50 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         pool = null
     }
 
-    private fun acceptLoop(ss: ServerSocket, executor: ExecutorService) {
+    private fun bindServer(port: Int): ServerSocket {
+        val ss = ServerSocket()
+        try {
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress(port))
+            return ss
+        } catch (e: Exception) {
+            runCatching { ss.close() }
+            throw LinkFailure.Fatal("HTTP 端口 $port 绑定失败：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * Accept loop. If the OS aborts the listening socket (network change / doze), the old
+     * socket stops accepting forever, so rebuild it on the same port instead of exiting.
+     */
+    private fun acceptLoop(executor: ExecutorService) {
         while (running) {
+            val ss = serverSocket
+            if (ss == null) {
+                if (!rebind()) {
+                    try {
+                        Thread.sleep(300)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                continue
+            }
             val socket = try {
                 ss.accept()
             } catch (e: Exception) {
-                if (running) log("accept 失败：${e.message}")
-                break
+                if (!running) break
+                log("accept 失败：${e.message}；重建 HTTP 监听")
+                runCatching { ss.close() }
+                if (serverSocket === ss) serverSocket = null
+                if (!rebind()) {
+                    try {
+                        Thread.sleep(300)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+                continue
             }
             try {
                 executor.execute {
@@ -136,6 +172,19 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
                 runCatching { socket.close() }
                 break
             }
+        }
+    }
+
+    private fun rebind(): Boolean {
+        val port = boundPort
+        if (port <= 0 || !running) return false
+        return try {
+            serverSocket = bindServer(port)
+            log("HTTP 监听已重建：端口 $port")
+            true
+        } catch (e: Exception) {
+            log("HTTP 监听重建失败：${e.message ?: e.javaClass.simpleName}")
+            false
         }
     }
 

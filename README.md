@@ -17,9 +17,9 @@ phonebridge/
 │  ├─ src/workspace.ts           # 落盘、sha256、工作区边界
 │  ├─ src/mock-phone.ts          # 模拟手机（同协议的本地目录实现）
 │  └─ test/smoke.mjs             # 端到端 smoke 测试（23 项断言）
-└─ android/                      # 手机端伴侣 App（Kotlin，零第三方依赖，7 个 Gradle 模块）
+└─ android/                      # 手机端伴侣 App（Kotlin + Jetpack Compose，7 个 Gradle 模块）
    ├─ app/                       # :app          Application/AppGraph 手工装配 · 权限/主题/图标 · Manifest 合并
-   ├─ feature/link/              # :feature:link Home(MainActivity) + Picker(DirectoryPickerActivity) + kit(EdgeToEdge) + 布局/drawable
+   ├─ feature/link/              # :feature:link Compose UI：Home(MainActivity + HomeRoute/HomeScreen + HomeModel) + Picker(DirectoryPickerActivity + Route/Screen + DirectoryPickerState) + kit(Theme/EdgeToEdge)
    ├─ service/                   # :service      LinkService(薄壳) · LinkOrchestrator · LinkNotification · WakeLockHolder · DeviceIdentity · LinkHost
    ├─ transport/                 # :transport    lan/(PhoneHttpServer + UDP DiscoveryResponder) · nearby/(BLE 广播/GATT + P2P GO)
    ├─ core/runtime/              # :core:runtime LinkStatus/StatusStore · LinkLog · LinkCommand/LinkActions · 传输接口(LanNode/BleNode/P2pNode) · Net · PermissionGate
