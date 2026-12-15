@@ -1,0 +1,219 @@
+package dev.phonebridge.service
+
+import android.content.Context
+import dev.phonebridge.protocol.Protocol
+import dev.phonebridge.runtime.ComponentState
+import dev.phonebridge.runtime.LinkEvent
+import dev.phonebridge.runtime.LinkStatus
+import dev.phonebridge.runtime.Net
+import dev.phonebridge.runtime.P2pInfo
+import dev.phonebridge.runtime.P2pStatus
+import dev.phonebridge.storage.ServedRoots
+import dev.phonebridge.transport.lan.PhoneHttpServer
+import dev.phonebridge.transport.nearby.BleRendezvousNode
+import dev.phonebridge.transport.nearby.P2pGroupOwner
+
+/**
+ * State machine that owns every transport's lifecycle and is the single writer of
+ * [dev.phonebridge.runtime.StatusStore]. Runs on the main thread.
+ *
+ * Failure policy: HTTP server failure is fatal (teardown + release WakeLock + publish error);
+ * UDP discovery, BLE/GATT and Wi-Fi P2P failures only degrade their own component.
+ * BLE <-> P2P wiring happens here, transports never reference each other.
+ */
+class LinkOrchestrator(
+    private val context: Context,
+    private val host: LinkHost,
+    private val wakeLock: WakeLockHolder,
+) {
+    private val log: (String) -> Unit = { host.linkLog.log(it) }
+    private val lan: PhoneHttpServer = PhoneHttpServer(log)
+    private var ble: BleRendezvousNode? = null
+    private var p2p: P2pGroupOwner? = null
+
+    private var sessionActive = false
+    private var running = false
+    private var boundPort = Protocol.DEFAULT_PORT
+    private var rootLabels: List<String> = emptyList()
+    private var lanState = ComponentState.Off
+    private var discoveryState = ComponentState.Off
+    private var bleState = ComponentState.Off
+    private var p2pState: P2pStatus = P2pStatus.Off
+    private var errorText: String? = null
+
+    fun start() {
+        sessionActive = true
+        teardownComponents()
+        running = false
+        errorText = null
+        lanState = ComponentState.Off
+        discoveryState = ComponentState.Off
+        bleState = ComponentState.Off
+        p2pState = P2pStatus.Off
+        rootLabels = emptyList()
+
+        wakeLock.acquire()
+
+        val settings = host.appSettings
+        val specs = host.shareStore.loadRoots(context.contentResolver)
+        if (specs.isEmpty()) {
+            failStart("还没有选择共享目录")
+            return
+        }
+        val opened = ServedRoots.open(context.contentResolver, specs)
+        for (s in opened.skipped) log("跳过不可用的共享目录「${s.spec.name}」：${s.reason}")
+        if (opened.roots.isEmpty()) {
+            failStart("共享目录的访问授权已失效，请重新选择")
+            return
+        }
+        val roots = opened.roots
+        val device = DeviceIdentityProvider.read(context.contentResolver)
+        val emit: (LinkEvent) -> Unit = { event -> handleEvent(event) }
+
+        // 1) Same-LAN HTTP server (+ UDP discovery). Binding failure is fatal.
+        val port = try {
+            lan.start(settings.port, roots, settings.token, device, emit)
+        } catch (e: Exception) {
+            failStart(e.message ?: e.javaClass.simpleName)
+            return
+        }
+        boundPort = port
+        running = true
+        lanState = ComponentState.On
+        rootLabels = roots.map { "/${it.alias} → ${it.name}" }
+        val summary = roots.joinToString("，") { "/${it.alias} → ${it.name}" }
+        log("服务已启动：端口 $port，共享目录 ${roots.size} 个：$summary")
+
+        // 2) BLE rendezvous (advert + GATT). Non-fatal.
+        val bleNode = BleRendezvousNode(context, log)
+        ble = bleNode
+        val bleError = bleNode.start(port, device, Net.preferredLanIPv4(), emit)
+        if (bleError != null) {
+            ble = null // BleRendezvousNode already stopped itself
+            bleState = ComponentState.Degraded
+        } else {
+            bleState = ComponentState.On
+        }
+
+        // 3) Wi-Fi Direct group owner. Non-fatal, ready/failure arrives asynchronously.
+        if (settings.p2pEnabled) {
+            val owner = P2pGroupOwner(context, log)
+            p2p = owner
+            p2pState = P2pStatus.Starting
+            owner.start(emit)
+        } else {
+            p2pState = P2pStatus.Off
+            log("Wi-Fi P2P 已关闭（仅同一 Wi-Fi / 热点可用）")
+        }
+        publish()
+    }
+
+    /** Idempotent: stops every component, releases the WakeLock and publishes a stopped status. */
+    fun stop() {
+        if (!sessionActive) {
+            wakeLock.release()
+            return
+        }
+        sessionActive = false
+        teardownComponents()
+        running = false
+        rootLabels = emptyList()
+        errorText = null
+        wakeLock.release()
+        log("已断开连接，服务停止")
+        publish()
+    }
+
+    private fun failStart(reason: String) {
+        sessionActive = false
+        teardownComponents()
+        running = false
+        rootLabels = emptyList()
+        errorText = reason
+        log("启动失败：$reason")
+        wakeLock.release()
+        publish()
+    }
+
+    private fun teardownComponents() {
+        val owner = p2p
+        p2p = null
+        p2pState = P2pStatus.Off
+        owner?.stop()
+
+        val bleNode = ble
+        ble = null
+        bleNode?.setP2pReady(false)
+        bleNode?.stop()
+        bleState = ComponentState.Off
+
+        lan.stop()
+        lanState = ComponentState.Off
+        discoveryState = ComponentState.Off
+    }
+
+    private fun handleEvent(event: LinkEvent) {
+        if (!sessionActive) return
+        when (event) {
+            is LinkEvent.UdpState -> {
+                if (event.ok) {
+                    discoveryState = ComponentState.On
+                    log("UDP 自动发现已开启：端口 ${Protocol.DISCOVERY_PORT}")
+                } else {
+                    discoveryState = ComponentState.Degraded
+                    log("UDP 发现未能启动（不影响手动填地址）：${event.reason}")
+                }
+            }
+            is LinkEvent.BleState -> {
+                if (event.ok) {
+                    bleState = ComponentState.On
+                    log("BLE 广播已开启（可连接；支持 BLE 的电脑会先读连接信息再走 P2P）")
+                } else {
+                    bleState = ComponentState.Degraded
+                    log("BLE 广播未开启：${event.reason}（不影响 UDP 发现；需开启蓝牙并授予「附近设备」权限）")
+                }
+            }
+            is LinkEvent.GattState -> {
+                if (event.ok) {
+                    log("BLE GATT 会合服务已开启")
+                } else {
+                    log("BLE GATT 未开启：${event.reason}（BLE 只能提供地址线索）")
+                }
+            }
+            is LinkEvent.P2pReady -> {
+                if (!running) return
+                p2pState = P2pStatus.On(event.ip, event.network, event.ownerName)
+                log("Wi-Fi P2P 已开启：网络 ${event.network ?: "?"}，本机 IP ${event.ip}，P2P 设备名 ${event.ownerName ?: "?"}")
+                val node = ble
+                if (node != null) {
+                    node.updateP2pInfo(P2pInfo(event.ip, event.network, event.ownerName))
+                    node.setP2pReady(true)
+                    log("BLE GATT 已写入 P2P 连接信息，广播标记 P2P 就绪；电脑可 BLE 会合后加入组")
+                }
+                publish()
+            }
+            is LinkEvent.P2pFailed -> {
+                if (!running) return
+                p2pState = P2pStatus.Failed(event.reason)
+                log("Wi-Fi P2P 未开启：${event.reason}（不影响同一 Wi-Fi / 热点使用）")
+                publish()
+            }
+        }
+    }
+
+    private fun publish() {
+        host.statusStore.publish(
+            LinkStatus(
+                running = running,
+                port = boundPort,
+                roots = rootLabels,
+                error = errorText,
+                wakeLockHeld = wakeLock.isHeld,
+                lan = lanState,
+                discovery = discoveryState,
+                ble = bleState,
+                p2p = p2pState,
+            ),
+        )
+    }
+}
