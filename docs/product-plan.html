@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PhoneBridge 产品体验规划</title>
+<style>
+  :root{
+    --bg:#F4F7F7; --card:#FFFFFF; --ink:#12201E; --body:#3B4B49; --muted:#74837F; --faint:#9AA7A4;
+    --line:#E3EAE8; --teal:#0F766E; --teal-soft:#E4F3F0; --mint:#5EEAD4;
+    --amber:#B45309; --amber-soft:#FDF3E3; --red:#B91C1C; --red-soft:#FDECEC; --blue:#1D4ED8; --blue-soft:#E8EEFD;
+    --radius:14px;
+  }
+  *{box-sizing:border-box;}
+  html{scroll-behavior:smooth;}
+  body{
+    margin:0; background:var(--bg); color:var(--body);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
+    font-size:15px; line-height:1.72; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:1040px; margin:0 auto; padding:0 24px 96px;}
+  /* hero */
+  .hero{padding:56px 0 28px;}
+  .kicker{font-size:12px; letter-spacing:.14em; text-transform:uppercase; color:var(--teal); font-weight:700;}
+  h1{font-size:34px; line-height:1.25; color:var(--ink); margin:10px 0 12px; letter-spacing:-.01em;}
+  .lede{font-size:16px; color:var(--body); max-width:760px; margin:0;}
+  .meta{display:flex; gap:10px; flex-wrap:wrap; margin-top:18px;}
+  .chip{display:inline-flex; align-items:center; gap:6px; padding:5px 12px; border-radius:999px; font-size:12.5px; font-weight:600; background:var(--teal-soft); color:var(--teal);}
+  .chip.gray{background:#E9EEED; color:#56635F;}
+  .chip.amber{background:var(--amber-soft); color:var(--amber);}
+  /* toc */
+  .toc{position:sticky; top:0; z-index:20; background:rgba(244,247,247,.92); backdrop-filter:blur(8px); border-bottom:1px solid var(--line); margin:0 -24px 8px; padding:10px 24px; display:flex; gap:6px; flex-wrap:wrap;}
+  .toc a{font-size:13px; color:var(--body); text-decoration:none; padding:5px 11px; border-radius:8px; font-weight:600;}
+  .toc a:hover{background:var(--teal-soft); color:var(--teal);}
+  /* sections */
+  section{margin-top:46px;}
+  .sec-head{display:flex; align-items:baseline; gap:12px; margin-bottom:6px;}
+  .sec-no{font-size:13px; font-weight:800; color:var(--teal); font-family:ui-monospace,Consolas,monospace;}
+  h2{font-size:23px; color:var(--ink); margin:0; letter-spacing:-.01em;}
+  h3{font-size:16.5px; color:var(--ink); margin:26px 0 10px;}
+  h4{font-size:14px; color:var(--ink); margin:16px 0 6px;}
+  p{margin:8px 0;}
+  .card{background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:20px 22px; margin-top:14px;}
+  .grid2{display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-top:14px;}
+  .grid3{display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin-top:14px;}
+  @media (max-width:860px){.grid2,.grid3{grid-template-columns:1fr;}}
+  /* callouts */
+  .callout{border-left:4px solid var(--teal); background:var(--card); border-radius:0 var(--radius) var(--radius) 0; padding:14px 18px; margin-top:14px;}
+  .callout.warn{border-left-color:var(--amber);}
+  .callout.danger{border-left-color:var(--red);}
+  .callout .t{font-weight:700; color:var(--ink); font-size:14px; margin-bottom:2px;}
+  /* tables */
+  table{width:100%; border-collapse:separate; border-spacing:0; margin-top:12px; font-size:13.5px; background:var(--card); border:1px solid var(--line); border-radius:12px; overflow:hidden;}
+  th{text-align:left; background:#F0F5F4; color:var(--ink); font-weight:700; padding:10px 14px; font-size:12.5px; letter-spacing:.02em;}
+  td{padding:10px 14px; border-top:1px solid var(--line); vertical-align:top;}
+  tr:first-child td{border-top:none;}
+  td.k{font-weight:700; color:var(--ink); white-space:nowrap;}
+  code{font-family:ui-monospace,Consolas,Menlo,monospace; font-size:12.5px; background:#EEF3F2; color:#0B4F4B; padding:1px 6px; border-radius:5px;}
+  /* badges */
+  .b{display:inline-block; font-size:11.5px; font-weight:700; padding:2px 8px; border-radius:999px; white-space:nowrap;}
+  .b.keep{background:#E9EEED; color:#4B5A57;}
+  .b.up{background:var(--blue-soft); color:var(--blue);}
+  .b.new{background:var(--teal-soft); color:var(--teal);}
+  .b.m1{background:#DCFCE7; color:#166534;}
+  .b.m2{background:var(--amber-soft); color:var(--amber);}
+  .b.m3{background:#EDE9FE; color:#5B21B6;}
+  .b.no{background:var(--red-soft); color:var(--red);}
+  ul,ol{margin:8px 0; padding-left:22px;}
+  li{margin:5px 0;}
+  li::marker{color:var(--teal);}
+  .small{font-size:12.5px; color:var(--muted);}
+  /* pipeline */
+  .pipe{display:flex; align-items:stretch; gap:0; margin-top:16px; flex-wrap:wrap;}
+  .pipe .node{flex:1; min-width:170px; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px;}
+  .pipe .node .nt{font-weight:700; color:var(--ink); font-size:13.5px; margin-bottom:4px;}
+  .pipe .node .nd{font-size:12.5px; color:var(--muted); line-height:1.6;}
+  .pipe .arrow{display:flex; align-items:center; justify-content:center; width:34px; color:var(--faint); font-size:18px; flex:none;}
+  .pipe .node.blocked{background:#F7F9F9; border-style:dashed; opacity:.85;}
+  .pipe .node.allowed{border-color:#9FD9D0; box-shadow:0 0 0 3px rgba(15,118,110,.06);}
+  .pipe .node.allowed .nt{color:var(--teal);}
+  /* phone mockups */
+  .phones{display:flex; gap:22px; flex-wrap:wrap; margin-top:18px;}
+  .phone-col{flex:1; min-width:270px; max-width:330px;}
+  .phone-cap{font-size:12.5px; color:var(--muted); margin-top:10px; line-height:1.6;}
+  .phone-cap b{color:var(--ink);}
+  .phone{background:#16211F; border-radius:30px; padding:9px; box-shadow:0 18px 40px rgba(15,40,36,.16);}
+  .screen{background:#F7FAF9; border-radius:22px; overflow:hidden; min-height:470px; display:flex; flex-direction:column;}
+  .s-top{display:flex; align-items:center; justify-content:space-between; padding:12px 12px 8px; font-size:11.5px; color:var(--muted);}
+  .s-title{font-size:12.5px; font-weight:700; color:var(--ink);}
+  .s-pill{font-size:10.5px; font-weight:700; background:var(--teal); color:#fff; border-radius:999px; padding:3px 10px;}
+  .s-body{padding:4px 12px 12px; display:flex; flex-direction:column; gap:8px; flex:1;}
+  .s-h{font-size:14px; font-weight:800; color:var(--ink); line-height:1.4;}
+  .s-sub{font-size:10.5px; color:var(--muted); line-height:1.5;}
+  .pcard{background:#fff; border:1px solid var(--line); border-radius:11px; padding:9px 10px; display:flex; align-items:center; gap:9px;}
+  .pcard .ic{width:28px; height:28px; border-radius:8px; background:var(--teal-soft); color:var(--teal); display:flex; align-items:center; justify-content:center; font-size:13px; font-weight:800; flex:none;}
+  .pcard .nm{font-size:11.5px; font-weight:700; color:var(--ink); line-height:1.3;}
+  .pcard .pt{font-size:9.5px; color:var(--faint); font-family:ui-monospace,Consolas,monospace; line-height:1.3;}
+  .pcard .act{margin-left:auto; font-size:10px; font-weight:700; color:var(--teal); background:var(--teal-soft); border-radius:7px; padding:3px 8px; white-space:nowrap;}
+  .pcard.done .act{background:#E9EEED; color:#56635F;}
+  .pbtn{margin-top:auto; background:var(--teal); color:#fff; text-align:center; border-radius:10px; padding:9px; font-size:11.5px; font-weight:700;}
+  .pbtn.ghost{background:transparent; color:var(--teal); border:1px solid #BFE3DD; margin-top:0;}
+  .locs{display:flex; gap:5px; flex-wrap:wrap;}
+  .loc{font-size:9.5px; font-weight:700; padding:3px 8px; border-radius:999px; background:#E9EEED; color:var(--body);}
+  .loc.on{background:var(--teal-soft); color:var(--teal);}
+  .crumb{font-size:9.5px; color:var(--muted); font-family:ui-monospace,Consolas,monospace; padding:2px 0;}
+  .row{display:flex; align-items:center; gap:8px; padding:8px 9px; border-radius:9px; background:#fff; border:1px solid var(--line);}
+  .row.sel{background:#EDF8F6; border-color:#9FD9D0;}
+  .row .fn{font-size:11px; font-weight:600; color:var(--ink); flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;}
+  .row .ck{width:18px; height:18px; border-radius:50%; border:1.5px solid #C6D2CF; flex:none; display:flex; align-items:center; justify-content:center; font-size:10px; color:#fff;}
+  .row.sel .ck{background:var(--teal); border-color:var(--teal);}
+  .row .fi{width:16px; height:16px; border-radius:4px; background:#DDEBE8; flex:none;}
+  .s-bottom{margin-top:auto; border-top:1px solid var(--line); background:#fff; padding:8px 12px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;}
+  .selchip{font-size:9.5px; font-weight:700; background:var(--teal-soft); color:var(--teal); border-radius:999px; padding:2px 7px;}
+  .aliasline{display:flex; align-items:center; gap:8px; background:#fff; border:1px solid var(--line); border-radius:10px; padding:8px 10px;}
+  .aliasline .al{font-family:ui-monospace,Consolas,monospace; font-size:10.5px; font-weight:700; color:var(--teal); background:var(--teal-soft); border-radius:6px; padding:2px 7px; white-space:nowrap;}
+  .aliasline .src{font-size:9.5px; color:var(--muted); line-height:1.35;}
+  .aliasline .src b{color:var(--ink); display:block; font-size:10.5px;}
+  .warnline{font-size:9.5px; background:var(--amber-soft); color:var(--amber); border-radius:8px; padding:6px 8px; line-height:1.5;}
+  /* steps */
+  .steps{display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin-top:16px;}
+  @media (max-width:860px){.steps{grid-template-columns:1fr 1fr;}}
+  .step{background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px;}
+  .step .n{width:24px; height:24px; border-radius:50%; background:var(--teal); color:#fff; font-size:12px; font-weight:800; display:flex; align-items:center; justify-content:center; margin-bottom:8px;}
+  .step .st{font-weight:700; color:var(--ink); font-size:13.5px; margin-bottom:4px;}
+  .step .sd{font-size:12.5px; color:var(--muted); line-height:1.6;}
+  .step .goal{font-size:11.5px; color:var(--teal); margin-top:8px; font-weight:600;}
+  /* problem list */
+  .prob{display:grid; grid-template-columns:26px 1fr; gap:10px; padding:11px 0; border-top:1px solid var(--line);}
+  .prob:first-of-type{border-top:none;}
+  .prob .pn{font-family:ui-monospace,Consolas,monospace; font-size:12px; font-weight:800; color:var(--red); padding-top:2px;}
+  .prob .pt{font-weight:700; color:var(--ink); font-size:13.5px;}
+  .prob .pd{font-size:12.5px; color:var(--body); line-height:1.65;}
+  .prob .pd em{font-style:normal; color:var(--muted);}
+  /* roadmap */
+  .road{display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin-top:14px;}
+  @media (max-width:860px){.road{grid-template-columns:1fr;}}
+  .ms{background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:18px; border-top:4px solid var(--teal);}
+  .ms.m2{border-top-color:#D97706;}
+  .ms.m3{border-top-color:#7C3AED;}
+  .ms .mt{font-size:12px; font-weight:800; letter-spacing:.08em; color:var(--teal);}
+  .ms.m2 .mt{color:var(--amber);} .ms.m3 .mt{color:#6D28D9;}
+  .ms .mn{font-size:16px; font-weight:800; color:var(--ink); margin:4px 0 2px;}
+  .ms .md{font-size:12.5px; color:var(--muted); margin-bottom:10px;}
+  .ms ul{padding-left:18px; margin:6px 0;}
+  .ms li{font-size:12.8px; margin:4px 0;}
+  .ms .acc{margin-top:12px; padding-top:10px; border-top:1px dashed var(--line); font-size:12px; color:var(--body);}
+  .ms .acc b{color:var(--ink);}
+  footer{margin-top:60px; padding-top:20px; border-top:1px solid var(--line); font-size:12.5px; color:var(--muted);}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="hero">
+    <div class="kicker">PhoneBridge · 产品规划</div>
+    <h1>可访问的手机文件，做到什么程度</h1>
+    <p class="lede">范围边界、默认目录还是用户选择、选择器的交互改版，以及 MCP 工具该补哪些能力。基于当前 P0 代码现状（6 个 MCP 工具、SAF 只读、最多 20 个根）给出可落地的取舍与顺序。</p>
+    <div class="meta">
+      <span class="chip">2026-12-16</span>
+      <span class="chip gray">适用版本 0.1.0</span>
+      <span class="chip gray">Android SAF 只读</span>
+      <span class="chip amber">结论先行：不做静默默认目录，做「预设 + 一键授权」</span>
+    </div>
+  </header>
+
+  <nav class="toc">
+    <a href="#s0">摘要</a>
+    <a href="#s1">1 范围模型</a>
+    <a href="#s2">2 默认目录 vs 用户选择</a>
+    <a href="#s3">3 选择交互改版</a>
+    <a href="#s4">4 MCP 能力矩阵</a>
+    <a href="#s5">5 路线图</a>
+    <a href="#s6">6 风险与取舍</a>
+  </nav>
+
+  <!-- 0 摘要 -->
+  <section id="s0">
+    <div class="sec-head"><span class="sec-no">00</span><h2>摘要：五个决定</h2></div>
+    <div class="card">
+      <ol>
+        <li><b>范围上，手机不是网盘，是 Agent 的「外设文件夹」。</b>只暴露用户亲手授权并看得见的目录，不做全盘浏览、不碰 <code>Android/data</code>、不读相册库/通讯录/短信。把「看得见 → 找得到 → 拿得到 → 放得进」四层定义清楚，v1 只做到前三层。</li>
+        <li><b>默认目录：不做静默默认，做「推荐预设 + 一键授权」。</b>Android 11+ 的 SAF 本来就禁止授权内部存储根和 SD 卡根，想免授权只能走 MediaStore 媒体权限——那会打破「只申请 SAF 读权限」的隐私定位，且只能读媒体不能读文档。所以把默认目录做成引导页上的预设卡片，点一下直达系统选择器的目标路径。</li>
+        <li><b>选择体验：把「授权」和「挑目录」拆成两步，每一步只让用户做一个决定。</b>先给预设卡片一键授权，再进应用内选择页做精细调整；保存前用一张确认单把「Agent 将看到什么」摆出来，别名可改、父子重叠去重。</li>
+        <li><b>MCP 侧先补「找得到、看得见」：</b>近期文件、递归概览、搜索过滤、内联缩略图、增量/批量下载、状态带统计。这些都是不改协议大框架、收益最直接的。</li>
+        <li><b>写入（P2）放最后，但先用「分享到 PhoneBridge」的收件箱打通反向链路。</b>用户主动从任何 App 分享文件进 <code>/inbox</code>，比给 Agent 全盘写权限安全得多，也更好用。</li>
+      </ol>
+    </div>
+  </section>
+
+  <!-- 1 范围 -->
+  <section id="s1">
+    <div class="sec-head"><span class="sec-no">01</span><h2>可访问的手机文件，要做到什么程度</h2></div>
+    <p>用「Agent 的四个动作」来定义范围，比按文件夹类型罗列更稳：<b>看得见（发现）、找得到（检索）、拿得到（获取）、放得进（回写）</b>。当前 P0 在「拿得到」上是完整的（列目录、stat、读文本、下载），「找得到」只有一个 3 秒超时、2 万节点上限的名称子串搜索，「看得见」只有一条根路径名。</p>
+
+    <div class="pipe">
+      <div class="node blocked"><div class="nt">手机全部存储</div><div class="nd">相册库、Download、文档、微信目录……<br>Agent 不可直接访问</div></div>
+      <div class="arrow">→</div>
+      <div class="node allowed"><div class="nt">用户授权的目录</div><div class="nd">SAF 树授权，持久读权限<br>上限 20 个根，可随时移除</div></div>
+      <div class="arrow">→</div>
+      <div class="node"><div class="nt">虚拟根 /camera /download …</div><div class="nd">每个授权目录一个根<br>别名即 Agent 看到的路径</div></div>
+      <div class="arrow">→</div>
+      <div class="node"><div class="nt">MCP 工具</div><div class="nd">status / list_dir / stat / search / read_text / fetch<br>+ 本规划新增</div></div>
+    </div>
+
+    <h3>1.1 四层能力，v1 做到哪</h3>
+    <table>
+      <tr><th style="width:110px">层</th><th>要做到什么</th><th style="width:150px">现状</th><th style="width:120px">目标版本</th></tr>
+      <tr>
+        <td class="k">看得见</td>
+        <td>Agent 一次 <code>status</code> 就知道有哪些根、各是什么、多少文件、多大、是否可写、哪些授权失效；用户首页也能看到同一份「Agent 可见范围」。</td>
+        <td><span class="b no">缺</span> 只有 path + name，失效根被静默跳过</td>
+        <td><span class="b m1">M1</span> status 增强</td>
+      </tr>
+      <tr>
+        <td class="k">找得到</td>
+        <td>按名称、类型、时间、大小找；「最近的文件」一次调用；大目录不靠现场深搜，走手机端索引。</td>
+        <td><span class="b no">弱</span> 仅名称子串，20000 节点 / 3000 ms 上限，超限截断</td>
+        <td><span class="b m1">M1</span> 过滤 <span class="b m2">M2</span> 索引</td>
+      </tr>
+      <tr>
+        <td class="k">拿得到</td>
+        <td>小文本内联读（含 GBK 等编码）；图片先给缩略图让 Agent「看」；大文件流式落到电脑工作区，支持增量跳过与批量。</td>
+        <td><span class="b up">可用</span> fetch 完整，但每次全量、单文件、无预览</td>
+        <td><span class="b m1">M1</span> 增量/批量/缩略图</td>
+      </tr>
+      <tr>
+        <td class="k">放得进</td>
+        <td>用户主动分享进 <code>/inbox</code>（P1）；Agent 写手机（P2，默认关、根级可写、删除进回收站、手机确认）。</td>
+        <td><span class="b no">无</span> 只读，写接口返回 <code>read_only</code></td>
+        <td><span class="b m2">M2</span> inbox <span class="b m3">M3</span> 写入</td>
+      </tr>
+    </table>
+
+    <h3>1.2 明确不做（v1 边界）</h3>
+    <div class="grid2">
+      <div class="card" style="margin-top:0">
+        <h4 style="margin-top:0;color:var(--teal)">做</h4>
+        <ul>
+          <li>用户授权的任意 SAF 目录（内部存储、SD 卡、U 盘），含其子目录</li>
+          <li>照片、截图、下载文件、文档、录音/音频、压缩包等普通文件</li>
+          <li>只读访问；P2 起按根授权写</li>
+          <li>局域网 + 热点 + Wi-Fi Direct，现有三通道发现</li>
+        </ul>
+      </div>
+      <div class="card" style="margin-top:0">
+        <h4 style="margin-top:0;color:var(--red)">不做</h4>
+        <ul>
+          <li>全盘浏览 / 任意路径访问（授权范围外一律不可达，这是卖点不是限制）</li>
+          <li><code>Android/data</code>、<code>Android/obb</code>（系统就不让 SAF 选）</li>
+          <li>相册库全量、通讯录、短信、通话记录、通知、剪贴板 —— 不属于「文件外设」，要做得另立「能力包」并单独授权</li>
+          <li>手机端 OCR / PDF / Office 解析（fetch 回电脑用本地工具做，手机不做重活）</li>
+          <li>后台常驻监听新文件自动推送（隐私观感差、耗电、ROM 杀进程不可靠）</li>
+        </ul>
+      </div>
+    </div>
+
+    <h3>1.3 体验验收指标</h3>
+    <table>
+      <tr><th>指标</th><th>目标</th><th>怎么量</th></tr>
+      <tr><td class="k">首次可用</td><td>全新安装到 Agent 能列出照片 ≤ 60 秒、≤ 4 次点击</td><td>真机录屏计时（预设卡片 → 系统允许 → 保存 → status）</td></tr>
+      <tr><td class="k">大目录列表</td><td>1 万文件目录：首屏 ≤ 1 s，翻页 ≤ 500 ms</td><td>DCIM/Camera 实测，记录 list 耗时</td></tr>
+      <tr><td class="k">搜索</td><td>≤ 2 万节点的根，2 s 内返回且不截断</td><td>对比现场深搜与索引两种实现</td></tr>
+      <tr><td class="k">取图</td><td>缩略图 ≤ 500 ms，体积 ≤ 300 KB</td><td>10 张 12 MP 照片取 P50 / P95</td></tr>
+      <tr><td class="k">可解释</td><td>每个根的数量/大小/状态首页与 status 一致；移除后下一次调用即不可见</td><td>改根后重查 status + list</td></tr>
+    </table>
+  </section>
+
+  <!-- 2 默认目录 vs 用户选择 -->
+  <section id="s2">
+    <div class="sec-head"><span class="sec-no">02</span><h2>默认目录还是用户选择</h2></div>
+    <p>这个问题在 Android 上不是纯产品偏好，先被系统能力框住了，再谈体验。</p>
+
+    <h3>2.1 四条路的代价</h3>
+    <table>
+      <tr><th style="width:150px">方案</th><th>用户操作</th><th>能读到什么</th><th>代价</th><th style="width:80px">结论</th></tr>
+      <tr>
+        <td class="k">A. 静默默认共享<br><span class="small">App 自动暴露 DCIM/Download/Documents</span></td>
+        <td>零操作</td>
+        <td>只有 MediaStore 媒体（图/视频/音频），文档读不到</td>
+        <td>要申请 <code>READ_MEDIA_*</code> 运行时权限；违背「只申请 SAF 读权限」的隐私定位；文档类场景直接缺一半</td>
+        <td><span class="b no">否决</span></td>
+      </tr>
+      <tr>
+        <td class="k">B. 纯手动选择<br><span class="small">现状</span></td>
+        <td>首启直接弹系统选择器 → 自己翻到目标目录 → 允许 → 回应用内勾选</td>
+        <td>任意 SAF 目录</td>
+        <td>用户不知道要选什么；Android 11+ 点「内部存储」会提示无法选择；路径要手翻，首次流失最高</td>
+        <td><span class="b no">改进</span></td>
+      </tr>
+      <tr>
+        <td class="k">C. 推荐预设 + 一键授权<br><span class="small">本规划推荐</span></td>
+        <td>引导页点 2–3 张预设卡片，每张只在系统弹窗点一次「允许」</td>
+        <td>任意 SAF 目录；预设覆盖相机/截图/下载/文档/录音</td>
+        <td>仍需用户逐目录确认（这是特性不是缺陷）；预设路径要按机型探测存在性；部分厂商文件选择器忽略初始路径</td>
+        <td><span class="b new">采用</span></td>
+      </tr>
+      <tr>
+        <td class="k">D. 媒体库增强根<br><span class="small">P1 可选</span></td>
+        <td>授权「照片和视频」权限后直接出「相册/截图」根，按日期、相册聚合</td>
+        <td>仅媒体，但检索快、有缩略图、能按相册浏览</td>
+        <td>多一组运行时权限；与 SAF 根并存时要有清晰区分（媒体根 vs 文件夹根）</td>
+        <td><span class="b m2">M2 评估</span></td>
+      </tr>
+    </table>
+
+    <div class="callout">
+      <div class="t">决定：默认 = 预设卡片，不是默认目录</div>
+      「默认目录」本质是省掉用户的授权动作，但 Android 的安全模型和本产品「授权即边界」的前提都不允许省。能省的是<b>找路径和翻目录</b>的成本——把用户本来就要点的「允许」提前到一张看得懂的卡片上。D 方案作为相册场景的加速器留到 M2，等索引做完再评估是否值得多要一组权限。
+    </div>
+
+    <h3>2.2 预设清单（存在才显示，不写死）</h3>
+    <table>
+      <tr><th>卡片</th><th>目标路径（内部存储）</th><th>说明</th></tr>
+      <tr><td class="k">相机照片</td><td><code>DCIM/Camera</code></td><td>最常用，放第一张</td></tr>
+      <tr><td class="k">截图</td><td><code>Pictures/Screenshots</code>；部分 ROM 在 <code>DCIM/Screenshots</code></td><td>两处探测，都存在时合并提示</td></tr>
+      <tr><td class="k">下载</td><td><code>Download</code></td><td>文件传输主力</td></tr>
+      <tr><td class="k">文档</td><td><code>Documents</code></td><td>PDF / Office</td></tr>
+      <tr><td class="k">录音与音频</td><td><code>Recordings</code>、<code>Music</code></td><td>转写场景</td></tr>
+      <tr><td class="k">微信保存的文件</td><td><code>Android/media/com.tencent.mm/Download</code></td><td>可被 SAF 选中；不存在就不显示</td></tr>
+    </table>
+    <p class="small">实现要点：路径存在性用 <code>Environment.getExternalStorageDirectory()</code> 拼出后经 SAF/文件 API 探测；系统选择器用 <code>DocumentsContract.EXTRA_INITIAL_URI</code> 指向目标目录的 document URI，用户进系统页面直接停在目标目录，只需点「允许」。厂商文件选择器忽略该参数时，卡片上保留一行「在系统页面里找到：内部存储 › DCIM › Camera」兜底提示。</p>
+  </section>
+
+  <!-- 3 交互改版 -->
+  <section id="s3">
+    <div class="sec-head"><span class="sec-no">03</span><h2>选择交互改版</h2></div>
+    <p>先把现状的问题说具体，再给目标流程。</p>
+
+    <h3>3.1 现状的七个问题（按用户影响排序）</h3>
+    <div class="card">
+      <div class="prob"><div class="pn">P1</div><div><div class="pt">首启直接弹系统文件选择器，没有任何解释</div><div class="pd"><code>DirectoryPickerRoute</code> 首次进入自动 <code>pickTree()</code>。用户看到的是文件管理器界面，不知道要选什么、为什么；Android 11+ 选内部存储根还会被系统拒绝，直接卡住。 <em>证据：DirectoryPickerScreen.kt 的 LaunchedEffect 自动拉起。</em></div></div></div>
+      <div class="prob"><div class="pn">P2</div><div><div class="pt">中文目录名 → 别名退化成 /dir、/dir-2</div><div class="pd"><code>ShareStore.allocateAlias</code> 只保留 <code>[a-z0-9]</code>，其余折叠成 <code>-</code>，中文名折叠后为空就回退 <code>dir</code>。用户选了「微信图片」「10086截图」，Agent 看到一串 <code>/dir</code>，根本不知道是什么；用户也没有任何入口改别名。</div></div></div>
+      <div class="prob"><div class="pn">P3</div><div><div class="pt">「进入」和「勾选」两套手势挤在一行，没有视觉区分</div><div class="pd">点行进入下一级、点右侧 Checkbox 勾选；Checkbox 只有本体可点（远小于 48 dp），选中后行没有任何底色变化，路径栏又是单行省略、不可回跳。</div></div></div>
+      <div class="prob"><div class="pn">P4</div><div><div class="pt">保存前看不到「Agent 将看到什么」</div><div class="pd">底部只有一行「已选 N 个目录」。「完成」在 0 选时也可点，会静默清空全部共享；别名、文件数、父子重叠都不展示。</div></div></div>
+      <div class="prob"><div class="pn">P5</div><div><div class="pt">父目录与子目录可同时勾选，重复暴露且无提示</div><div class="pd">选了 <code>DCIM</code> 又选 <code>DCIM/Camera</code>，两个根各自可访问同一批文件；搜索会命中两次，Agent 侧也困惑。</div></div></div>
+      <div class="prob"><div class="pn">P6</div><div><div class="pt">授权失效被静默吞掉</div><div class="pd"><code>ServedRoots.open</code> 把打不开的根放进 <code>skipped</code> 就结束，首页和 <code>phonebridge_status</code> 都不展示；用户以为还在共享，Agent 看到的是少了一个根。</div></div></div>
+      <div class="prob"><div class="pn">P7</div><div><div class="pt">首页「移除」一键直删无确认，且列表行信息太薄</div><div class="pd">每行只有名称 + <code>/alias</code>，没有文件数/大小/状态；「移除」点一下就没了。</div></div></div>
+    </div>
+
+    <h3>3.2 目标流程：四步，每步一个决定</h3>
+    <div class="steps">
+      <div class="step"><div class="n">1</div><div class="st">选预设</div><div class="sd">首次进入是引导页而不是文件树：推荐目录卡片，点卡片直接拉起系统授权，停在目标目录。</div><div class="goal">决定：要共享哪几个常用目录</div></div>
+      <div class="step"><div class="n">2</div><div class="st">系统点「允许」</div><div class="sd">每张卡片只触发一次系统弹窗；返回后卡片变成「已添加 · /camera」。可连续点几张。</div><div class="goal">决定：授权（系统强制，不省）</div></div>
+      <div class="step"><div class="n">3</div><div class="st">精细调整</div><div class="sd">进应用内选择页：面包屑可回跳，整行进入、右侧 48 dp 圆形勾选，选中整行浅色底；底部已选 chips 可单个移除。</div><div class="goal">决定：具体共享哪一级目录</div></div>
+      <div class="step"><div class="n">4</div><div class="st">确认单</div><div class="sd">保存前弹出「Agent 将能看到」：每个根的别名（可改）、来源路径、约多少文件；父子重叠自动提示去重。</div><div class="goal">决定：确认范围与命名</div></div>
+    </div>
+
+    <h3>3.3 三个关键界面</h3>
+    <div class="phones">
+      <!-- 引导页 -->
+      <div class="phone-col">
+        <div class="phone"><div class="screen">
+          <div class="s-top"><span>PhoneBridge</span><span class="s-pill">第 1 步 / 共 2 步</span></div>
+          <div class="s-body">
+            <div class="s-h">选择要让电脑上的 Agent 看到的文件夹</div>
+            <div class="s-sub">只有你添加的目录对电脑可见，随时可以移除。点一张卡片，在系统页面点「允许」即可。</div>
+            <div class="pcard"><div class="ic">照</div><div><div class="nm">相机照片</div><div class="pt">DCIM/Camera</div></div><div class="act">添加</div></div>
+            <div class="pcard done"><div class="ic">截</div><div><div class="nm">截图</div><div class="pt">Pictures/Screenshots</div></div><div class="act">已添加 /screenshots</div></div>
+            <div class="pcard"><div class="ic">下</div><div><div class="nm">下载</div><div class="pt">Download</div></div><div class="act">添加</div></div>
+            <div class="pcard"><div class="ic">文</div><div><div class="nm">文档</div><div class="pt">Documents</div></div><div class="act">添加</div></div>
+            <div class="pbtn ghost">添加自定义目录…</div>
+            <div class="pbtn">完成（1 个目录）</div>
+          </div>
+        </div></div>
+        <div class="phone-cap"><b>引导页。</b>替代「首启直接弹系统选择器」。卡片只列实际存在的路径；已添加的卡片原地变成别名回显，用户马上知道 Agent 看到的路径长什么样。</div>
+      </div>
+      <!-- 选择页 -->
+      <div class="phone-col">
+        <div class="phone"><div class="screen">
+          <div class="s-top"><span>取消</span><span class="s-title">选择共享目录</span><span class="s-pill">完成（2）</span></div>
+          <div class="s-body">
+            <div class="locs"><span class="loc on">内部存储</span><span class="loc">SD 卡</span><span class="loc">＋ 添加位置</span></div>
+            <div class="crumb">内部存储 › DCIM › <b style="color:var(--teal)">Camera</b></div>
+            <div class="row sel"><div class="fi"></div><div class="fn">当前目录：Camera</div><div class="ck">✓</div></div>
+            <div class="row"><div class="fi"></div><div class="fn">Screenshots</div><div class="ck"></div></div>
+            <div class="row"><div class="fi"></div><div class="fn">WeiXin</div><div class="ck"></div></div>
+            <div class="row"><div class="fi"></div><div class="fn">旧照片</div><div class="ck"></div></div>
+            <div class="s-bottom"><span class="selchip">/camera ×</span><span class="selchip">/screenshots ×</span></div>
+          </div>
+        </div></div>
+        <div class="phone-cap"><b>选择页。</b>整行可点进入；右侧圆形勾选热区 48 dp；选中整行变浅青；面包屑每一级可点回跳；底部已选 chips 常驻可撤。</div>
+      </div>
+      <!-- 确认单 -->
+      <div class="phone-col">
+        <div class="phone"><div class="screen">
+          <div class="s-top"><span>返回修改</span><span class="s-title">Agent 将能看到</span><span class="s-pill">保存并启动</span></div>
+          <div class="s-body">
+            <div class="s-sub">以下目录会以虚拟根暴露给电脑上的 Agent。别名就是它看到的路径，可以改。</div>
+            <div class="aliasline"><span class="al">/camera</span><div class="src"><b>DCIM/Camera</b>约 1,284 个文件 · 4.6 GB</div></div>
+            <div class="aliasline"><span class="al">/screenshots</span><div class="src"><b>Pictures/Screenshots</b>约 312 个文件 · 280 MB</div></div>
+            <div class="warnline">Pictures 已包含 Screenshots，子目录不再单独添加，已自动合并。</div>
+            <div class="s-sub" style="margin-top:4px">服务启动后，电脑端 <code style="font-size:9.5px">phonebridge_status</code> 会列出这些根。移除后下一次调用即不可见。</div>
+            <div class="pbtn" style="margin-top:auto">保存并启动服务</div>
+          </div>
+        </div></div>
+        <div class="phone-cap"><b>确认单。</b>把别名、来源、规模一次说清；别名默认给可读值（中文名给拼音/可编辑建议，不再是 dir），父子重叠在这里合并提示。</div>
+      </div>
+    </div>
+
+    <h3>3.4 细节清单（可直接排期）</h3>
+    <table>
+      <tr><th style="width:170px">项</th><th>做法</th><th style="width:70px">优先级</th></tr>
+      <tr><td class="k">别名生成修复</td><td>中文/非 ASCII 名不再回退 <code>dir</code>：给常见目录映射（DCIM→camera、Screenshots→screenshots、Download→downloads、Documents→documents、Music→music、Recordings→recordings），其余保留 Unicode 或按拼音首字母生成，并在确认单可编辑；已有根的别名不变。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">初始路径直达</td><td><code>ACTION_OPEN_DOCUMENT_TREE</code> + <code>EXTRA_INITIAL_URI</code>；被厂商选择器忽略时卡片下方显示路径指引。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">父子重叠检测</td><td>保存前比较 docId 祖先链：子目录被父目录包含时提示并合并，只保留父根（或让用户选保留哪个）。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">0 选保护</td><td>「完成」在 0 选时置灰或二次确认「将清空全部共享目录」。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">失效根可见</td><td><code>ServedRoots.skipped</code> 经 <code>/v1/info</code> 透出：<code>roots[].status: ok|missing|denied</code>；首页对应行标黄「授权已失效，点击重新授权」。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">首页根行</td><td>名称、<code>/alias</code>、文件数/大小（异步估算并缓存）、暂停/恢复开关、溢出菜单（改别名/移除）；移除加确认。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">加载与空态</td><td>进入目录显示加载态而非白屏；空目录给「勾选当前目录」引导（已有，保留）；错误 toast 带可重试。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">重复条目排查</td><td>真机 <code>/10086image</code> 列表里 <code>cmcc.png</code> 出现两条，先修这个再谈体验——重复结果会直接削弱信任。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">临时共享</td><td>「共享 1 小时后自动停止」，到点停服务并保留目录配置；适合临时给 Agent 看一批文件。</td><td><span class="b m2">M2</span></td></tr>
+    </table>
+  </section>
+
+  <!-- 4 MCP -->
+  <section id="s4">
+    <div class="sec-head"><span class="sec-no">04</span><h2>MCP 能力矩阵</h2></div>
+    <p>原则：<b>让 Agent 少跑几轮、少往上下文里塞字节</b>。能一次调用拿到的不要拆成三次 <code>list_dir</code>；能落到电脑工作区的不要把 base64 塞进对话；能在手机端算好的（缩略图、索引）不要传给电脑算。</p>
+
+    <h3>4.1 总表</h3>
+    <table>
+      <tr><th style="width:150px">工具</th><th style="width:70px">状态</th><th>做什么 / 为什么</th><th style="width:64px">阶段</th></tr>
+      <tr><td class="k">phonebridge_status</td><td><span class="b up">升级</span></td><td>每个根带 <code>entryCount</code>、<code>totalBytes</code>（<code>details=1</code> 才计算）、<code>status</code>、<code>writable</code>；返回 <code>skipped</code>；给 Agent 一行「建议下一步」（如「先 recent 看最近文件」）。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">phonebridge_list_dir</td><td><span class="b keep">保持</span></td><td>够用。可加 <code>sort</code>（name/mtime/size）与 <code>withCounts</code>（目录项带子项数，可选）。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">phonebridge_stat</td><td><span class="b keep">保持</span></td><td>够用。</td><td>—</td></tr>
+      <tr><td class="k">phonebridge_search</td><td><span class="b up">升级</span></td><td>加 <code>ext</code>（<code>jpg,mp4,pdf</code> 或 <code>image/video/audio/doc</code> 类别）、<code>since</code>/<code>until</code>、<code>minSize</code>/<code>maxSize</code>、<code>sort</code>；返回带 <code>total</code> 与命中所在根。解决「找上周的截图」「找大于 10 MB 的视频」。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">phonebridge_recent</td><td><span class="b new">新增</span></td><td>按 mtime 倒序列文件：<code>root?</code>、<code>kind?</code>、<code>ext?</code>、<code>since?</code>、<code>limit?</code>。最常用的意图是「最近拍的照片 / 刚下载的文件」，不该让 Agent 自己遍历排序。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">phonebridge_tree</td><td><span class="b new">新增</span></td><td>递归概览：<code>path</code>、<code>depth</code>（默认 2，最大 4）、<code>limitPerDir</code>；返回树形摘要 + 每层文件数/总大小。替代多次 <code>list_dir</code>，省往返与 token。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">phonebridge_thumbnail</td><td><span class="b new">新增</span></td><td>返回 MCP <code>image</code> 内容块（JPEG，<code>maxEdge</code> 默认 1024、≤ 300 KB），手机端 <code>BitmapFactory</code> 按 <code>inSampleSize</code> 缩放。Agent 能直接「看」截图和照片，不用先下载 8 MB 原图。非图片报 <code>not_image</code>。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">phonebridge_fetch</td><td><span class="b up">升级</span></td><td>加 <code>ifChanged</code>：本地已有同 size+mtime 记录则返回 <code>{unchanged:true, localPath}</code> 跳过传输；返回 <code>mime</code>、<code>mtimeMs</code>；支持 <code>paths[]</code> 批量（≤ 20 个，总大小上限）；协议已有 Range，客户端补断点续传。</td><td><span class="b m1">M1</span></td></tr>
+      <tr><td class="k">phonebridge_fetch_many</td><td><span class="b new">新增</span></td><td>批量/打包下载：给 <code>paths[]</code> 或「<code>recent</code> 的结果」直接拉一组文件；可选 <code>zip: true</code> 在手机端打 zip 单流传输，减少小文件往返。返回每项结果与失败清单。</td><td><span class="b m2">M2</span></td></tr>
+      <tr><td class="k">手机端索引</td><td><span class="b new">新增</span></td><td>服务运行时为每个根建轻量索引（path/name/size/mtime/mime），持久化缓存；<code>search</code>/<code>recent</code>/<code>status</code> 走索引，增量刷新、限速、可暂停。解决现场深搜 3 s / 2 万节点截断的根本问题。</td><td><span class="b m2">M2</span></td></tr>
+      <tr><td class="k">phonebridge_read_text</td><td><span class="b up">升级</span></td><td>加 <code>encoding</code>（auto/utf-8/gbk/utf-16，处理老中文 txt）、<code>lines</code> 行范围（比字节偏移更符合 Agent 直觉）；二进制仍引导去 fetch。</td><td><span class="b m2">M2</span></td></tr>
+      <tr><td class="k">phonebridge_inbox</td><td><span class="b new">新增</span></td><td>手机端注册系统分享目标「分享到 PhoneBridge」，任何 App 的文件分享后落进 <code>/inbox</code> 根；MCP 侧 <code>inbox</code> 列/取/清空。用户主动发起的反向链路，不需要 Agent 有写权限。</td><td><span class="b m2">M2</span></td></tr>
+      <tr><td class="k">phonebridge_push / mkdir / move / rename / delete</td><td><span class="b new">新增</span></td><td>P2 写能力：默认全局关闭，按根授权 <code>writable</code>；删除一律移入 <code>.phonebridge-trash/&lt;ts&gt;/</code> 回收站而非真删；写操作手机端弹确认或通知确认；协议补 <code>PUT /v1/fs/content</code>、<code>mkdir</code>、<code>move</code>、<code>delete</code>。</td><td><span class="b m3">M3</span></td></tr>
+    </table>
+
+    <h3>4.2 三个最值得先做的，展开说</h3>
+    <div class="grid3">
+      <div class="card" style="margin-top:0">
+        <div class="chip">phonebridge_recent</div>
+        <h4>「最近」是最高频的隐含查询</h4>
+        <p class="small">用户说「我刚拍的照片」「刚才下载的那个 PDF」，Agent 需要的是按时间倒序 + 类型过滤，而不是让模型猜路径再 <code>list_dir</code>。手机端实现可以复用搜索的遍历器（带 mtime 排序），M2 起改走索引。</p>
+      </div>
+      <div class="card" style="margin-top:0">
+        <div class="chip">phonebridge_thumbnail</div>
+        <h4>让 Agent 看见图，而不是先下载原图</h4>
+        <p class="small">截图问答、照片筛选、相册整理都卡在「Agent 看不到图」。MCP 原生支持 image 内容块，手机端缩到 1024px 长边 JPEG，300 KB 以内，延迟可控；需要细看再 <code>fetch</code> 原图。这比在手机端做 OCR 通用得多。</p>
+      </div>
+      <div class="card" style="margin-top:0">
+        <div class="chip">phonebridge_tree</div>
+        <h4>省往返，就是省上下文和钱</h4>
+        <p class="small">一次 <code>tree</code> 拿到 3 层结构 + 计数，替代 5–10 次 <code>list_dir</code>；对 Agent 来说每一轮工具调用都是延迟和 token。<code>tree</code> 和 <code>search</code> 的过滤参数组合，能覆盖「先看看有什么 → 再精准取」的完整链路。</p>
+      </div>
+    </div>
+
+    <div class="callout warn">
+      <div class="t">索引的代价要提前说清</div>
+      手机端索引需要遍历每个授权目录，首次构建在 1 万文件级别约数秒到十几秒，会耗电、占几十 MB 存储；SAF 没有可靠的文件变更通知，只能定时/按需增量刷新。所以索引必须：只在服务运行时构建、按根粒度、限速、可关闭；没有索引时 <code>search</code> 退回现状的限时遍历并在结果里标 <code>truncated</code>，不能假装完整。
+    </div>
+  </section>
+
+  <!-- 5 路线图 -->
+  <section id="s5">
+    <div class="sec-head"><span class="sec-no">05</span><h2>路线图与验收</h2></div>
+    <div class="road">
+      <div class="ms">
+        <div class="mt">M1 · 3–5 天</div>
+        <div class="mn">首次体验闭环</div>
+        <div class="md">不改协议，手机端 UI + 现有工具增强</div>
+        <ul>
+          <li>别名修复 + 可编辑；确认单页</li>
+          <li>引导页预设卡片 + EXTRA_INITIAL_URI</li>
+          <li>选择页手势/面包屑/已选 chips 改版</li>
+          <li>父子重叠去重、0 选保护、失效根提示</li>
+          <li>首页根行增强；修重复条目 bug</li>
+          <li>MCP：status 增强、search 过滤、recent、tree、thumbnail、fetch 增量/批量</li>
+        </ul>
+        <div class="acc"><b>验收：</b>全新安装 → Agent 列出相机照片 ≤ 60 s、≤ 4 次点击；中文目录别名可读；断开某目录授权后首页与 status 都显示失效；「最近 10 张照片」一条链走完（recent → fetch 批量）。</div>
+      </div>
+      <div class="ms m2">
+        <div class="mt">M2 · 1–2 周</div>
+        <div class="mn">Agent 好用</div>
+        <div class="md">手机端加索引与收件箱，协议小改</div>
+        <ul>
+          <li>手机端轻量索引 + 增量刷新（search/recent 走索引）</li>
+          <li>fetch_many / zip 打包；read_text 编码与行范围</li>
+          <li>「分享到 PhoneBridge」→ /inbox 根 + phonebridge_inbox</li>
+          <li>临时共享（1 小时后自动停）</li>
+          <li>评估媒体库增强根（D 方案）是否值得加权限</li>
+        </ul>
+        <div class="acc"><b>验收：</b>2 万节点根 search ≤ 2 s 不截断；分享一个 PDF 到 PhoneBridge 后 Agent 一次调用可取到；大文件 fetch 有进度且断点可续。</div>
+      </div>
+      <div class="ms m3">
+        <div class="mt">M3 · P2</div>
+        <div class="mn">双向与写入</div>
+        <div class="md">默认关闭，按根授权，安全兜底</div>
+        <ul>
+          <li>协议补写接口；根级 <code>writable</code></li>
+          <li>phonebridge_push（电脑→手机，重名策略）</li>
+          <li>mkdir / move / rename / delete（进回收站）</li>
+          <li>写操作手机端确认；审计日志</li>
+          <li>P1 安全项：QR 配对 + TLS（写能力前置条件）</li>
+        </ul>
+        <div class="acc"><b>验收：</b>只读根上写调用返回 <code>read_only</code>；删除的文件出现在回收站可恢复；未确认的写请求 60 s 超时拒绝。</div>
+      </div>
+    </div>
+
+    <h3>5.1 如果只能先做三件事</h3>
+    <div class="card">
+      <ol>
+        <li><b>别名可读 + 可改</b>（<code>ShareStore.allocateAlias</code>）：改动最小，直接决定 Agent 侧体验和用户理解成本。</li>
+        <li><b>引导页预设卡片 + 系统选择器直达路径</b>：决定首次能不能留下来。</li>
+        <li><b><code>recent</code> + <code>thumbnail</code></b>：把「找最近的照片并看一眼」这条最高频链路跑通，Agent 的能力感知立刻不同。</li>
+      </ol>
+    </div>
+  </section>
+
+  <!-- 6 风险 -->
+  <section id="s6">
+    <div class="sec-head"><span class="sec-no">06</span><h2>风险与取舍</h2></div>
+    <table>
+      <tr><th style="width:180px">风险</th><th>说明</th><th style="width:220px">应对</th></tr>
+      <tr><td class="k">SAF 性能因 ROM 而异</td><td>华为/小米/OPPO 的 DocumentsUI 与 ExternalStorageProvider 行为差异大，<code>EXTRA_INITIAL_URI</code> 可能被忽略，大目录 list 速度也不一。</td><td>预设路径存在性运行时探测；忽略初始路径时给文字指引；在真机矩阵上跑一遍列表/搜索耗时再定索引阈值。</td></tr>
+      <tr><td class="k">缩略图内存与格式</td><td>12 MP 以上大图、HEIC/HEIF 直接解码可能 OOM 或解码失败。</td><td>先读尺寸再按 <code>inSampleSize</code> 解码，输出长边 ≤ 1024；解码失败降级为 <code>not_image</code> 并提示用 fetch；单张超时保护。</td></tr>
+      <tr><td class="k">索引耗电与过期</td><td>SAF 无变更通知，索引会过期；全量重建耗电。</td><td>按根增量（mtime 比对）、服务运行时才建、可关闭；过期数据在结果里标注 <code>stale</code>，不假装实时。</td></tr>
+      <tr><td class="k">写操作误删</td><td>Agent 误调 delete 不可逆。</td><td>默认关闭 + 根级授权 + 删除进回收站 + 手机确认 + 审计日志；P1 TLS 配对完成前不放写能力。</td></tr>
+      <tr><td class="k">权限观感</td><td>用户对「手机文件被电脑读取」天然敏感。</td><td>不做静默默认、首页常驻「Agent 可见范围」、失效/暂停状态可见、随时一键断开；这些是产品叙事的一部分，不是附属功能。</td></tr>
+    </table>
+  </section>
+
+  <footer>
+    PhoneBridge 产品体验规划 · 基于 0.1.0 代码现状（6 个 MCP 工具 / SAF 只读 / 20 根上限 / 搜索 20000 节点 3000 ms）· 2026-12-16
+  </footer>
+</div>
+</body>
+</html>
