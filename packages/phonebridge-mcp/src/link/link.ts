@@ -28,6 +28,9 @@ export interface PhoneRoot {
   path: string;
   status?: "ok" | "missing" | "denied";
   writable?: boolean;
+  /** 文件夹权限档位（协议 v0.3 扩展）：allow 允许 / ask 询问 / deny 禁止 */
+  readMode?: "allow" | "ask" | "deny";
+  writeMode?: "allow" | "ask" | "deny";
   entryCount?: number;
   totalBytes?: number;
   truncated?: boolean;
@@ -242,13 +245,70 @@ export class PhoneBridgeClient {
 
   private async requestJson<T>(pathname: string, opts: RequestOptions = {}): Promise<T> {
     const { query, timeoutMs = 15_000 } = opts;
-    const res = await this.fetchOrThrow(this.buildUrl(pathname, query), { signal: AbortSignal.timeout(timeoutMs) });
-    if (!res.ok) throw await this.toError(res);
-    try {
-      return (await res.json()) as T;
-    } catch {
-      throw new PhoneBridgeError("bad_response", `phone returned invalid JSON for ${pathname}`, res.status);
+    const url = this.buildUrl(pathname, query);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const res = await this.fetchOrThrow(url, { signal: AbortSignal.timeout(timeoutMs) });
+      const approvalId = await this.pendingApprovalId(res, pathname);
+      if (approvalId !== null) {
+        await this.waitForReadApproval(approvalId);
+        continue;
+      }
+      if (!res.ok) throw await this.toError(res);
+      try {
+        return (await res.json()) as T;
+      } catch {
+        throw new PhoneBridgeError("bad_response", `phone returned invalid JSON for ${pathname}`, res.status);
+      }
     }
+    throw new PhoneBridgeError("approval_pending", "手机端多次询问读取权限仍未放行；请在手机上点「允许」后重试。");
+  }
+
+  /**
+   * 读取权限为「询问」时手机对读请求返回 202 {status:"pending", approvalId}；
+   * 此时轮询 /v1/fs/approval 等机主点允许（60 秒 TTL），获批后调用方重试原请求即可
+   * （手机端按 电脑+文件夹 记 2 分钟放行租约，后续同文件夹读取不再重复弹窗）。
+   * 返回 null 表示不是待审批响应。
+   */
+  private async pendingApprovalId(res: Response, what: string): Promise<string | null> {
+    if (res.status !== 202) return null;
+    let body: { status?: string; approvalId?: string } | null = null;
+    try {
+      body = (await res.json()) as { status?: string; approvalId?: string };
+    } catch {
+      body = null;
+    }
+    if (body && body.status === "pending" && typeof body.approvalId === "string" && body.approvalId.length > 0) {
+      return body.approvalId;
+    }
+    throw new PhoneBridgeError("bad_response", `phone returned an unexpected 202 for ${what}`, 202);
+  }
+
+  private async waitForReadApproval(approvalId: string): Promise<void> {
+    const deadline = Date.now() + 66_000;
+    let status: ApprovalResult = { status: "pending", approvalId };
+    for (;;) {
+      const remain = Math.max(0, deadline - Date.now());
+      const started = Date.now();
+      status = await this.approval(approvalId, Math.min(25_000, remain));
+      if (status.status !== "pending") break;
+      if (Date.now() >= deadline) break;
+      const elapsed = Date.now() - started;
+      if (elapsed < 250) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(250 - elapsed, Math.max(0, deadline - Date.now()))));
+      }
+    }
+    if (status.status === "approved") return;
+    if (status.status === "failed") {
+      const e = status.error ?? { code: "read_failed", message: "the phone failed to handle the read request" };
+      throw new PhoneBridgeError(e.code, e.message);
+    }
+    if (status.status === "denied") {
+      throw new PhoneBridgeError("approval_denied", "手机端拒绝了本次读取（该文件夹的读取权限为「询问」，机主未点允许）。");
+    }
+    if (status.status === "expired") {
+      throw new PhoneBridgeError("approval_expired", "手机端未在 60 秒内确认读取请求，已过期；请在手机上点「允许」后重试。");
+    }
+    throw new PhoneBridgeError("approval_pending", "手机端尚未确认读取请求；请在手机上点「允许」后重试（或查看手机弹窗/通知）。");
   }
 
   private async postJson<T>(pathname: string, payload: unknown, timeoutMs = 20_000): Promise<T> {
@@ -312,25 +372,33 @@ export class PhoneBridgeClient {
   /** Fetch a phone-rendered image thumbnail (JPEG ≤ ~300 KB). */
   async thumbnail(path: string, opts: { maxEdge?: number } = {}): Promise<ThumbnailResult> {
     const url = this.buildUrl("/v1/fs/thumbnail", { path, maxEdge: opts.maxEdge });
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        redirect: "error",
-        headers: { Authorization: `Bearer ${this.token}` },
-        signal: AbortSignal.timeout(20_000),
-      });
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      throw new PhoneBridgeError("unreachable", `cannot reach phone at ${this.baseUrl}: ${reason}`);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      let res: Response;
+      try {
+        res = await fetch(url, {
+          redirect: "error",
+          headers: { Authorization: `Bearer ${this.token}` },
+          signal: AbortSignal.timeout(20_000),
+        });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new PhoneBridgeError("unreachable", `cannot reach phone at ${this.baseUrl}: ${reason}`);
+      }
+      const approvalId = await this.pendingApprovalId(res, "/v1/fs/thumbnail");
+      if (approvalId !== null) {
+        await this.waitForReadApproval(approvalId);
+        continue;
+      }
+      if (!res.ok) throw await this.toError(res);
+      const mimeType = (res.headers.get("content-type") ?? "image/jpeg").split(";")[0].trim();
+      if (!mimeType.startsWith("image/")) {
+        throw new PhoneBridgeError("not_image", `phone returned non-image content for ${path}`);
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length === 0) throw new PhoneBridgeError("not_image", `phone returned an empty thumbnail for ${path}`);
+      return { data: buf, mimeType };
     }
-    if (!res.ok) throw await this.toError(res);
-    const mimeType = (res.headers.get("content-type") ?? "image/jpeg").split(";")[0].trim();
-    if (!mimeType.startsWith("image/")) {
-      throw new PhoneBridgeError("not_image", `phone returned non-image content for ${path}`);
-    }
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (buf.length === 0) throw new PhoneBridgeError("not_image", `phone returned an empty thumbnail for ${path}`);
-    return { data: buf, mimeType };
+    throw new PhoneBridgeError("approval_pending", "手机端多次询问读取权限仍未放行；请在手机上点「允许」后重试。");
   }
 
   readText(path: string, opts: ReadTextOptions = {}): Promise<ReadTextResult> {
@@ -350,21 +418,29 @@ export class PhoneBridgeClient {
 
   /** Ask the phone to pack files (≤ maxZipFiles) into a zip archive. */
   async zip(paths: string[]): Promise<Buffer> {
-    let res: Response;
-    try {
-      res = await fetch(this.baseUrl + "/v1/fs/zip", {
-        method: "POST",
-        redirect: "error",
-        headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify({ paths }),
-        signal: AbortSignal.timeout(120_000),
-      });
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      throw new PhoneBridgeError("unreachable", `cannot reach phone at ${this.baseUrl}: ${reason}`);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      let res: Response;
+      try {
+        res = await fetch(this.baseUrl + "/v1/fs/zip", {
+          method: "POST",
+          redirect: "error",
+          headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({ paths }),
+          signal: AbortSignal.timeout(120_000),
+        });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new PhoneBridgeError("unreachable", `cannot reach phone at ${this.baseUrl}: ${reason}`);
+      }
+      const approvalId = await this.pendingApprovalId(res, "/v1/fs/zip");
+      if (approvalId !== null) {
+        await this.waitForReadApproval(approvalId);
+        continue;
+      }
+      if (!res.ok) throw await this.toError(res);
+      return Buffer.from(await res.arrayBuffer());
     }
-    if (!res.ok) throw await this.toError(res);
-    return Buffer.from(await res.arrayBuffer());
+    throw new PhoneBridgeError("approval_pending", "手机端多次询问读取权限仍未放行；请在手机上点「允许」后重试。");
   }
 
   audit(opts: { limit?: number; since?: number; action?: string } = {}): Promise<AuditResult> {
@@ -456,6 +532,10 @@ export class PhoneBridgeClient {
    * only a 30 s socket-inactivity timeout applies.
    */
   openContent(path: string, opts: { start?: number } = {}): Promise<ContentStream> {
+    return this.openContentAttempt(path, opts, 0);
+  }
+
+  private openContentAttempt(path: string, opts: { start?: number }, attempt: number): Promise<ContentStream> {
     const url = new URL(this.buildUrl("/v1/fs/content", { path }));
     const mod = url.protocol === "https:" ? https : http;
     const headers: Record<string, string> = { Authorization: `Bearer ${this.token}` };
@@ -463,6 +543,34 @@ export class PhoneBridgeClient {
     return new Promise<ContentStream>((resolve, reject) => {
       const req = mod.request(url, { method: "GET", headers, timeout: 30_000 }, (res) => {
         const status = res.statusCode ?? 0;
+        if (status === 202) {
+          // 读取权限「询问」：手机先回 202 待审批；读完 JSON、等机主允许后重试原请求
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => {
+            let approvalId = "";
+            try {
+              const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { status?: string; approvalId?: string };
+              if (body?.status === "pending" && typeof body.approvalId === "string") approvalId = body.approvalId;
+            } catch {
+              // fallthrough: reject below
+            }
+            if (!approvalId) {
+              reject(new PhoneBridgeError("bad_response", "phone returned 202 without an approvalId for /v1/fs/content", 202));
+              return;
+            }
+            if (attempt >= 6) {
+              reject(new PhoneBridgeError("approval_pending", "手机端多次询问读取权限仍未放行；请在手机上点「允许」后重试。"));
+              return;
+            }
+            this.waitForReadApproval(approvalId).then(
+              () => resolve(this.openContentAttempt(path, opts, attempt + 1)),
+              (err: unknown) => reject(err),
+            );
+          });
+          res.on("error", () => reject(new PhoneBridgeError("http_error", "HTTP 202 from phone", 202)));
+          return;
+        }
         if (status < 200 || status >= 300) {
           const chunks: Buffer[] = [];
           let total = 0;

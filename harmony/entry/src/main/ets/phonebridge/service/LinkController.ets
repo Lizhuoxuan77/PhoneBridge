@@ -2,8 +2,20 @@ import { common, wantAgent, WantAgent, Want } from '@kit.AbilityKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
+import { fileShare, picker } from '@kit.CoreFileKit';
 import { AppSettings } from '../storage/AppSettings';
 import { ImportOutcome, SharedFile, SharedFolder } from '../storage/SharedFolder';
+import { HarmonyRootFs } from '../storage/HarmonyFs';
+import {
+  MAX_ROOTS,
+  SharedRootEntry,
+  allocateAlias,
+  folderNameFromUri,
+  parseSharedRoots,
+  permissionLabel,
+  serializeSharedRoots
+} from '../storage/SharedRoots';
+import { PermissionMode } from '../protocol/Types';
 import { LinkStatus, P2pPhase, RootBadge } from './LinkStatus';
 import { LinkLog } from './LinkLog';
 import { LinkOrchestrator } from './LinkOrchestrator';
@@ -17,6 +29,11 @@ const PAIR_NOTIF_ID: number = 1003;
 const WRITE_NOTIF_ID: number = 1004;
 const TEMP_SHARE_MS: number = 3600000;
 
+/** 文件夹持久授权申请的权限位：读 / 写 / 新建 / 删除 / 重命名（API 20+ 提供后三位） */
+const FULL_OPERATION_MODE: number = fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE |
+  fileShare.OperationMode.CREATE_MODE | fileShare.OperationMode.DELETE_MODE | fileShare.OperationMode.RENAME_MODE;
+const READ_WRITE_OPERATION_MODE: number = fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE;
+
 function errText(e: Object): string {
   const be = e as BusinessError;
   if (be !== null && be !== undefined && be.message !== undefined) {
@@ -27,9 +44,9 @@ function errText(e: Object): string {
 
 /**
  * 界面/Ability 与服务编排之间的桥（单例，进程内共享）：
- *  - 持有 AppSettings / StatusStore / LinkLog / LinkOrchestrator / SharedFolder；
+ *  - 持有 AppSettings / StatusStore / LinkLog / LinkOrchestrator / 收件箱；
  *  - 负责后台长时任务（startBackgroundRunning）与常驻通知（含「断开连接」按钮）；
- *  - 负责共享文件夹的文件导入与删除（只复制副本，不改动机主原始文件）。
+ *  - 负责可访问文件夹的添加（系统文件夹选择器 + 持久授权）、移除与读写权限（允许/询问/禁止）修改。
  */
 export class LinkController {
   private static instance: LinkController | null = null;
@@ -43,7 +60,6 @@ export class LinkController {
 
   private context: common.UIAbilityContext | null = null;
   private settings: AppSettings | null = null;
-  private sharedFolder: SharedFolder | null = null;
   private statusStore: StatusStore = new StatusStore();
   private log: LinkLog = new LinkLog();
   private orchestrator: LinkOrchestrator | null = null;
@@ -82,13 +98,7 @@ export class LinkController {
     settings.token();
 
     const sharedDir = context.filesDir + '/shared';
-    const folder = new SharedFolder(sharedDir);
-    try {
-      folder.ensureExists();
-    } catch (e) {
-      this.log.log('共享文件夹初始化失败：' + errText(e as Object));
-    }
-    this.sharedFolder = folder;
+    this.migrateLegacySharedFolder(sharedDir);
 
     const inboxDir = context.filesDir + '/inbox';
     const inbox = new SharedFolder(inboxDir);
@@ -229,29 +239,12 @@ export class LinkController {
     return this.audit === null ? [] : this.audit.snapshot();
   }
 
-  getWritesEnabled(): boolean {
-    return this.settings !== null ? this.settings.writesEnabled() : false;
-  }
-
   getIndexEnabled(): boolean {
     return this.settings !== null ? this.settings.indexEnabled() : true;
   }
 
   getTempShareUntilMs(): number {
     return this.settings !== null ? this.settings.tempShareUntilMs() : 0;
-  }
-
-  setWritesEnabled(enabled: boolean): void {
-    const settings = this.settings;
-    if (settings === null) {
-      return;
-    }
-    settings.setWritesEnabled(enabled);
-    this.log.log(enabled ? '已开启「允许电脑写入」：每次写入仍需手机确认' : '已关闭「允许电脑写入」');
-    this.reloadIfRunning().catch((e: Error) => {
-      // ignore
-    });
-    this.notifyUi();
   }
 
   setIndexEnabled(enabled: boolean): void {
@@ -374,7 +367,8 @@ export class LinkController {
           normal: {
             title: pending.title(),
             text: pending.clientName + ' · ' + pending.summary(),
-            additionalText: '点「允许」后才会执行；拒绝或 60 秒未处理不会改动文件'
+            additionalText: pending.isRead() ? '点「允许」后 2 分钟内可读取该文件夹；拒绝或 60 秒未处理将无法访问'
+              : '点「允许」后才会执行；拒绝或 60 秒未处理不会改动文件'
           }
         },
         wantAgent: openAgent,
@@ -485,25 +479,232 @@ export class LinkController {
     return this.deviceName;
   }
 
-  getSharedDir(): string {
-    return this.sharedFolder !== null ? this.sharedFolder.path() : '';
+  // ---------------------------------------------------------------------
+  // 可访问的文件夹（文件夹选择器 + 读写权限）
+  // ---------------------------------------------------------------------
+
+  /** 旧版「共享文件」迁移：把已导入到沙箱 shared 目录的副本保留为一个普通可访问文件夹 /files */
+  private migrateLegacySharedFolder(sharedDir: string): void {
+    const settings = this.settings;
+    if (settings === null || settings.sharedRootsJson() !== null) {
+      return;
+    }
+    const legacy = new SharedFolder(sharedDir);
+    let count = 0;
+    try {
+      count = legacy.listFiles().length;
+    } catch (e) {
+      count = 0;
+    }
+    if (count > 0) {
+      const entry = new SharedRootEntry(sharedDir, '共享文件夹', 'files', 'allow', 'deny', count);
+      settings.setSharedRootsJson(serializeSharedRoots([entry]));
+      this.log.log('已把旧版共享文件夹（' + count + ' 个导入文件）保留为可访问文件夹 /files（读取：允许，写入：禁止）');
+    } else {
+      settings.setSharedRootsJson('[]');
+    }
   }
 
-  getSharedFiles(): SharedFile[] {
-    return this.sharedFolder !== null ? this.sharedFolder.listFiles() : [];
+  /** 当前配置的可访问文件夹（带运行期条目数；itemCount = -1 表示当前无法访问/授权失效） */
+  getSharedRoots(): SharedRootEntry[] {
+    const settings = this.settings;
+    if (settings === null) {
+      return [];
+    }
+    const entries = parseSharedRoots(settings.sharedRootsJson());
+    for (const entry of entries) {
+      entry.itemCount = -1;
+      try {
+        const folderFs = new HarmonyRootFs(entry.uri);
+        const node = folderFs.rootNode();
+        if (node.isDir) {
+          entry.itemCount = folderFs.children(node).length;
+        }
+      } catch (e) {
+        entry.itemCount = -1;
+      }
+    }
+    return entries;
   }
 
-  /** 界面「共享目录」卡片展示用：当前会暴露给电脑的根徽标 */
+  /** 概览页「可访问文件夹」数字用：每个已添加文件夹一个徽标 */
   getRootBadges(): RootBadge[] {
-    const files = this.getSharedFiles();
-    const inbox = this.getInboxFiles();
-    const badges: RootBadge[] = [new RootBadge('files', '共享文件夹', files.length)];
-    badges.push(new RootBadge('inbox', '收件箱', inbox.length));
+    const badges: RootBadge[] = [];
+    for (const entry of this.getSharedRoots()) {
+      badges.push(new RootBadge(entry.alias, entry.name, entry.itemCount));
+    }
     return badges;
   }
 
   getInboxFiles(): SharedFile[] {
     return this.inboxFolder !== null ? this.inboxFolder.listFiles() : [];
+  }
+
+  /** 打开系统文件夹选择器（单选一个文件夹），授权成功后加入可访问列表；返回给界面做 toast 的摘要 */
+  async pickAndAddFolder(): Promise<string> {
+    const ctx = this.context;
+    if (ctx === null) {
+      return '应用尚未就绪';
+    }
+    if (!canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection')) {
+      return '当前系统不支持选择文件夹（需要 HarmonyOS 6.1 及以上）';
+    }
+    let uris: string[] = [];
+    try {
+      const options = new picker.DocumentSelectOptions();
+      options.selectMode = picker.DocumentSelectMode.FOLDER;
+      options.maxSelectNumber = 1;
+      const documentPicker = new picker.DocumentViewPicker(ctx);
+      uris = await documentPicker.select(options);
+    } catch (e) {
+      const msg = errText(e as Object);
+      if (msg.includes('cancel') || msg.includes('取消') || msg.includes('13')) {
+        // 用户取消选择不算错误
+        return '';
+      }
+      return '选择文件夹失败：' + msg;
+    }
+    if (uris === undefined || uris === null || uris.length === 0) {
+      return '';
+    }
+    return await this.addAccessibleFolder(uris[0]);
+  }
+
+  /** 把一个文件夹 URI 加入可访问列表：持久授权 → 校验可读 → 分配别名 → 保存（默认 读取允许 / 写入禁止） */
+  async addAccessibleFolder(uri: string): Promise<string> {
+    const settings = this.settings;
+    if (settings === null) {
+      return '应用尚未就绪';
+    }
+    const target = uri.trim();
+    if (target.length === 0) {
+      return '未选择文件夹';
+    }
+    const entries = parseSharedRoots(settings.sharedRootsJson());
+    if (entries.length >= MAX_ROOTS) {
+      return '最多添加 ' + MAX_ROOTS + ' 个文件夹';
+    }
+    for (const e of entries) {
+      if (e.uri === target) {
+        return '该文件夹已在可访问列表中';
+      }
+    }
+    const persisted = await this.persistFolderPermission(target);
+    let readable = false;
+    try {
+      const folderFs = new HarmonyRootFs(target);
+      readable = folderFs.rootNode().isDir;
+    } catch (e) {
+      return '无法访问该文件夹：' + errText(e as Object);
+    }
+    if (!readable) {
+      return '所选位置不是文件夹';
+    }
+    const name = folderNameFromUri(target);
+    const used: Set<string> = new Set<string>();
+    for (const e of entries) {
+      used.add(e.alias);
+    }
+    const alias = allocateAlias(name, used);
+    entries.push(new SharedRootEntry(target, name, alias, 'allow', 'deny'));
+    settings.setSharedRootsJson(serializeSharedRoots(entries));
+    this.log.log('已添加可访问文件夹：/' + alias + ' → ' + name + '（读取：允许，写入：禁止）' +
+      (persisted ? '' : '；系统未授予持久权限，重启应用后可能需要重新添加'));
+    await this.reloadIfRunning();
+    this.notifyUi();
+    return '已添加文件夹「' + name + '」→ /' + alias;
+  }
+
+  /** 申请系统持久授权（重启应用后仍可访问）；返回是否成功持久化 */
+  private async persistFolderPermission(uri: string): Promise<boolean> {
+    try {
+      await fileShare.persistPermission([{ uri: uri, operationMode: FULL_OPERATION_MODE as fileShare.OperationMode }]);
+      return true;
+    } catch (e) {
+      try {
+        await fileShare.persistPermission([{ uri: uri, operationMode: READ_WRITE_OPERATION_MODE as fileShare.OperationMode }]);
+        return true;
+      } catch (e2) {
+        this.log.log('文件夹授权未能持久化：' + errText(e2 as Object));
+        return false;
+      }
+    }
+  }
+
+  /** 从可访问列表移除文件夹（只停止对电脑开放，不删除手机里的原文件夹），并尽量撤销持久授权 */
+  async removeAccessibleFolder(alias: string): Promise<string> {
+    const settings = this.settings;
+    if (settings === null) {
+      return '应用尚未就绪';
+    }
+    const entries = parseSharedRoots(settings.sharedRootsJson());
+    let removed: SharedRootEntry | null = null;
+    const kept: SharedRootEntry[] = [];
+    for (const e of entries) {
+      if (e.alias === alias && removed === null) {
+        removed = e;
+      } else {
+        kept.push(e);
+      }
+    }
+    if (removed === null) {
+      return '文件夹不存在';
+    }
+    settings.setSharedRootsJson(serializeSharedRoots(kept));
+    if (!removed.uri.startsWith('/')) {
+      try {
+        await fileShare.revokePermission([{ uri: removed.uri, operationMode: FULL_OPERATION_MODE as fileShare.OperationMode }]);
+      } catch (e) {
+        try {
+          await fileShare.revokePermission([{ uri: removed.uri, operationMode: READ_WRITE_OPERATION_MODE as fileShare.OperationMode }]);
+        } catch (e2) {
+          // 可能本来就不是持久授权，忽略
+        }
+      }
+    }
+    this.log.log('已移除可访问文件夹：/' + alias + '（手机里的原文件夹不会被删除）');
+    await this.reloadIfRunning();
+    this.notifyUi();
+    return '已移除「' + removed.name + '」';
+  }
+
+  /** 修改某个文件夹的读取 / 写入权限（kind: 'read' | 'write'；mode: allow / ask / deny） */
+  setFolderPermission(alias: string, kind: string, mode: PermissionMode): void {
+    const settings = this.settings;
+    if (settings === null) {
+      return;
+    }
+    const entries = parseSharedRoots(settings.sharedRootsJson());
+    let changed = false;
+    let display = '';
+    for (const e of entries) {
+      if (e.alias !== alias) {
+        continue;
+      }
+      if (kind === 'read') {
+        if (e.readMode !== mode) {
+          e.readMode = mode;
+          changed = true;
+        }
+        display = '读取权限：' + permissionLabel(mode);
+      } else {
+        if (e.writeMode !== mode) {
+          e.writeMode = mode;
+          changed = true;
+        }
+        display = '写入权限：' + permissionLabel(mode);
+      }
+      break;
+    }
+    if (!changed) {
+      return;
+    }
+    settings.setSharedRootsJson(serializeSharedRoots(entries));
+    this.log.log('文件夹 /' + alias + ' ' + display);
+    this.reloadIfRunning().catch((e: Error) => {
+      console.error('PhoneBridge reload failed: ' + e.message);
+    });
+    this.notifyUi();
   }
 
   /** 接收其他 App 分享到 PhoneBridge 的文件：复制到应用私有收件箱（/inbox） */
@@ -559,13 +760,6 @@ export class LinkController {
     this.startingService = true;
     try {
       this.log.log('正在启动服务…');
-      if (this.sharedFolder !== null) {
-        try {
-          this.sharedFolder.ensureExists();
-        } catch (e) {
-          this.log.log('共享文件夹不可用：' + errText(e as Object));
-        }
-      }
       const kept = await this.acquireKeepAlive();
       orch.setKeepAlive(kept);
       if (!kept) {
@@ -836,53 +1030,6 @@ export class LinkController {
     } else if (action === 'pair_deny') {
       this.denyPairing(pairId);
     }
-  }
-
-  // ---------------------------------------------------------------------
-  // 共享文件管理
-  // ---------------------------------------------------------------------
-
-  /** 把系统文件选择器返回的文件 URI 复制到共享文件夹；返回给界面做 toast 的摘要 */
-  importFiles(uris: string[]): string {
-    const folder = this.sharedFolder;
-    if (folder === null) {
-      return '应用尚未就绪';
-    }
-    if (uris.length === 0) {
-      return '未选择文件';
-    }
-    const outcome: ImportOutcome = folder.importUris(uris, (msg: string) => {
-      this.log.log(msg);
-    });
-    this.log.log('导入完成：成功 ' + outcome.imported + ' 个，失败 ' + outcome.failed + ' 个');
-    if (outcome.imported > 0) {
-      this.reloadIfRunning().catch((e: Error) => {
-        console.error('PhoneBridge reload failed: ' + e.message);
-      });
-    }
-    this.notifyUi();
-    if (outcome.failed === 0) {
-      return '已导入 ' + outcome.imported + ' 个文件到共享文件夹';
-    }
-    if (outcome.imported === 0) {
-      return '导入失败：' + outcome.messages[0];
-    }
-    return '已导入 ' + outcome.imported + ' 个，失败 ' + outcome.failed + ' 个';
-  }
-
-  /** 从共享文件夹删除一个副本；服务运行中会刷新共享根 */
-  removeSharedFile(name: string): void {
-    const folder = this.sharedFolder;
-    if (folder === null) {
-      return;
-    }
-    if (folder.remove(name)) {
-      this.log.log('已从共享文件夹删除：' + name);
-      this.reloadIfRunning().catch((e: Error) => {
-        console.error('PhoneBridge reload failed: ' + e.message);
-      });
-    }
-    this.notifyUi();
   }
 
   async reloadIfRunning(): Promise<void> {

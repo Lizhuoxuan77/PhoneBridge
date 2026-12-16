@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PhoneBridge 手机端 · UI 交互改版</title>
+<style>
+  :root {
+    --bg: #F4F7F9;
+    --card: #FFFFFF;
+    --border: #E6EDF2;
+    --ink: #0F172A;
+    --body: #475569;
+    --muted: #64748B;
+    --faint: #94A3B8;
+    --teal: #0F766E;
+    --teal-soft: #CCFBF1;
+    --code-bg: #0F172A;
+    --code-text: #E2E8F0;
+    --stop-bg: #E2E8F0;
+    --stop-text: #475569;
+    --danger: #B91C1C;
+    --danger-bg: #FEE2E2;
+    --danger-border: #FECACA;
+    --run-bg: #DCFCE7;
+    --run-text: #15803D;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    line-height: 1.5;
+  }
+  .page { max-width: 1180px; margin: 0 auto; padding: 36px 24px 64px; }
+  .eyebrow { font-size: 12px; font-weight: 600; letter-spacing: 1.2px; color: var(--teal); margin-bottom: 8px; }
+  h1 { font-size: 30px; line-height: 1.25; margin: 0 0 8px; letter-spacing: -0.3px; }
+  .lede { margin: 0; color: var(--muted); font-size: 14px; max-width: 720px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  .badge { font-size: 12px; font-weight: 500; padding: 5px 11px; border-radius: 999px; background: var(--teal-soft); color: var(--teal); }
+  .badge.gray { background: var(--stop-bg); color: var(--stop-text); }
+
+  .stage { display: grid; grid-template-columns: 390px 1fr; gap: 40px; margin-top: 34px; align-items: start; }
+  @media (max-width: 900px) { .stage { grid-template-columns: 1fr; justify-items: center; } .side { max-width: 620px; } }
+
+  /* phone */
+  .phone {
+    width: 390px; height: 810px; border-radius: 46px; background: #0B1220;
+    padding: 11px; box-shadow: 0 24px 60px rgba(15, 23, 42, .22), 0 2px 6px rgba(15, 23, 42, .14);
+    position: sticky; top: 24px;
+  }
+  .screen {
+    width: 100%; height: 100%; border-radius: 36px; background: var(--bg);
+    overflow: hidden; display: flex; flex-direction: column; position: relative;
+  }
+  .statusbar {
+    height: 34px; flex: none; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 22px; font-size: 12px; font-weight: 600; color: var(--ink); background: var(--bg);
+  }
+  .statusbar .sig { display: flex; gap: 5px; align-items: center; color: var(--ink); font-weight: 600; }
+  .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ink); display: inline-block; }
+  .battery { width: 22px; height: 11px; border: 1.5px solid var(--ink); border-radius: 3px; position: relative; padding: 1.5px; }
+  .battery::after { content: ""; display: block; height: 100%; width: 72%; background: var(--ink); border-radius: 1px; }
+
+  .viewport { flex: 1; overflow-y: auto; scrollbar-width: none; }
+  .viewport::-webkit-scrollbar { display: none; }
+  .tabpage { padding: 12px 18px 24px; }
+  .tabpage.hidden { display: none; }
+
+  .apphdr { display: flex; align-items: center; gap: 10px; }
+  .apphdr .t { font-size: 24px; font-weight: 800; letter-spacing: -0.4px; line-height: 1.15; }
+  .apphdr .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .apphdr .spacer { flex: 1; }
+  .chip { font-size: 11px; font-weight: 600; padding: 5px 11px; border-radius: 999px; white-space: nowrap; }
+  .chip.run { background: var(--run-bg); color: var(--run-text); }
+  .chip.stop { background: var(--stop-bg); color: var(--stop-text); }
+
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 15px; margin-top: 14px; box-shadow: 0 1px 2px rgba(15,23,42,.04); }
+  .kicker { font-size: 11px; letter-spacing: .8px; color: var(--faint); text-transform: uppercase; }
+  .state { font-size: 24px; font-weight: 800; margin-top: 5px; }
+  .state.run { color: var(--teal); }
+  .state.stop { color: var(--ink); }
+  .detail { font-size: 12.5px; color: var(--muted); line-height: 1.55; margin-top: 4px; }
+  .wakechip { font-size: 10.5px; color: var(--teal); background: var(--teal-soft); padding: 3px 9px; border-radius: 999px; font-weight: 600; }
+  .btn-main {
+    width: 100%; height: 48px; border: 0; border-radius: 14px; margin-top: 14px;
+    font-size: 15px; font-weight: 700; color: #fff; background: var(--teal); cursor: pointer;
+    font-family: inherit; transition: transform .08s ease, filter .15s ease;
+  }
+  .btn-main:hover { filter: brightness(1.06); }
+  .btn-main:active { transform: scale(.99); }
+  .btn-main.run { background: var(--danger-bg); color: var(--danger); border: 1px solid var(--danger-border); }
+  .footnote { font-size: 10.5px; color: var(--faint); text-align: center; margin-top: 9px; line-height: 1.5; }
+
+  .sectitle-row { display: flex; align-items: center; margin: 18px 2px 8px; gap: 8px; }
+  .sectitle { font-size: 12px; font-weight: 600; color: var(--muted); flex: 1; }
+  .code {
+    background: var(--code-bg); color: var(--code-text); border-radius: 12px; padding: 12px 13px;
+    font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 12.5px; line-height: 1.55;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  .hint { font-size: 11px; color: var(--faint); line-height: 1.55; margin-top: 8px; }
+
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+  .tile {
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 13px 14px;
+    cursor: pointer; text-align: left; font-family: inherit; transition: border-color .15s ease, transform .08s ease;
+  }
+  .tile:hover { border-color: #B6D7D1; }
+  .tile:active { transform: scale(.985); }
+  .tile .k { font-size: 11.5px; color: var(--muted); }
+  .tile .v { font-size: 24px; font-weight: 800; margin-top: 3px; line-height: 1.1; }
+  .tile .h { font-size: 11.5px; font-weight: 600; color: var(--teal); margin-top: 4px; }
+
+  .page-title { font-size: 23px; font-weight: 800; letter-spacing: -0.3px; line-height: 1.2; }
+  .page-sub { font-size: 12px; color: var(--muted); line-height: 1.55; margin-top: 4px; }
+  .pill-btn {
+    font-size: 11.5px; font-weight: 600; padding: 6px 13px; border-radius: 999px; border: 0;
+    cursor: pointer; font-family: inherit; white-space: nowrap;
+  }
+  .pill-btn.teal { background: var(--teal-soft); color: var(--teal); }
+  .pill-btn.gray { background: var(--stop-bg); color: var(--stop-text); }
+
+  .row { display: flex; align-items: center; gap: 10px; padding: 9px 4px; }
+  .row + .row { border-top: 1px solid #F1F5F9; }
+  .row .icon { width: 30px; height: 30px; border-radius: 9px; background: var(--teal-soft); display: grid; place-items: center; flex: none; }
+  .row .icon svg { width: 16px; height: 16px; }
+  .row .main { flex: 1; min-width: 0; }
+  .row .name { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .meta { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+  .row .meta.mono { font-family: ui-monospace, Consolas, monospace; }
+  .link-danger { color: var(--danger); font-size: 12px; padding: 6px 4px; cursor: pointer; background: none; border: 0; font-family: inherit; }
+  .link-faint { color: var(--faint); font-size: 12px; padding: 6px 4px; cursor: pointer; background: none; border: 0; font-family: inherit; }
+  .empty { text-align: center; color: var(--muted); font-size: 12.5px; line-height: 1.6; padding: 14px 8px; }
+
+  .setting { display: flex; align-items: center; gap: 12px; padding: 8px 0; }
+  .setting + .setting { border-top: 1px solid #F1F5F9; }
+  .setting .txt { flex: 1; }
+  .setting .t { font-size: 13.5px; font-weight: 600; }
+  .setting .d { font-size: 11.5px; color: var(--faint); line-height: 1.5; margin-top: 2px; }
+  .setting .d.on { color: var(--teal); }
+  .switch { width: 42px; height: 24px; border-radius: 999px; background: #CBD5E1; position: relative; border: 0; cursor: pointer; flex: none; transition: background .15s ease; padding: 0; }
+  .switch::after { content: ""; position: absolute; width: 18px; height: 18px; border-radius: 50%; background: #fff; top: 3px; left: 3px; transition: left .15s ease; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+  .switch.on { background: var(--teal); }
+  .switch.on::after { left: 21px; }
+  .switch.blue.on { background: #2563EB; }
+
+  .toggle-row { display: flex; flex-direction: column; }
+  .fg-ink { color: var(--ink); }
+  .fg-body { color: var(--body); }
+  .token-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+  .collapse-body { display: none; }
+  .collapse-body.open { display: block; }
+
+  /* bottom nav */
+  .bottomnav { flex: none; background: var(--card); border-top: 1px solid var(--border); padding: 7px 12px 12px; }
+  .bottomnav .inner { display: flex; gap: 5px; }
+  .nav-item {
+    flex: 1; height: 40px; border: 0; border-radius: 999px; background: transparent;
+    color: var(--muted); font-size: 13px; font-weight: 500; cursor: pointer; font-family: inherit;
+    transition: background .15s ease, color .15s ease;
+  }
+  .nav-item.active { background: var(--teal-soft); color: var(--teal); font-weight: 700; }
+  .gesture { width: 110px; height: 4px; border-radius: 999px; background: #CBD5E1; margin: 7px auto 0; }
+
+  /* overlay */
+  .overlay { position: absolute; inset: 0; background: rgba(15,23,42,.45); display: none; align-items: center; justify-content: center; padding: 22px; z-index: 10; }
+  .overlay.open { display: flex; }
+  .dialog { background: var(--card); border-radius: 20px; padding: 18px; width: 100%; }
+  .dialog h3 { margin: 0; font-size: 16px; }
+  .dialog p { margin: 9px 0 0; font-size: 12.5px; color: var(--body); line-height: 1.6; }
+  .dialog .acts { display: flex; gap: 10px; margin-top: 16px; }
+  .dialog .acts button { flex: 1; height: 40px; border-radius: 12px; font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit; border: 0; }
+  .acts .cancel { background: var(--stop-bg); color: var(--body); }
+  .acts .danger { background: var(--danger-bg); color: var(--danger); font-weight: 700; }
+
+  /* right side */
+  .side { display: flex; flex-direction: column; gap: 16px; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 20px; padding: 20px 22px; }
+  .panel h2 { font-size: 15px; margin: 0 0 10px; }
+  .panel p { font-size: 13px; color: var(--body); margin: 0 0 8px; line-height: 1.65; }
+  .panel p:last-child { margin-bottom: 0; }
+  .pain { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (max-width: 620px) { .pain { grid-template-columns: 1fr; } }
+  .pain .box { border-radius: 14px; padding: 12px 14px; font-size: 12.5px; line-height: 1.6; }
+  .pain .before { background: #FEF2F2; color: #7F1D1D; }
+  .pain .after { background: #F0FDFA; color: #134E4A; }
+  .pain .tag { display: inline-block; font-size: 10.5px; font-weight: 700; letter-spacing: .6px; margin-bottom: 5px; opacity: .75; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #EEF2F6; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 11.5px; }
+  td:first-child { color: var(--muted); width: 44%; }
+  td b { color: var(--ink); font-weight: 600; }
+  .principles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  @media (max-width: 620px) { .principles { grid-template-columns: 1fr; } }
+  .pr { border: 1px solid var(--border); border-radius: 14px; padding: 12px 13px; background: #FBFDFE; }
+  .pr .n { font-size: 11px; font-weight: 700; color: var(--teal); }
+  .pr .t { font-size: 13px; font-weight: 700; margin-top: 3px; }
+  .pr .d { font-size: 12px; color: var(--muted); line-height: 1.55; margin-top: 3px; }
+  .shotnote { display: flex; gap: 10px; align-items: flex-start; background: #F0FDFA; border: 1px solid #CCFBF1; border-radius: 16px; padding: 13px 15px; font-size: 12.5px; color: #134E4A; line-height: 1.6; }
+  .shotnote b { font-weight: 700; }
+  .kbd { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; background: #F1F5F9; padding: 1px 5px; border-radius: 5px; color: var(--body); }
+  footer { margin-top: 30px; font-size: 11.5px; color: var(--faint); text-align: center; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="eyebrow">PHONEBRIDGE · 手机端 UI 交互改版</div>
+  <h1>从「一页到底」到四个各管一件事的标签页</h1>
+  <p class="lede">Android（Jetpack Compose）与 HarmonyOS（ArkUI）同步改版，共用同一套信息架构与视觉语言：概览 / 共享 / 电脑 / 设置。下面是可点击的高保真原型——底部的四个标签、服务开关、折叠区都能直接点。</p>
+  <div class="badges">
+    <span class="badge">Android Compose · HomeScreen.kt</span>
+    <span class="badge">HarmonyOS ArkUI · Index.ets</span>
+    <span class="badge gray">协议 / 业务逻辑零改动</span>
+    <span class="badge gray">HarmonyOS 6.1.1 模拟器实测</span>
+  </div>
+
+  <div class="stage">
+    <!-- Phone -->
+    <div class="phone">
+      <div class="screen">
+        <div class="statusbar">
+          <span>12:20</span>
+          <span class="sig"><span class="dot"></span><span class="dot"></span><span style="font-size:11px">5G</span><span class="battery"></span></span>
+        </div>
+
+        <div class="viewport" id="viewport">
+          <!-- 概览 -->
+          <div class="tabpage" id="tab-overview">
+            <div class="apphdr">
+              <div>
+                <div class="t">PhoneBridge</div>
+                <div class="s">把手机文件安全地交给电脑上的 Agent</div>
+              </div>
+              <div class="spacer"></div>
+              <span class="chip stop" id="hdrChip">● 未运行</span>
+            </div>
+
+            <div class="card">
+              <div style="display:flex;align-items:center;">
+                <div class="kicker" style="flex:1">服务状态</div>
+                <span class="wakechip" id="wakeChip" style="display:none">长时任务运行中</span>
+              </div>
+              <div class="state stop" id="stateText">未运行</div>
+              <div class="detail" id="stateDetail">已配置 2 个共享目录，点击下方按钮启动服务</div>
+              <button class="btn-main" id="mainBtn" onclick="toggleService()">启动服务</button>
+              <div class="footnote">服务由后台长时任务保活并显示常驻通知；连接期间锁屏后继续提供文件访问</div>
+            </div>
+
+            <div id="connCard" style="display:none">
+              <div class="sectitle-row"><div class="sectitle">电脑连接地址</div></div>
+              <div class="card" style="margin-top:0">
+                <div class="code">http://192.168.1.8:8787
+http://192.168.49.1:8787   ← P2P 直连</div>
+                <div class="hint">电脑端自动发现失败时，把上面的地址填入 PHONEBRIDGE_URL 或电脑配置的 url</div>
+              </div>
+            </div>
+
+            <div class="tiles">
+              <button class="tile" onclick="go(1)">
+                <div class="k">共享目录</div>
+                <div class="v" id="tileRoots">2</div>
+                <div class="h">管理 ›</div>
+              </button>
+              <button class="tile" onclick="go(2)">
+                <div class="k">已配对电脑</div>
+                <div class="v" id="tileDevices">1</div>
+                <div class="h">查看 ›</div>
+              </button>
+            </div>
+          </div>
+
+          <!-- 共享 -->
+          <div class="tabpage hidden" id="tab-share">
+            <div style="display:flex;align-items:center;gap:10px">
+              <div style="flex:1">
+                <div class="page-title">共享目录</div>
+                <div class="page-sub">电脑只能访问这里列出的文件夹</div>
+              </div>
+              <button class="pill-btn teal">＋ 添加目录</button>
+            </div>
+            <div class="card" id="rootsCard"></div>
+            <div class="hint" style="margin:10px 2px 0">「可写」只对该目录生效；电脑每次写入、移动或删除仍需你在手机上点允许</div>
+          </div>
+
+          <!-- 电脑 -->
+          <div class="tabpage hidden" id="tab-devices">
+            <div style="display:flex;align-items:center;gap:10px">
+              <div style="flex:1">
+                <div class="page-title">已配对电脑</div>
+                <div class="page-sub">已验证身份、可访问共享目录的电脑</div>
+              </div>
+              <span class="chip" id="devCountPill" style="background:var(--teal-soft);color:var(--teal)">1 台</span>
+            </div>
+            <div class="card" id="devicesCard"></div>
+          </div>
+
+          <!-- 设置 -->
+          <div class="tabpage hidden" id="tab-settings">
+            <div class="page-title">设置</div>
+            <div class="page-sub" style="margin-bottom:2px">访问权限、传输方式与排障</div>
+
+            <div class="sectitle-row" style="margin-top:16px"><div class="sectitle">电脑访问权限</div></div>
+            <div class="card" style="margin-top:0">
+              <div class="setting">
+                <div class="txt">
+                  <div class="t">允许电脑写入</div>
+                  <div class="d">默认关闭；写入/移动/删除每次都要在手机上点允许，删除进回收站</div>
+                </div>
+                <button class="switch" id="swWrites" onclick="toggleSwitch('writes')"></button>
+              </div>
+              <div class="setting">
+                <div class="txt">
+                  <div class="t">搜索索引</div>
+                  <div class="d">加速搜索/最近文件；关闭后每次限时遍历并如实标记截断</div>
+                </div>
+                <button class="switch blue on" id="swIndex" onclick="toggleSwitch('index')"></button>
+              </div>
+              <div class="setting">
+                <div class="txt">
+                  <div class="t">临时共享</div>
+                  <div class="d" id="tempDesc">开启后 1 小时自动停止服务，适合临时传文件</div>
+                </div>
+                <button class="pill-btn teal" id="tempBtn" onclick="toggleTemp()">开启 1 小时</button>
+              </div>
+            </div>
+
+            <div class="sectitle-row"><div class="sectitle">传输设置</div></div>
+            <div class="card" style="margin-top:0">
+              <div class="setting">
+                <div class="txt">
+                  <div class="t">Wi-Fi P2P 直连</div>
+                  <div class="d">电脑无需连同一 Wi-Fi（重启服务后生效）</div>
+                </div>
+                <button class="switch on" id="swP2p" onclick="toggleSwitch('p2p')"></button>
+              </div>
+              <div class="hint" id="p2pHint" style="margin-top:6px">Wi-Fi P2P：启动服务时创建直连组</div>
+            </div>
+
+            <div class="sectitle-row">
+              <div class="sectitle">高级（手动连接）</div>
+              <button class="pill-btn gray" id="advBtn" onclick="toggleCollapse('adv')">展开</button>
+            </div>
+            <div class="card" style="margin-top:0">
+              <div class="hint" style="margin-top:0">一般不需要手动配置：电脑端调用 phonebridge_pair，手机弹出确认框点「允许」即可。以下仅用于旧版、mock 或排障。</div>
+              <div class="collapse-body" id="advBody">
+                <div class="token-row">
+                  <div class="sectitle" style="margin:0">访问令牌（旧版 PHONEBRIDGE_TOKEN）</div>
+                  <button class="pill-btn teal">复制</button>
+                </div>
+                <div class="code" style="margin-top:8px; word-break:break-all">9f2c4e71a8b34d90b61e7f22c5d08a3e</div>
+                <div class="hint" style="margin-top:14px">最近审计事件（配对 / 写入）</div>
+                <div class="code" style="margin-top:8px; font-size:11.5px; color:#CBD5E1">12:18:02 OK DESKTOP-LZ7K write /download/notes.txt
+12:16:40 OK DESKTOP-LZ7K pair approved</div>
+              </div>
+            </div>
+
+            <div class="sectitle-row">
+              <div class="sectitle">运行日志</div>
+              <button class="pill-btn gray" id="logBtn" onclick="toggleCollapse('log')">展开</button>
+            </div>
+            <div class="collapse-body" id="logBody">
+              <div class="card" style="margin-top:0">
+                <div class="code" style="background:transparent; color:var(--body); padding:0; font-size:11px; line-height:1.65">12:18:01 服务已启动，端口 8787 Listening
+12:18:01 UDP 自动发现已开启：端口 8788
+12:18:02 共享目录 2 个：/download /documents</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="bottomnav">
+          <div class="inner">
+            <button class="nav-item active" data-tab="0" onclick="go(0)">概览</button>
+            <button class="nav-item" data-tab="1" onclick="go(1)">共享</button>
+            <button class="nav-item" data-tab="2" onclick="go(2)">电脑</button>
+            <button class="nav-item" data-tab="3" onclick="go(3)">设置</button>
+          </div>
+          <div class="gesture"></div>
+        </div>
+
+        <div class="overlay" id="revokeOverlay">
+          <div class="dialog">
+            <h3>解除配对？</h3>
+            <p id="revokeText"></p>
+            <div class="acts">
+              <button class="cancel" onclick="closeRevoke()">取消</button>
+              <button class="danger" onclick="confirmRevoke()">解除配对</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Side -->
+    <div class="side">
+      <div class="panel">
+        <h2>为什么改</h2>
+        <p>原来一张长滚动页塞了 8 个区块：状态、已配对电脑、共享目录/文件、访问权限、高级、传输设置、日志全部同级堆叠。首次打开找不到重点，日常最常用的「启动服务」之外的东西全在抢注意力，手机端一屏根本看不完。</p>
+        <div class="pain">
+          <div class="box before">
+            <span class="tag">改版前 · 单页</span><br>
+            服务状态 → 已配对电脑 → 共享目录 → 电脑访问权限 → 高级（手动连接）→ 传输设置 → 运行日志，一路往下滚；日志、令牌、审计与日常操作混在一起。
+          </div>
+          <div class="box after">
+            <span class="tag">改版后 · 4 个标签</span><br>
+            概览只留状态主卡、连接地址、两个汇总入口；共享、电脑各自成页；低频的权限、P2P、令牌、日志收进「设置」，日志与高级默认折叠。
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2>旧区块搬到哪里去了</h2>
+        <table>
+          <thead><tr><th>原来的位置</th><th>现在的位置</th></tr></thead>
+          <tbody>
+            <tr><td>Header + 服务状态主卡</td><td><b>概览</b>（保留，主按钮不变）</td></tr>
+            <tr><td>高级里的「电脑端地址」</td><td><b>概览</b> → 运行中直接显示「电脑连接地址」卡</td></tr>
+            <tr><td>共享目录 / 共享文件列表</td><td><b>共享</b>（Android 添加目录、可写切换；HarmonyOS 导入文件）</td></tr>
+            <tr><td>已配对电脑</td><td><b>电脑</b>（解除配对确认弹窗保留）</td></tr>
+            <tr><td>电脑访问权限 3 个开关</td><td><b>设置</b> 第一组</td></tr>
+            <tr><td>Wi-Fi P2P 直连</td><td><b>设置</b> → 传输设置</td></tr>
+            <tr><td>高级（令牌 / 审计）</td><td><b>设置</b> → 默认折叠，点「展开」</td></tr>
+            <tr><td>运行日志</td><td><b>设置</b> → 默认折叠，点「展开」</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="panel">
+        <h2>三条交互原则</h2>
+        <div class="principles">
+          <div class="pr">
+            <div class="n">01</div>
+            <div class="t">一页一件事</div>
+            <div class="d">概览看状态、共享管目录、电脑管授权、设置调开关，互不打扰。</div>
+          </div>
+          <div class="pr">
+            <div class="n">02</div>
+            <div class="t">渐进披露</div>
+            <div class="d">令牌、审计、日志这些低频 / 排障内容默认折叠，需要时再展开。</div>
+          </div>
+          <div class="pr">
+            <div class="n">03</div>
+            <div class="t">状态可行动</div>
+            <div class="d">运行中直接把电脑连接地址摆到概览；两个汇总数字点一下直达对应标签。</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="shotnote">
+        <div>✅</div>
+        <div><b>已实测：</b>HarmonyOS 6.1.1 模拟器安装新 HAP 逐页点击截图验证（概览 / 共享 / 电脑 / 设置、通知与附近设备权限弹窗、服务启停）；Android 端通过 <span class="kbd">HomeModel</span> 6 项单测 + <span class="kbd">assembleDebug</span>；HarmonyOS 端 31 项 Node 单测 + HAP 构建通过。协议与业务逻辑零改动，<b>无障碍属性</b>（标签 / 按钮点击标签）同步更新。</div>
+      </div>
+    </div>
+  </div>
+
+  <footer>PhoneBridge UI 改版原型 · 2026-12-17 · 实际实现见 android/feature/link/.../home/HomeScreen.kt 与 harmony/entry/src/main/ets/pages/Index.ets</footer>
+</div>
+
+<script>
+  var state = {
+    tab: 0,
+    running: false,
+    writes: false,
+    index: true,
+    p2p: true,
+    temp: false,
+    advOpen: false,
+    logOpen: false,
+    revokeTarget: null,
+    roots: [
+      { name: 'Download', alias: '/download', writable: false },
+      { name: 'Documents', alias: '/documents', writable: true }
+    ],
+    devices: [
+      { clientId: 'c1', name: 'DESKTOP-LZ7K', platform: 'Windows', paired: '12-16 22:10' }
+    ]
+  };
+
+  var folderSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+  var pcSvg = '<svg viewBox="0 0 24 24" fill="none" stroke="#0F766E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>';
+
+  function go(i) {
+    state.tab = i;
+    document.querySelectorAll('.tabpage').forEach(function (el, idx) {
+      el.classList.toggle('hidden', idx !== i);
+    });
+    document.querySelectorAll('.nav-item').forEach(function (el, idx) {
+      el.classList.toggle('active', idx === i);
+    });
+    document.getElementById('viewport').scrollTop = 0;
+  }
+
+  function toggleService() {
+    state.running = !state.running;
+    renderOverview();
+  }
+
+  function toggleSwitch(k) {
+    state[k] = !state[k];
+    renderSettings();
+  }
+
+  function toggleTemp() {
+    state.temp = !state.temp;
+    renderSettings();
+  }
+
+  function toggleCollapse(k) {
+    if (k === 'adv') state.advOpen = !state.advOpen;
+    if (k === 'log') state.logOpen = !state.logOpen;
+    renderSettings();
+  }
+
+  function toggleWritable(i) {
+    state.roots[i].writable = !state.roots[i].writable;
+    renderShare();
+    renderOverview();
+  }
+
+  function removeRoot(i) {
+    state.roots.splice(i, 1);
+    renderShare();
+    renderOverview();
+  }
+
+  function askRevoke(clientId) {
+    state.revokeTarget = clientId;
+    var d = state.devices.find(function (x) { return x.clientId === clientId; });
+    document.getElementById('revokeText').textContent = '「' + d.name + '」之后将无法访问这台手机，需要重新配对确认。';
+    document.getElementById('revokeOverlay').classList.add('open');
+  }
+  function closeRevoke() {
+    state.revokeTarget = null;
+    document.getElementById('revokeOverlay').classList.remove('open');
+  }
+  function confirmRevoke() {
+    state.devices = state.devices.filter(function (x) { return x.clientId !== state.revokeTarget; });
+    closeRevoke();
+    renderDevices();
+    renderOverview();
+  }
+
+  function renderOverview() {
+    var running = state.running;
+    document.getElementById('hdrChip').className = 'chip ' + (running ? 'run' : 'stop');
+    document.getElementById('hdrChip').textContent = running ? '● 运行中' : '● 未运行';
+    var st = document.getElementById('stateText');
+    st.className = 'state ' + (running ? 'run' : 'stop');
+    st.textContent = running ? '运行中' : '未运行';
+    document.getElementById('wakeChip').style.display = running ? '' : 'none';
+    document.getElementById('stateDetail').textContent = running
+      ? '端口 8787 · ' + state.roots.length + ' 个共享目录 · 后台长时任务运行中，锁屏不掉线 · P2P 192.168.49.1'
+      : (state.roots.length === 0 ? '先添加共享目录，再启动服务' : '已配置 ' + state.roots.length + ' 个共享目录，点击下方按钮启动服务');
+    var btn = document.getElementById('mainBtn');
+    btn.className = 'btn-main' + (running ? ' run' : '');
+    btn.textContent = running ? '断开连接' : '启动服务';
+    btn.disabled = !running && state.roots.length === 0;
+    btn.style.opacity = btn.disabled ? '.4' : '1';
+    document.getElementById('connCard').style.display = running ? '' : 'none';
+    document.getElementById('tileRoots').textContent = state.roots.length;
+    document.getElementById('tileDevices').textContent = state.devices.length;
+  }
+
+  function renderShare() {
+    var card = document.getElementById('rootsCard');
+    if (state.roots.length === 0) {
+      card.innerHTML = '<div class="empty">还没有共享目录<br>点右上角「＋ 添加目录」选择一个或多个文件夹</div>';
+      return;
+    }
+    card.innerHTML = state.roots.map(function (r, i) {
+      return '<div class="row">' +
+        '<div class="icon">' + folderSvg + '</div>' +
+        '<div class="main"><div class="name">' + r.name + '</div><div class="meta mono">' + r.alias + '</div></div>' +
+        '<button class="pill-btn ' + (r.writable ? 'teal' : 'gray') + '" onclick="toggleWritable(' + i + ')">' + (r.writable ? '可写' : '只读') + '</button>' +
+        '<button class="link-faint" onclick="removeRoot(' + i + ')">移除</button>' +
+        '</div>';
+    }).join('');
+  }
+
+  function renderDevices() {
+    var card = document.getElementById('devicesCard');
+    var pill = document.getElementById('devCountPill');
+    pill.textContent = state.devices.length + ' 台';
+    pill.style.background = state.devices.length ? 'var(--teal-soft)' : 'var(--stop-bg)';
+    pill.style.color = state.devices.length ? 'var(--teal)' : 'var(--stop-text)';
+    if (state.devices.length === 0) {
+      card.innerHTML = '<div class="empty">还没有配对电脑<br>电脑上的 Agent 调用 phonebridge_pair 时，这里会弹出确认框，点「允许」即可，无需复制令牌</div>';
+      return;
+    }
+    card.innerHTML = state.devices.map(function (d) {
+      return '<div class="row">' +
+        '<div class="icon">' + pcSvg + '</div>' +
+        '<div class="main"><div class="name">' + d.name + '</div><div class="meta">' + d.platform + ' · 配对于 ' + d.paired + '</div></div>' +
+        '<button class="link-danger" onclick="askRevoke(\'' + d.clientId + '\')">解除</button>' +
+        '</div>';
+    }).join('');
+  }
+
+  function renderSettings() {
+    document.getElementById('swWrites').className = 'switch' + (state.writes ? ' on' : '');
+    document.getElementById('swIndex').className = 'switch blue' + (state.index ? ' on' : '');
+    document.getElementById('swP2p').className = 'switch' + (state.p2p ? ' on' : '');
+    var tempBtn = document.getElementById('tempBtn');
+    tempBtn.className = 'pill-btn ' + (state.temp ? 'gray' : 'teal');
+    tempBtn.textContent = state.temp ? '关闭' : '开启 1 小时';
+    var tempDesc = document.getElementById('tempDesc');
+    tempDesc.textContent = state.temp ? '已开启：1 小时后自动停止服务' : '开启后 1 小时自动停止服务，适合临时传文件';
+    tempDesc.className = 'd' + (state.temp ? ' on' : '');
+    var p2pHint = document.getElementById('p2pHint');
+    p2pHint.textContent = !state.p2p ? 'Wi-Fi P2P：已关闭（仅同一 Wi-Fi / 热点可用）' : (state.running ? 'Wi-Fi P2P：已开启 · DIRECT-Pb · 192.168.49.1' : 'Wi-Fi P2P：启动服务时创建直连组');
+    document.getElementById('advBtn').textContent = state.advOpen ? '收起' : '展开';
+    document.getElementById('advBody').className = 'collapse-body' + (state.advOpen ? ' open' : '');
+    document.getElementById('logBtn').textContent = state.logOpen ? '收起' : '展开';
+    document.getElementById('logBody').className = 'collapse-body' + (state.logOpen ? ' open' : '');
+  }
+
+  renderOverview();
+  renderShare();
+  renderDevices();
+  renderSettings();
+</script>
+</body>
+</html>

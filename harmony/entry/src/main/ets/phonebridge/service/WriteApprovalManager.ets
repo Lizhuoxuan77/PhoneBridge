@@ -31,7 +31,21 @@ export class WriteApprovalInfo {
     this.expiresAtMs = expiresAtMs;
   }
 
+  /** 是否读取类审批（读取权限「询问」） */
+  isRead(): boolean {
+    return this.action.startsWith('read.');
+  }
+
   title(): string {
+    if (this.action === 'read.list' || this.action === 'read.search' || this.action === 'read.recent') {
+      return '允许电脑查看文件夹？';
+    }
+    if (this.action === 'read.stat') {
+      return '允许电脑查看文件信息？';
+    }
+    if (this.action.startsWith('read.')) {
+      return '允许电脑读取文件？';
+    }
     if (this.action === 'write.put') {
       return '允许写入文件？';
     }
@@ -51,11 +65,22 @@ export class WriteApprovalInfo {
   }
 
   summary(): string {
+    if (this.isRead()) {
+      return this.path;
+    }
     const sizeText = this.bytes > 0 ? ' · ' + formatBytes(this.bytes) : '';
     if (this.action === 'write.move') {
       return this.path + ' → ' + this.targetPath + sizeText;
     }
     return this.path + sizeText;
+  }
+
+  /** 弹窗/通知里的说明行 */
+  decisionHint(): string {
+    if (this.isRead()) {
+      return '点「允许」后电脑可读取该文件夹（2 分钟内有效）；拒绝或 60 秒不处理将无法访问。';
+    }
+    return '点「允许」后才会执行；拒绝或 60 秒不处理不会改动任何文件。';
   }
 }
 
@@ -147,7 +172,7 @@ export class WriteApprovalManager implements ApprovalQueue {
     const info = new WriteApprovalInfo(this.newId(), action, path, targetPath, bytes,
       client.clientId, client.clientName, now, now + TTL_MS);
     this.records.set(info.approvalId, new ApprovalRecord(info, run));
-    this.logFn('电脑请求写入：' + info.clientName + ' · ' + action + ' ' + info.summary());
+    this.logFn((info.isRead() ? '电脑请求读取：' : '电脑请求写入：') + info.clientName + ' · ' + action + ' ' + info.summary());
     this.notifyChanged();
     const reply: ApprovalReplyJson = {
       status: 'pending',

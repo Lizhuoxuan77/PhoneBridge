@@ -1,4 +1,4 @@
-import { Environment, fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { ComponentState, LinkStatus, P2pPhase } from './LinkStatus';
 import { StatusStore } from './StatusStore';
@@ -11,6 +11,7 @@ import { HarmonyRootFs } from '../storage/HarmonyFs';
 import { ClientInfo, DEFAULT_PORT, DISCOVERY_PORT, RouterOptions } from '../protocol/ProtocolRouter';
 import { AuditLog } from '../protocol/AuditLog';
 import { ServedRoot } from '../protocol/Types';
+import { SharedRootEntry, parseSharedRoots } from '../storage/SharedRoots';
 import { listLocalIPv4, preferredLanIPv4 } from './Net';
 import { PairingManager } from './PairingManager';
 import { WriteApprovalManager } from './WriteApprovalManager';
@@ -34,8 +35,9 @@ function errText(e: Object): string {
  * UDP 发现、BLE/GATT、Wi-Fi P2P 失败只降级各自的组件。
  *
  * 共享根：
- *  - /files → 应用沙箱内的共享文件夹（必有）；
- *  - 设备支持 FolderObtain 能力时（部分平板/2in1），额外暴露公共「下载」「文档」目录（只读）。
+ *  - 机主通过系统文件夹选择器添加的「可访问的文件夹」，每个文件夹一个虚拟根 /<alias>，
+ *    读取 / 写入权限各自独立（允许 / 询问 / 禁止），访问受限或已删除的文件夹启动时跳过；
+ *  - /inbox → 应用私有收件箱（其他 App 分享进来的文件，必有，只读）。
  */
 export class LinkOrchestrator {
   private settings: AppSettings;
@@ -95,15 +97,23 @@ export class LinkOrchestrator {
     return this.running;
   }
 
-  /** 组装本次要暴露的共享根（始终包含沙箱共享文件夹；公共目录按设备能力尽力追加） */
+  /** 组装本次要暴露的共享根（用户添加的可访问文件夹 + 收件箱；失效的文件夹只记日志跳过） */
   private buildRoots(): ServedRoot[] {
     const roots: ServedRoot[] = [];
-    const sharedFs = new HarmonyRootFs(this.sharedDir);
-    const sharedNode = sharedFs.rootNode();
-    if (!sharedNode.isDir) {
-      throw new Error('共享文件夹不是目录');
+    const entries: SharedRootEntry[] = parseSharedRoots(this.settings.sharedRootsJson());
+    for (const entry of entries) {
+      try {
+        const folderFs = new HarmonyRootFs(entry.uri);
+        const node = folderFs.rootNode();
+        if (!node.isDir) {
+          this.log('跳过不可访问的文件夹：/' + entry.alias + '（不是目录）');
+          continue;
+        }
+        roots.push(new ServedRoot(entry.alias, entry.name, folderFs, entry.readMode, entry.writeMode));
+      } catch (e) {
+        this.log('跳过不可访问的文件夹：/' + entry.alias + '（授权失效或已删除：' + errText(e as Object) + '）');
+      }
     }
-    roots.push(new ServedRoot('files', '共享文件夹', sharedFs, this.settings.writesEnabled()));
 
     // /inbox: app-private folder for files shared to PhoneBridge from other apps
     try {
@@ -112,33 +122,7 @@ export class LinkOrchestrator {
       // already exists is fine
     }
     const inboxFs = new HarmonyRootFs(this.inboxDir);
-    roots.push(new ServedRoot('inbox', '收件箱', inboxFs, false));
-
-    // 公共目录：仅当系统具备 FolderObtain 能力且接口调用成功时追加，失败静默跳过
-    if (canIUse('SystemCapability.FileManagement.File.Environment.FolderObtain')) {
-      try {
-        const dl = Environment.getUserDownloadDir();
-        if (dl.length > 0) {
-          const dlFs = new HarmonyRootFs(dl);
-          if (dlFs.rootNode().isDir) {
-            roots.push(new ServedRoot('download', '下载', dlFs, false));
-          }
-        }
-      } catch (e) {
-        // 该设备/版本不提供公共下载目录
-      }
-      try {
-        const doc = Environment.getUserDocumentDir();
-        if (doc.length > 0 && doc !== this.sharedDir) {
-          const docFs = new HarmonyRootFs(doc);
-          if (docFs.rootNode().isDir) {
-            roots.push(new ServedRoot('documents', '文档', docFs));
-          }
-        }
-      } catch (e) {
-        // 该设备/版本不提供公共文档目录
-      }
-    }
+    roots.push(new ServedRoot('inbox', '收件箱', inboxFs, 'allow', 'deny'));
     return roots;
   }
 
@@ -177,11 +161,11 @@ export class LinkOrchestrator {
       try {
         roots = this.buildRoots();
       } catch (e) {
-        this.failStart('共享文件夹不可用：' + errText(e as Object));
+        this.failStart('可访问文件夹读取失败：' + errText(e as Object));
         return;
       }
       if (roots.length === 0) {
-        this.failStart('没有可共享的目录');
+        this.failStart('还没有可访问的文件夹，请先在「共享」页添加文件夹');
         return;
       }
 
@@ -194,7 +178,7 @@ export class LinkOrchestrator {
       const expiry = this.settings.tempShareUntilMs();
       const options: RouterOptions = {
         indexEnabled: this.settings.indexEnabled(),
-        approval: this.settings.writesEnabled() ? this.writeApproval : null,
+        approval: this.writeApproval,
         audit: this.audit,
         clientResolver: (token: string): ClientInfo | null => {
           if (pairing === null) {
@@ -237,10 +221,7 @@ export class LinkOrchestrator {
         labels.push(this.labelFor(r));
       }
       this.rootLabels = labels;
-      this.log('服务已启动：端口 ' + port + '，共享目录 ' + roots.length + ' 个：' + labels.join('，'));
-      if (this.settings.writesEnabled()) {
-        this.log('允许电脑写入已开启（每次写入/删除仍需在手机上确认）');
-      }
+      this.log('服务已启动：端口 ' + port + '，共享根 ' + roots.length + ' 个：' + labels.join('，'));
 
       // 3) BLE 广播 + GATT 会合（非致命）
       const endpoints = await listLocalIPv4();

@@ -11,21 +11,27 @@
 
 ## 能访问什么（先看这段）
 
-HarmonyOS 手机上的第三方应用拿不到「任意目录的长期授权」：手机形态下 `DocumentSelectMode.FOLDER`
-只在 2in1/PC/TV 生效（华为官方 FAQ；实测 6.1.1 模拟器上目录选择器只呈现普通文件选择的界面），
-`fileShare.persistPermission` 又依赖 ACL 受限权限 `ohos.permission.FILE_ACCESS_PERSIST`。
-所以鸿蒙端用**不需要任何受限权限**的方案：
+首页「共享」标签管理**可访问的文件夹**：点「＋ 添加文件夹」调系统文件夹选择器（`DocumentViewPicker` + `DocumentSelectMode.FOLDER`，
+单次选 1 个目录）授权一个文件夹，应用用 `fileShare.persistPermission` 申请持久授权（读/写/新建/删除/重命名权限位），
+之后电脑访问的是该文件夹的**实时内容**——不复制、不改动、不占用额外空间。原「导入文件复制副本」的旧共享文件夹若还有副本，
+首次启动会保留为一个普通的可访问文件夹 `/files`（读取允许、写入禁止），可随时移除。
 
-| 虚拟根 | 来源 | 说明 |
+每个文件夹独立设置两个权限档位（协议 §6.14）：
+
+| 档位 | 读取（列表/读取/下载/搜索） | 写入（上传/新建/移动/删除） |
 |---|---|---|
-| `/files`（必有） | 应用沙箱 `<filesDir>/shared` | 首页「＋ 导入文件」调用系统选择器**多选**文件 → 应用把副本复制进共享文件夹。原文件不移动、不修改；副本永久可读（重启/锁屏都有效）；首页可删除副本。 |
-| `/download`（设备支持时自动出现） | 公共下载目录（`Environment.getUserDownloadDir()`，syscap `...File.Environment.FolderObtain`） | 实测 HarmonyOS 6.1.1 模拟器上可用；不支持该 syscap 的手机上不会出现。 |
-| `/documents`（设备支持时自动出现） | 公共文档目录（`Environment.getUserDocumentDir()`） | 同上。 |
+| 允许 | 直接放行 | 直接执行，不弹窗 |
+| 询问 | 首次访问手机弹窗确认，允许后同一电脑 2 分钟内免重复询问 | 每次写入都在手机弹窗/通知确认（60 秒过期） |
+| 禁止 | `403 read_denied`（也不出现在根列表与全局搜索里） | `403 write_denied` |
 
-- 读写由机主控制：默认只读；首页打开「允许电脑写入」并逐根允许可写后，电脑写操作仍需手机弹窗/通知审批（60 s 过期）；删除/清空进 `.phonebridge-trash/` 不直接擦除，读路径隐藏。
-- `/inbox`（应用私有收件箱）：系统分享面板「分享到 PhoneBridge」的文件落入此根（只读暴露给电脑），App 高级区/审批可清空（入回收站）。
-- 同名文件重复导入自动改名为 `name-2.ext`。
-- 电脑端实际看到哪些根，以 `/v1/info` 与首页日志「共享目录 N 个：…」为准。
+- 新添加的文件夹默认 **读取：允许 / 写入：禁止**；在文件夹卡片上点分段控件即可随时修改，服务运行中立即生效。
+- 全局「搜索索引」「最近文件」只覆盖读取为「允许」的文件夹；「询问」的文件夹需电脑显式指定该文件夹并获批后走现场遍历。
+- 未知/授权失效的文件夹会在卡片上显示「无法访问（授权失效或文件夹已移走）」，启动服务时跳过并记日志。
+- `/inbox`（应用私有收件箱）：系统分享面板「分享到 PhoneBridge」的文件落入此根（只读暴露给电脑），可在 App 高级区/审批里清空（入回收站）。
+- 电脑端实际看到哪些根，以 `/v1/info`（含每个根的 `readMode`/`writeMode`）与首页日志为准。
+
+> 系统要求：`DocumentSelectMode.FOLDER` 在 Phone 上从 API 26（HarmonyOS 6.1）起支持；旧设备/旧模拟器（如 API 24 的 Pura 90 模拟器）
+> 会提示「当前系统不支持选择文件夹」或退化为文件浏览界面。App 声明了 `ohos.permission.FILE_ACCESS_PERSIST`（normal 级别、system_grant，无需 ACL 提权）。
 
 ## 目录
 
@@ -37,7 +43,7 @@ harmony/
 │  ├─ module.json5                   # 权限 + backgroundModes: ["dataTransfer"]
 │  ├─ ets/
 │  │  ├─ entryability/EntryAbility.ets        # 启动初始化、处理通知「断开连接」Want
-│  │  ├─ pages/Index.ets                      # 首页（ArkUI，移植自 Android Compose HomeScreen）
+│  │  ├─ pages/Index.ets                      # 四标签首页（概览/共享/电脑/设置）：可访问文件夹、读写权限分段控件、审批弹窗
 │  │  └─ phonebridge/
 │  │     ├─ protocol/                # 纯逻辑协议内核（不依赖平台 API，可在 Node 单测）
 │  │     │  ├─ ProtocolError.ets  VirtualPath.ets  HttpRange.ets  Dtos.ets
@@ -50,7 +56,8 @@ harmony/
 │  │     ├─ storage/
 │  │     │  ├─ AppSettings.ets       # preferences：令牌、P2P 开关、设备 ID
 │  │     │  ├─ FileNaming.ets        # 文件名清洗与去重（纯逻辑）
-│  │     │  ├─ SharedFolder.ets      # 沙箱共享文件夹：导入（复制）、列表、删除
+│  │     │  ├─ SharedRoots.ets       # 可访问文件夹模型：权限档位、别名分配、JSON 存取（纯逻辑）
+│  │     │  ├─ SharedFolder.ets      # 收件箱/迁移：导入副本、列表、删除
 │  │     │  └─ HarmonyFs.ets         # RootFs SPI 的 HarmonyOS 实现（fileIo，读写/回收站/按扩展名推断 MIME）
 │  │     ├─ lan/
 │  │     │  ├─ PhoneHttpServer.ets   # TCPSocketServer 上的 HTTP/1.1 服务与分块流式输出
@@ -67,7 +74,7 @@ harmony/
 │  │        ├─ LinkStatus.ets  StatusStore.ets  LinkLog.ets  Net.ets
 │  │        └─ ui/Theme.ets
 └─ tests/
-   ├─ protocol.test.ts               # 31 项 Node 单测（配对/过滤/recent/编码/索引/zip/inbox/写入审批/审计）
+   ├─ protocol.test.ts               # 35 项 Node 单测（配对/过滤/recent/编码/索引/zip/inbox/写入审批/审计）
    └─ run-tests.mjs                  # 复制纯逻辑 .ets → .ts，用 DevEco 自带 tsc 编译后 node --test
 ```
 
@@ -87,8 +94,8 @@ node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
 
 - `compatibleSdkVersion = 6.0.0(20)`、`targetSdkVersion = 6.1.1(24)`：`TCPSocketServer.close()` 从 API 20 才提供，
   而停止/重建 HTTP 监听必须关闭监听套接字，所以最低要求 HarmonyOS 6.0（API 20）。
-- 只申请 `INTERNET`、`GET_NETWORK_INFO`、`KEEP_BACKGROUND_RUNNING`、`GET_WIFI_INFO`（系统授权）与
-  `ACCESS_BLUETOOTH`（用户授权，仅 BLE 会合用到，拒绝只让 BLE 降级）。**没有受限权限**，安装不需要 ACL 提权。
+- 申请 `INTERNET`、`GET_NETWORK_INFO`、`KEEP_BACKGROUND_RUNNING`、`GET_WIFI_INFO`、`FILE_ACCESS_PERSIST`（均为系统授权，normal 级别，
+  后者用于文件夹持久授权）与 `ACCESS_BLUETOOTH`（用户授权，仅 BLE 会合用到，拒绝只让 BLE 降级）。**没有 ACL 受限权限**，安装不需要提权。
 - 工程不带签名配置，命令行产物是 unsigned HAP：**模拟器可直接 `hdc install`**；
   真机需要签名（DevEco Studio `Signing Configs` 勾选 Automatically generate signature 即可，或配置自己的调试证书）。
 
@@ -96,7 +103,7 @@ node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
 
 ```bash
 cd harmony
-node tests/run-tests.mjs      # 31 项协议/模型/配对/编码/索引/写入/审计单测，全通过
+node tests/run-tests.mjs      # 35 项协议/模型/权限/配对/编码/索引/写入/审计单测，全通过
 
 # PC MCP ↔ 运行中的手机/模拟器 端到端（先启动 App 服务，并把手机 8787 映射到本机）
 #   hdc fport tcp:18787 tcp:8787
@@ -114,8 +121,8 @@ read_text / fetch` 并核对 sha256 与只读错误。
 
 ## 使用步骤
 
-1. 打开 PhoneBridge；点「＋ 导入文件」→ 系统文件选择器（可多选，最多 100 个）→ 返回即复制进共享文件夹。
-   （设备支持公共目录时会自动多出 `/download`、`/documents` 两个根，无需导入。）
+1. 打开 PhoneBridge →「共享」标签 → 点「＋ 添加文件夹」→ 系统文件夹选择器选中一个文件夹 → 添加后按需调整「读取 / 写入」档位（允许 / 询问 / 禁止）。
+   可反复添加（最多 20 个，每个文件夹一个虚拟根 /<别名>）；默认 读取：允许、写入：禁止。
 2. 点「启动服务」：按系统弹窗允许通知与蓝牙权限（拒绝蓝牙只会让 BLE 降级）。
 3. 电脑端 `phonebridge-mcp` 配置：`PHONEBRIDGE_TOKEN` = App 界面的 32 位令牌；地址可不填（UDP 8788 自动发现），
    或填 `PHONEBRIDGE_URL=http://<手机IP>:8787`（同一 Wi-Fi / 热点）。
@@ -126,8 +133,9 @@ read_text / fetch` 并核对 sha256 与只读错误。
 
 | 事项 | Android 端 | HarmonyOS 端 |
 |---|---|---|
-| 共享来源 | SAF 目录树，App 内浏览并多选子目录 | `/files` 沙箱共享文件夹（系统选择器多选文件 → 复制副本导入）；设备支持时追加公共 `/download`、`/documents` |
-| 目录授权持久化 | `takePersistableUriPermission` | 日常内容在沙箱内永久可读，无需持久授权；系统目录用 `DocumentViewPicker(FILE)` 临时授权，当次复制完成即落盘 |
+| 共享来源 | SAF 目录树，App 内浏览并多选子目录 | 系统文件夹选择器（`DocumentSelectMode.FOLDER`，API 26 起 Phone 支持）选 1 个文件夹 → 持久授权后暴露实时内容；旧版导入副本迁移为 `/files` |
+| 文件夹权限 | 每根 可写 开关 + 逐次写入审批 | 每根独立的 读取/写入 三档：允许 / 询问 / 禁止（§6.14）；写入「允许」不弹窗、「询问」逐次审批 |
+| 目录授权持久化 | `takePersistableUriPermission` | `fileShare.persistPermission`（读/写/新建/删除/重命名），移除文件夹时 `revokePermission` |
 | 文件读取 | `ContentResolver` 流（SAF MIME） | `fileIo` 同步 API（`listFileSync/lstatSync/openSync/readSync`），MIME 按扩展名推断 |
 | 后台保活 | 前台服务 + `PARTIAL_WAKE_LOCK` + `WifiLock` | 长时任务 `backgroundTaskManager.startBackgroundRunning(DATA_TRANSFER)` |
 | 常驻通知 | NotificationChannel + 断开按钮 | `notificationManager.publish`（SERVICE_INFORMATION）+ WantAgent「断开连接」按钮 |
@@ -170,7 +178,7 @@ read_text / fetch` 并核对 sha256 与只读错误。
 
 - 同 Android 端 P0：明文 HTTP + Bearer 令牌，仅限同一可信局域网；写入默认关闭、逐次审批；未做 TLS/mDNS/扫码配对。
 - `/v1/fs/thumbnail` 未实现（返回 404）。
-- 手机上通常只有 `/files` 一个根（沙箱共享文件夹），想共享手机里已有文件需要先「导入」一份副本；
+- 手机上通常只有你添加的可访问文件夹根（或迁移来的旧 `/files`）；之前导入副本的做法已改为「文件夹选择器 + 持久授权 + 实时访问」。
   是否出现 `/download`、`/documents` 取决于设备是否支持 `FolderObtain`。
 - 从多任务界面划掉应用可能触发系统取消长时任务（平台行为），请在后台保留应用；把 PhoneBridge 设为电池「无限制」更稳。
 - BLE 广播里的 IPv4 是启动/重启广播时的地址，手机切网（Wi-Fi ↔ 热点）后需重启服务刷新（与 Android 端相同）。

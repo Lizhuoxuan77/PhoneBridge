@@ -20,7 +20,17 @@ import { VirtualPath } from '../entry/src/main/ets/phonebridge/protocol/VirtualP
 import { RangeKind, parseRange } from '../entry/src/main/ets/phonebridge/protocol/HttpRange';
 import { encodeUtf8, decodeUtf8, containsNul, toHex } from '../entry/src/main/ets/phonebridge/protocol/Utf8';
 import { sha256 } from '../entry/src/main/ets/phonebridge/protocol/Sha256';
-import { FsNode, RootFs, ServedRoot } from '../entry/src/main/ets/phonebridge/protocol/Types';
+import { FsNode, PermissionMode, RootFs, ServedRoot } from '../entry/src/main/ets/phonebridge/protocol/Types';
+import {
+  SharedRootEntry,
+  allocateAlias,
+  folderNameFromUri,
+  normalizePermissionMode,
+  parseSharedRoots,
+  permissionLabel,
+  permissionSummary,
+  serializeSharedRoots
+} from '../entry/src/main/ets/phonebridge/storage/SharedRoots';
 import { entryJson, infoJson, rootInfoJson } from '../entry/src/main/ets/phonebridge/protocol/Dtos';
 import { discoveryReplyJson, DISCOVERY_PROBE } from '../entry/src/main/ets/phonebridge/protocol/DiscoveryProtocol';
 import { encodeAdvert, gattInfoJson } from '../entry/src/main/ets/phonebridge/protocol/BleRendezvous';
@@ -335,7 +345,7 @@ test('infoJson carries protoVersion, roots and limits, never token', () => {
   assert.equal(json,
     '{"protoVersion":"0.3","deviceId":"harmony-abc","deviceName":"Pura 80","platform":"harmony",' +
     '"capabilities":{"pairing":"ecdh-p256-sas-v1","recent":true,"thumbnail":true,"searchFilters":true,"index":true,"zip":true,"inbox":true,"audit":true,"writes":true,"textEncodings":["utf-8","gbk","utf-16le","utf-16be"]},' +
-    '"roots":[{"alias":"files","name":"Download","path":"/files","status":"ok","writable":false},{"alias":"camera","name":"Camera","path":"/camera","status":"ok","writable":false}],' +
+    '"roots":[{"alias":"files","name":"Download","path":"/files","status":"ok","writable":false,"readMode":"allow","writeMode":"deny"},{"alias":"camera","name":"Camera","path":"/camera","status":"ok","writable":false,"readMode":"allow","writeMode":"deny"}],' +
     '"limits":{"maxTextReadBytes":262144,"maxTextFileBytes":1048576,"maxListLimit":1000,"maxSearchLimit":500,"maxRecentLimit":200,"maxWriteBytes":67108864,"maxZipFiles":20,"maxZipBytes":268435456},"timeMs":12345}');
   assert.ok(!json.includes('token'));
 });
@@ -406,11 +416,12 @@ test('auth: missing or wrong bearer token is 401; status JSON never leaks token'
   assert.equal(parsed.roots[0].path, '/files');
 });
 
-test('methods: write ops without approval queue are write_disabled, other non-GET is 405', () => {
+test('methods: write ops without approval queue are write_disabled/denied, other non-GET is 405', () => {
   const router = makeRouter();
+  // makeRouter 的根默认 读取允许 / 写入禁止 → 403 write_denied
   const put = method(router, 'PUT', '/v1/fs/content?path=/files/readme.md');
   assert.equal(put.status, 403);
-  assert.equal(parseBody(put.body).error.code, 'write_disabled');
+  assert.equal(parseBody(put.body).error.code, 'write_denied');
   const del = method(router, 'DELETE', '/v1/fs/content?path=/files/readme.md');
   assert.equal(del.status, 405);
   const post = method(router, 'POST', '/v1/info');
@@ -602,11 +613,11 @@ test('HomeModel: stopped, running, failed phases and endpoint lines', () => {
   assert.equal(stopped.mainText, '启动服务');
   assert.equal(stopped.mainEnabled, true);
   assert.equal(stopped.endpointsText, '启动后在此显示');
-  assert.equal(stopped.detail, '已配置 1 个共享目录，点击下方按钮启动服务');
+  assert.equal(stopped.detail, '已添加 1 个可访问文件夹，点击下方按钮启动服务');
 
   const emptyRoots = buildHomeModel(new LinkStatus(), [], true, []);
   assert.equal(emptyRoots.mainEnabled, false);
-  assert.equal(emptyRoots.detail, '先导入文件，再启动服务');
+  assert.equal(emptyRoots.detail, '先添加可访问的文件夹，再启动服务');
 
   const running = new LinkStatus();
   running.running = true;
@@ -623,7 +634,7 @@ test('HomeModel: stopped, running, failed phases and endpoint lines', () => {
   assert.equal(m.chipText, '● 运行中');
   assert.equal(m.mainText, '断开连接');
   assert.equal(m.showKeepAliveChip, true);
-  assert.equal(m.detail, '端口 8787 · 1 个共享目录 · 后台长时任务运行中，锁屏不掉线 · P2P 192.168.49.1');
+  assert.equal(m.detail, '端口 8787 · 1 个可访问文件夹 · 后台长时任务运行中，锁屏不掉线 · P2P 192.168.49.1');
   assert.equal(m.endpointsText, 'http://192.168.1.101:8787\nhttp://192.168.49.1:8787   ← P2P 直连');
   assert.equal(m.p2pText, 'Wi-Fi P2P：已开启 · DIRECT-xy · 192.168.49.1');
   assert.equal(m.endpointsActive, true);
@@ -914,7 +925,7 @@ class MemFs implements RootFs {
   }
 }
 
-function makeMemRouter(withWrites: boolean): { router: ProtocolRouter; fs: MemFs; approval: WriteApprovalManager; audit: AuditLog } {
+function makeMemRouter(withWrites: boolean, writeMode?: PermissionMode): { router: ProtocolRouter; fs: MemFs; approval: WriteApprovalManager; audit: AuditLog; roots: ServedRoot[] } {
   const fs = new MemFs('/files');
   fs.put('lines.txt', encodeUtf8('line one\nline two\nline three\nline four\nline five\n'));
   fs.put('sub/a.txt', encodeUtf8('aaa'), 4000);
@@ -941,12 +952,13 @@ function makeMemRouter(withWrites: boolean): { router: ProtocolRouter; fs: MemFs
   if (withWrites) {
     opts.approval = approval;
   }
+  const fileWriteMode: PermissionMode = writeMode !== undefined ? writeMode : (withWrites ? 'ask' : 'deny');
   const roots: ServedRoot[] = [
-    new ServedRoot('files', 'Files', fs, true),
-    new ServedRoot('inbox', '收件箱', inbox, false)
+    new ServedRoot('files', 'Files', fs, 'allow', fileWriteMode),
+    new ServedRoot('inbox', '收件箱', inbox, 'allow', 'deny')
   ];
   const router = new ProtocolRouter(roots, TOKEN, 'harmony-test', 'Test Phone', 'harmony', null, null, opts);
-  return { router, fs, approval, audit };
+  return { router, fs, approval, audit, roots };
 }
 
 function encodeUtf16Le(text: string): Uint8Array {
@@ -1159,18 +1171,190 @@ test('M3 writes: approval queue, validation errors, trash, inbox clear, audit', 
   assert.equal(bodyText(get(router, '/v1/audit').body).includes(TOKEN), false);
 });
 
-test('M3 writes disabled without approval / read-only root rejected', () => {
+test('M3 writes: deny → write_denied, ask without queue → write_disabled, inbox deny', () => {
   const { router } = makeMemRouter(false);
   const put = send(router, 'PUT', '/v1/fs/content?path=/files/x.txt', encodeUtf8('x'));
   assert.equal(put.status, 403);
-  assert.equal(parseBody(put.body).error.code, 'write_disabled');
-  const mk = send(router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/inbox/dir' })));
-  assert.equal(mk.status, 403);
-  // approval enabled but root read-only -> not_writable
+  assert.equal(parseBody(put.body).error.code, 'write_denied');
+  // 根的写入权限是「询问」但没有审批队列 → write_disabled
+  const noQueue = makeMemRouter(false, 'ask');
+  const putNoQueue = send(noQueue.router, 'PUT', '/v1/fs/content?path=/files/x.txt', encodeUtf8('x'));
+  assert.equal(putNoQueue.status, 403);
+  assert.equal(parseBody(putNoQueue.body).error.code, 'write_disabled');
   const withWrites = makeMemRouter(true);
   const mkInbox = send(withWrites.router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/inbox/dir' })));
   assert.equal(mkInbox.status, 403);
-  assert.equal(parseBody(mkInbox.body).error.code, 'not_writable');
+  assert.equal(parseBody(mkInbox.body).error.code, 'write_denied');
+});
+
+test('permissions: read deny/ask/allow gate, lease reuse, cross-client isolation', () => {
+  // 读取「禁止」
+  const deny = makeMemRouter(true, 'deny');
+  deny.roots[0].readMode = 'deny';
+  const denied = get(deny.router, '/v1/fs/list?path=%2Ffiles');
+  assert.equal(denied.status, 403);
+  assert.equal(parseBody(denied.body).error.code, 'read_denied');
+  const infoDeny = parseBody(get(deny.router, '/v1/info').body);
+  assert.equal(infoDeny.roots[0].readMode, 'deny');
+  assert.equal(infoDeny.roots[0].writeMode, 'deny');
+  // 显式指定 root 的 search 被拒绝；全局 search 跳过它（仍覆盖 inbox）
+  assert.equal(get(deny.router, '/v1/fs/search?q=a&root=%2Ffiles').status, 403);
+  const globalMatches = parseBody(get(deny.router, '/v1/fs/search?q=a').body).matches;
+  assert.ok(globalMatches.length > 0);
+  assert.equal(globalMatches.every((m: any) => m.path.startsWith('/inbox/')), true);
+  assert.deepEqual(parseBody(get(deny.router, '/v1/fs/list?path=%2F').body).entries.map((e: any) => e.path), ['/inbox']);
+
+  // 读取「询问」：首次 202 → 手机允许 → 重试放行 → 租约期内不再弹窗
+  const ask = makeMemRouter(true, 'deny');
+  ask.roots[0].readMode = 'ask';
+  const first = get(ask.router, '/v1/fs/list?path=%2Ffiles');
+  assert.equal(first.status, 202);
+  const pending = parseBody(first.body);
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.action, 'read.list');
+  assert.equal(ask.approval.pendingSnapshot().length, 1);
+  assert.equal(ask.approval.pendingSnapshot()[0].isRead(), true);
+  // 未审批前重试仍是 202（不会泄漏内容；每次请求各自入队一条待审批）
+  const secondAsk = get(ask.router, '/v1/fs/list?path=%2Ffiles');
+  assert.equal(secondAsk.status, 202);
+  assert.equal(ask.approval.pendingSnapshot().length, 2);
+  assert.equal(ask.approval.approve(pending.approvalId), true);
+  assert.equal(ask.approval.deny(parseBody(secondAsk.body).approvalId), true);
+  const approved = parseBody(get(ask.router, '/v1/fs/approval?approvalId=' + pending.approvalId).body);
+  assert.equal(approved.status, 'approved');
+  assert.equal(approved.result.root, 'files');
+  assert.ok(approved.result.expiresAtMs > Date.now());
+  // 获批后重试放行
+  const ok = get(ask.router, '/v1/fs/list?path=%2Ffiles');
+  assert.equal(ok.status, 200);
+  assert.ok(parseBody(ok.body).entries.length > 0);
+  // 租约期内读文本/内容/stat 不再弹窗
+  assert.equal(get(ask.router, '/v1/fs/stat?path=%2Ffiles%2Fsub%2Fa.txt').status, 200);
+  assert.equal(get(ask.router, '/v1/fs/read_text?path=%2Ffiles%2Fsub%2Fa.txt').status, 200);
+  assert.equal(get(ask.router, '/v1/fs/content?path=%2Ffiles%2Fsub%2Fa.txt').status, 200);
+  assert.equal(get(ask.router, '/v1/fs/search?q=a&root=%2Ffiles').status, 200);
+  assert.equal(ask.approval.pendingSnapshot().length, 0);
+  // 根目录列表与 info 不需要审批
+  assert.equal(get(ask.router, '/v1/fs/list?path=%2F').status, 200);
+  assert.equal(get(ask.router, '/v1/info').status, 200);
+
+  // 拒绝 → 审批状态 denied；其它电脑（不同 clientId）不受该电脑租约影响
+  const ask2 = makeMemRouter(true, 'deny');
+  ask2.roots[0].readMode = 'ask';
+  const legacyReq = get(ask2.router, '/v1/fs/stat?path=%2Ffiles%2Fsub%2Fa.txt');
+  assert.equal(legacyReq.status, 202);
+  const appr = ask2.approval.approve(parseBody(legacyReq.body).approvalId);
+  assert.equal(appr, true);
+  const same = get(ask2.router, '/v1/fs/stat?path=%2Ffiles%2Fsub%2Fa.txt');
+  assert.equal(same.status, 200);
+  // 同一组根上再建一个带设备凭据解析的路由器，另一台电脑（clientId=c2）仍需要自己的审批
+  const clientOpts: RouterOptions = defaultRouterOptions();
+  clientOpts.approval = ask2.approval;
+  clientOpts.clientResolver = (t: string) => (t === 'device-token' ? { clientId: 'c2', clientName: 'Other PC' } : null);
+  const otherRouter = new ProtocolRouter(ask2.roots, TOKEN, 'd', 'P', 'harmony', null,
+    (t: string): boolean => t === 'device-token', clientOpts);
+  const other = send(otherRouter, 'GET', '/v1/fs/stat?path=%2Ffiles%2Fsub%2Fa.txt', null,
+    { authorization: 'Bearer device-token' });
+  assert.equal(other.status, 202);
+  const otherPending = parseBody(other.body);
+  assert.ok(otherPending.approvalId !== parseBody(legacyReq.body).approvalId);
+  assert.equal(ask2.approval.deny(otherPending.approvalId), true);
+  const st = parseBody(get(ask2.router, '/v1/fs/approval?approvalId=' + otherPending.approvalId).body);
+  assert.equal(st.status, 'denied');
+  // 被拒绝后该电脑重试仍然是 202
+  const retryOther = send(otherRouter, 'GET', '/v1/fs/stat?path=%2Ffiles%2Fsub%2Fa.txt', null,
+    { authorization: 'Bearer device-token' });
+  assert.equal(retryOther.status, 202);
+});
+
+test('permissions: write allow executes immediately (200), ask → 202 approval, change takes effect', () => {
+  const allow = makeMemRouter(true, 'allow');
+  const put = send(allow.router, 'PUT', '/v1/fs/content?path=%2Ffiles%2Fnew.txt', encodeUtf8('hello'));
+  assert.equal(put.status, 200);
+  const created = parseBody(put.body);
+  assert.equal(created.path, '/files/new.txt');
+  assert.equal(created.size, 5);
+  assert.equal(created.overwritten, false);
+  assert.equal(allow.approval.pendingSnapshot().length, 0);
+  const mk = send(allow.router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/files/dir1' })));
+  assert.equal(mk.status, 200);
+  const mv = send(allow.router, 'POST', '/v1/fs/move', encodeUtf8(JSON.stringify({ from: '/files/new.txt', to: '/files/dir1/new.txt' })));
+  assert.equal(mv.status, 200);
+  const del = send(allow.router, 'POST', '/v1/fs/delete', encodeUtf8(JSON.stringify({ path: '/files/dir1/new.txt' })));
+  assert.equal(del.status, 200);
+  assert.equal(parseBody(del.body).trashedTo.startsWith('/files/.phonebridge-trash/'), true);
+
+  // 询问：写入仍需审批
+  const ask = makeMemRouter(true, 'ask');
+  const putAsk = send(ask.router, 'PUT', '/v1/fs/content?path=%2Ffiles%2Fy.txt', encodeUtf8('y'));
+  assert.equal(putAsk.status, 202);
+  const info = parseBody(get(ask.router, '/v1/info').body);
+  assert.equal(info.roots[0].writable, true);
+  assert.equal(info.roots[0].readMode, 'allow');
+  assert.equal(info.roots[0].writeMode, 'ask');
+});
+
+test('permissions: read ask gates zip per root and thumbnail/content streams', () => {
+  const { router, approval } = makeMemRouter(true, 'deny');
+  (router as unknown as { roots: ServedRoot[] }).roots[0].readMode = 'ask';
+  const zipBody = encodeUtf8(JSON.stringify({ paths: ['/files/sub/a.txt', '/inbox/shared.txt'] }));
+  const z1 = send(router, 'POST', '/v1/fs/zip', zipBody);
+  assert.equal(z1.status, 202);
+  const p1 = parseBody(z1.body);
+  assert.equal(p1.action, 'read.zip');
+  assert.equal(approval.approve(p1.approvalId), true);
+  const z2 = send(router, 'POST', '/v1/fs/zip', zipBody);
+  assert.equal(z2.status, 200);
+  assert.equal(new TextDecoder().decode(z2.body.slice(0, 2)), 'PK');
+});
+
+test('SharedRoots: permissions, alias allocation, folder names, JSON round trip', () => {
+  assert.equal(permissionLabel('allow'), '允许');
+  assert.equal(permissionLabel('ask'), '询问');
+  assert.equal(permissionLabel('deny'), '禁止');
+  assert.equal(permissionSummary('allow', 'ask'), '读取：允许 · 写入：询问');
+  assert.equal(normalizePermissionMode('ask', 'allow'), 'ask');
+  assert.equal(normalizePermissionMode('bogus', 'deny'), 'deny');
+  assert.equal(normalizePermissionMode(undefined, 'allow'), 'allow');
+
+  assert.equal(allocateAlias('Download', new Set<string>()), 'download');
+  assert.equal(allocateAlias('我的 文档 (2026)', new Set<string>()), '2026');
+  assert.equal(allocateAlias('我的文档', new Set<string>()), 'dir');
+  assert.equal(allocateAlias('DCIM', new Set<string>(['dcim'])), 'dcim-2');
+  assert.equal(allocateAlias('DCIM', new Set<string>(['dcim', 'dcim-2'])), 'dcim-3');
+  assert.equal(allocateAlias('inbox', new Set<string>()), 'inbox-2');
+  assert.equal(allocateAlias('A'.repeat(40) + ' tail', new Set<string>()).length <= 24, true);
+
+  assert.equal(folderNameFromUri('file://docs/storage/Users/currentUser/Download/%E9%A1%B9%E7%9B%AE'), '项目');
+  assert.equal(folderNameFromUri('file://docs/storage/Users/currentUser/Download/'), 'Download');
+  assert.equal(folderNameFromUri('/data/storage/el2/base/files/shared'), 'shared');
+  assert.equal(folderNameFromUri('file://docs/storage?x=1'), 'storage');
+  assert.equal(folderNameFromUri(''), '文件夹');
+
+  const entries = [
+    new SharedRootEntry('file://docs/a/Download', 'Download', 'download', 'allow', 'ask'),
+    new SharedRootEntry('file://docs/b/inbox', 'inbox', 'inbox', 'deny', 'deny')
+  ];
+  const json = serializeSharedRoots(entries);
+  assert.equal(json.indexOf('itemCount'), -1);
+  const parsed = parseSharedRoots(json);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].alias, 'download');
+  assert.equal(parsed[0].readMode, 'allow');
+  assert.equal(parsed[0].writeMode, 'ask');
+  // 保留别名 inbox 会被重新分配；未知档位回退默认（读允许/写禁止）
+  assert.equal(parsed[1].alias, 'inbox-2');
+  assert.equal(parsed[1].readMode, 'deny');
+  // 重复 URI 去重、坏数据跳过、损坏 JSON 返回空
+  assert.equal(parseSharedRoots('[{"uri":"u1","name":"A","alias":"a","readMode":"weird"},{"uri":"u1"},{"name":"no-uri"},42]').length, 1);
+  assert.equal(parseSharedRoots('[{"uri":"u1"}]')[0].readMode, 'allow');
+  assert.equal(parseSharedRoots('[{"uri":"u1"}]')[0].writeMode, 'deny');
+  assert.equal(parseSharedRoots('[{"uri":"u1"}]')[0].alias, 'u1');
+  assert.equal(parseSharedRoots('[{"uri":"file:///我的文档"}]')[0].alias, 'dir');
+  assert.equal(parseSharedRoots('[{"uri":"file:///我的文档"}]')[0].name, '我的文档');
+  assert.deepEqual(parseSharedRoots('not json'), []);
+  assert.deepEqual(parseSharedRoots(null), []);
+  assert.deepEqual(parseSharedRoots('[]'), []);
 });
 
 test('M3 WriteApprovalManager: expiry + service stop denies pending', () => {

@@ -1,4 +1,4 @@
-import { FsNode } from './Types';
+import { FsNode, PermissionMode } from './Types';
 
 /** 协议 v0.3 响应 DTO（docs/protocol.md §6、§5）。字段顺序与文档示例保持一致。 */
 
@@ -16,7 +16,12 @@ export interface RootInfoJson {
   name: string;
   path: string;
   status: string;
+  /** 兼容旧客户端：写入权限不是「禁止」即为 true（「询问」仍需手机逐次确认） */
   writable: boolean;
+  /** 读取权限：allow / ask / deny */
+  readMode: PermissionMode;
+  /** 写入权限：allow / ask / deny */
+  writeMode: PermissionMode;
   entryCount?: number;
   totalBytes?: number;
   truncated?: boolean;
@@ -99,8 +104,16 @@ export function errorBody(code: string, message: string): ErrorBody {
 }
 
 export function rootInfoJson(alias: string, name: string, status: string = 'ok',
-  writable: boolean = false): RootInfoJson {
-  return { alias: alias, name: name, path: '/' + alias, status: status, writable: writable };
+  readMode: PermissionMode = 'allow', writeMode: PermissionMode = 'deny'): RootInfoJson {
+  return {
+    alias: alias,
+    name: name,
+    path: '/' + alias,
+    status: status,
+    writable: writeMode !== 'deny',
+    readMode: readMode,
+    writeMode: writeMode
+  };
 }
 
 export function entryJson(path: string, name: string, node: FsNode): EntryJson {

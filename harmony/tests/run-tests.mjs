@@ -35,7 +35,8 @@ const PURE_MODULES = [
   'phonebridge/service/WriteApprovalManager.ets',
   'phonebridge/service/LinkStatus.ets',
   'phonebridge/model/HomeModel.ets',
-  'phonebridge/storage/FileNaming.ets'
+  'phonebridge/storage/FileNaming.ets',
+  'phonebridge/storage/SharedRoots.ets'
 ];
 
 const TS_CANDIDATES = [

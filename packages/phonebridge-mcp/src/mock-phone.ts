@@ -94,6 +94,7 @@ interface RootDef {
 
 type PairMode = "approve" | "deny" | "manual";
 type WriteMode = "approve" | "deny" | "manual";
+type ReadMode = "allow" | "ask" | "deny";
 
 interface CliOptions {
   root: string;
@@ -108,6 +109,7 @@ interface CliOptions {
   writesEnabled: boolean;
   writable: boolean;
   writeMode: WriteMode;
+  readMode: ReadMode;
   indexEnabled: boolean;
   ttlMinutes: number;
 }
@@ -197,6 +199,9 @@ interface MockContext {
   writes: WriteState;
   audit: AuditEntry[];
   writesEnabled: boolean;
+  readMode: ReadMode;
+  /** 读取权限「询问」获批后的放行租约：clientId → 到期毫秒 */
+  readLease: Map<string, number>;
   expiresAtMs: number | null;
 }
 
@@ -751,6 +756,8 @@ function handleInfo(ctx: MockContext, params: URLSearchParams): unknown {
         path: `/${r.alias}`,
         status: "ok",
         writable: r.writable,
+        readMode: ctx.readMode,
+        writeMode: r.writable ? "ask" : "deny",
       };
       if (details) Object.assign(base, countRoot(r));
       return base;
@@ -1772,6 +1779,29 @@ function isAuthorized(ctx: MockContext, legacyToken: string, header: string | un
   return ctx.pair.devices.has(shaHex(presented));
 }
 
+/** 读取权限网关（与 HarmonyOS 端 ProtocolRouter 行为一致）：deny → 403；ask 且无租约 → 202 待审批 */
+function gateMockRead(
+  ctx: MockContext,
+  client: { clientId: string; clientName: string },
+  action: string,
+  vpath: string,
+): Record<string, unknown> | null {
+  if (ctx.readMode === "allow") return null;
+  if (ctx.readMode === "deny") throw new ApiError(403, "read_denied", "reading is blocked in the app");
+  const now = Date.now();
+  const until = ctx.readLease.get(client.clientId) ?? 0;
+  if (until > now) return null;
+  return submitApproval(ctx, client, {
+    action,
+    path: vpath,
+    run: () => {
+      const expiresAtMs = Date.now() + 120000;
+      ctx.readLease.set(client.clientId, expiresAtMs);
+      return { root: vpath.split("/")[1] ?? "", expiresAtMs };
+    },
+  });
+}
+
 function createMockServer(ctx: MockContext, token: string): http.Server {
   return http.createServer((req, res) => {
     void (async () => {
@@ -1831,6 +1861,11 @@ function createMockServer(ctx: MockContext, token: string): http.Server {
         }
         if (pathname === "/v1/fs/zip" && req.method === "POST") {
           const body = await readJsonBody(req, PAIR_BODY_LIMIT);
+          const gateZip = gateMockRead(ctx, clientOf(ctx, token, req.headers.authorization), "read.zip", "/");
+          if (gateZip !== null) {
+            sendJson(res, 202, gateZip);
+            return;
+          }
           const zip = handleZip(ctx, body);
           res.writeHead(200, {
             "Content-Type": "application/zip",
@@ -1850,6 +1885,17 @@ function createMockServer(ctx: MockContext, token: string): http.Server {
 
         if (req.method !== "GET") {
           throw new ApiError(405, "method_not_allowed", `method not allowed: ${req.method}`);
+        }
+
+        if (pathname === "/v1/fs/list" || pathname === "/v1/fs/stat" || pathname === "/v1/fs/search" ||
+            pathname === "/v1/fs/recent" || pathname === "/v1/fs/thumbnail" || pathname === "/v1/fs/read_text" ||
+            pathname === "/v1/fs/content") {
+          const gate = gateMockRead(ctx, clientOf(ctx, token, req.headers.authorization),
+            "read." + pathname.split("/").pop(), params.get("path") ?? params.get("root") ?? "/");
+          if (gate !== null) {
+            sendJson(res, 202, gate);
+            return;
+          }
         }
 
         switch (pathname) {
@@ -2081,6 +2127,8 @@ function parseArgs(argv: string[]): CliOptions {
   const pairMode: PairMode = pairModeRaw === "deny" || pairModeRaw === "manual" ? pairModeRaw : "approve";
   const writeModeRaw = (raw["write-mode"] ?? "approve").toLowerCase();
   const writeMode: WriteMode = writeModeRaw === "deny" || writeModeRaw === "manual" ? writeModeRaw : "approve";
+  const readModeRaw = (raw["read-mode"] ?? "allow").toLowerCase();
+  const readMode: ReadMode = readModeRaw === "ask" || readModeRaw === "deny" ? readModeRaw : "allow";
   const writesEnabled = raw.writes === "on" || raw.writes === "1" || raw.writes === "true";
   const indexEnabled = !(raw.index === "off" || raw.index === "0" || raw.index === "false");
   const ttlRaw = raw["ttl-minutes"] && raw["ttl-minutes"] !== "" ? Number(raw["ttl-minutes"]) : 0;
@@ -2098,6 +2146,7 @@ function parseArgs(argv: string[]): CliOptions {
     writesEnabled,
     writable: raw.writable !== undefined,
     writeMode,
+    readMode,
     indexEnabled,
     ttlMinutes: ttlRaw,
   };
@@ -2171,6 +2220,8 @@ function main(): void {
     writes: { mode: opts.writeMode, records: new Map() },
     audit: [],
     writesEnabled: opts.writesEnabled,
+    readMode: opts.readMode,
+    readLease: new Map<string, number>(),
     expiresAtMs: opts.ttlMinutes > 0 ? Date.now() + opts.ttlMinutes * 60_000 : null,
   };
   const server = createMockServer(ctx, opts.token);
@@ -2207,6 +2258,7 @@ function main(): void {
     console.log(`[mock-phone] pairing mode: ${opts.pairMode}`);
     console.log(`[mock-phone] writes: ${opts.writesEnabled ? "on" : "off"} (mode ${opts.writeMode}, writable roots ${opts.writable ? "yes" : "no"})`);
     console.log(`[mock-phone] index: ${opts.indexEnabled ? "on" : "off"}`);
+    console.log(`[mock-phone] read perm: ${opts.readMode}`);
     if (ctx.expiresAtMs !== null) {
       console.log(`[mock-phone] temporary share: auto stop at ${new Date(ctx.expiresAtMs).toISOString()}`);
       ttlTimer = setTimeout(() => {

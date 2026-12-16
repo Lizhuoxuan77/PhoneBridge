@@ -17,6 +17,9 @@ export class Pb {
   static readonly CodeText: string = '#E2E8F0';
   static readonly CodeFaint: string = '#94A3B8';
 
+  static readonly Amber: string = '#B45309';
+  static readonly AmberSoft: string = '#FEF3C7';
+
   static readonly RunBg: string = '#DCFCE7';
   static readonly RunText: string = '#15803D';
   static readonly StopBg: string = '#E2E8F0';

@@ -11,6 +11,7 @@ phonebridge/
 ├─ docs/protocol.md              # 协议 v0.3 规范 + MCP 工具表
 ├─ docs/architecture.md          # App 代码模块架构（7 个 Gradle 模块 / 分层 / 依赖规则 / 迁移顺序）
 ├─ docs/product-plan.html        # 产品体验规划（可访问范围 / 默认目录取舍 / 选择器改版 / MCP 能力路线）
+├─ docs/ui-redesign.html         # 手机端 UI 交互改版原型（四标签：概览 / 共享 / 电脑 / 设置，可点击演示）
 ├─ docs/plan-v2.md               # 功能规划 v2（弹窗配对 / MCP 工具 / 手机端体验，含实现状态）
 ├─ packages/phonebridge-mcp/           # 电脑端：MCP 服务器（TypeScript）+ 模拟手机
 │  ├─ src/index.ts               # stdio 入口（MCP 宿主拉起）
@@ -25,7 +26,7 @@ phonebridge/
 │  └─ test/smoke.mjs             # 端到端 smoke 测试（56 项断言）
 └─ android/                      # 手机端伴侣 App（Kotlin + Jetpack Compose，7 个 Gradle 模块）
    ├─ app/                       # :app          Application/AppGraph 手工装配 · 权限/主题/图标 · Manifest 合并
-   ├─ feature/link/              # :feature:link Compose UI：Home(MainActivity + HomeRoute/HomeScreen + HomeModel + 配对弹窗/已配对电脑/高级折叠) + Picker(DirectoryPickerActivity + Route/Screen + DirectoryPickerState) + kit(Theme/EdgeToEdge)
+   ├─ feature/link/              # :feature:link Compose UI：Home(MainActivity + HomeRoute + HomeScreen 四标签页[概览/共享/电脑/设置] + HomeModel + 配对/写入审批弹窗) + Picker(DirectoryPickerActivity + Route/Screen + DirectoryPickerState) + kit(Theme/EdgeToEdge)
    ├─ service/                   # :service      LinkService(薄壳) · LinkOrchestrator · PairingController · PairingActionReceiver · LinkNotification · WakeLockHolder · DeviceIdentity · LinkHost
    ├─ transport/                 # :transport    lan/(PhoneHttpServer 含配对路由/recent/thumbnail) · nearby/(BLE 广播/GATT + P2P GO)
    ├─ core/runtime/              # :core:runtime LinkStatus/StatusStore · LinkLog · LinkCommand/LinkActions · 传输接口(LanNode/BleNode/P2pNode) · Net · PermissionGate
@@ -34,7 +35,7 @@ phonebridge/
 └─ harmony/                      # 手机端伴侣 App（HarmonyOS 6.0+ / ArkTS，详见 harmony/README.md）
    ├─ entry/src/main/ets/phonebridge/protocol/   # 纯逻辑协议内核 + PairingKdf + TextCodec/FileIndex/StoreZip/AuditLog（31 项 Node 单测）+ PairingCrypto（cryptoFramework）
    ├─ entry/src/main/ets/phonebridge/{lan,nearby,service,storage,model,ui}/
-   │                                             # TCPSocketServer HTTP/1.1 服务、UDP 发现、BLE 广播+GATT、P2P GO、长时任务+通知、PairingManager、ArkUI 首页（配对弹窗/已配对电脑）
+   │                                             # TCPSocketServer HTTP/1.1 服务、UDP 发现、BLE 广播+GATT、P2P GO、长时任务+通知、PairingManager、ArkUI 四标签首页（概览/共享/电脑/设置，配对弹窗/已配对电脑）
    └─ tests/                     # 24 项 Node 协议/模型单测（run-tests.mjs）
 ```
 
@@ -142,7 +143,7 @@ cd android
 
 1. 把 APK 传到手机安装（或 `adb install app/build/outputs/apk/debug/app-debug.apk`）。
 2. 打开 PhoneBridge → 点「＋ 添加目录」：首次会让你授权一个存储位置（系统文件选择器，如内部存储或 SD 卡），之后在应用内的目录选择页里**勾选一个或多个目录**（点目录进入下一级，点右侧圆圈多选；「当前目录」也可直接勾选），右上角「完成」保存。可反复「＋ 添加目录」增减或换位置，已共享的目录在列表里可直接「移除」→ **启动服务**。
-3. 手机与电脑连同一个 Wi-Fi（或电脑连手机热点）时可直接用。首页含「允许电脑写入 / 搜索索引 / 临时共享 1 小时」开关与按根可写切换；电脑写入时手机弹窗审批。系统分享面板可「分享到 PhoneBridge」→ 落 `/inbox` 根。App 界面会显示局域网地址、Wi-Fi P2P 地址（`http://192.168.49.1:8787 ← P2P 直连`）和「已配对电脑」；**无需再复制令牌**：电脑端首次调用 `phonebridge_pair` 时手机前台弹出「允许这台电脑访问？」（后台/锁屏为高优先级通知，带允许/拒绝按钮），核对 6 位码后点「允许并记住」即可。旧全局令牌与地址收在首页「高级（手动连接）」折叠区，仅用于旧版/mock/排障。日志里出现 `UDP 自动发现已开启：端口 8788` 表示发现服务正常。
+3. 手机与电脑连同一个 Wi-Fi（或电脑连手机热点）时可直接用。App 底部为四个标签：**概览**（服务状态与主按钮、运行中显示电脑连接地址、两个汇总入口）/ **共享**（Android 管理共享目录与按根切换可写；HarmonyOS 管理「可访问的文件夹」——系统文件夹选择器添加，每个文件夹独立设置读取/写入权限：允许/询问/禁止）/ **电脑**（已配对电脑与解除配对）/ **设置**（搜索索引、临时共享 1 小时、Wi-Fi P2P、高级手动连接与运行日志，后两者默认折叠）。电脑写入按文件夹的写入权限决定：允许直接写入、询问每次手机弹窗确认、禁止直接拒绝。系统分享面板可「分享到 PhoneBridge」→ 落 `/inbox` 根。概览卡片会显示局域网地址、Wi-Fi P2P 地址（`http://192.168.49.1:8787 ← P2P 直连`）；**无需再复制令牌**：电脑端首次调用 `phonebridge_pair` 时手机前台弹出「允许这台电脑访问？」（后台/锁屏为高优先级通知，带允许/拒绝按钮），核对 6 位码后点「允许并记住」即可。旧全局令牌收在「设置 → 高级（手动连接）」折叠区，仅用于旧版/mock/排障。日志里出现 `UDP 自动发现已开启：端口 8788` 表示发现服务正常。
    - **不想连同一 Wi-Fi**：保持 App 里「Wi-Fi P2P 直连」开关打开（默认开启），启动后状态行显示 `Wi-Fi P2P：已开启 · … · 192.168.49.1`。UDP 发现不到时：电脑有蓝牙 → 手机 BLE 广播 + GATT 提供连接信息（日志 `BLE GATT 会合服务已开启`、`BLE GATT 已写入 P2P 连接信息`），电脑据此加入 P2P，`link.via = ble-p2p`；电脑没蓝牙 → 直接扫 P2P 加入，`link.via = p2p`。无需改 MCP 配置。
 4. 启动后通知栏有**常驻通知**，带「**断开连接**」按钮（通知里点一下或 App 内点「断开连接」都会停止服务、释放 WakeLock 并移除通知）；切到后台或从多任务划掉界面，服务仍继续运行。每个共享目录各是一个虚拟根：旧版单目录升级后别名仍是 `/files`，新添加的目录按文件夹名生成小写 ASCII 别名（如 `Download` → `/download`，冲突加 `-2`），App 的共享目录列表和 `phonebridge_status` 的 `roots` 会列出实际别名；范围外目录一律不可达。
 5. 服务运行期间持有 `PARTIAL_WAKE_LOCK`（`PhoneBridge:link`），锁屏后 CPU 不休眠、HTTP 服务可持续响应；停止服务 / 断开连接 / 服务销毁时释放。
@@ -158,13 +159,16 @@ cd harmony
 export DEVECO_SDK_HOME="D:/deveco/DevEco Studio/sdk"
 node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
   --mode module -p product=default -p module=entry@default -p buildMode=debug --no-daemon
-node tests/run-tests.mjs                    # 31 项协议/模型单测
+node tests/run-tests.mjs                    # 35 项协议/模型/权限单测
 ```
 
 要点（细节、差异表与验证记录见 `harmony/README.md`）：
 
-- **可访问范围**：必选根 `/files` = 应用沙箱共享文件夹（首页「＋ 导入文件」调系统选择器多选文件，复制副本进来；原文件不动），另有应用私有 `/inbox` 收件箱（系统分享写入，只读暴露，可在 App 内清空）；
-  设备支持 `FolderObtain` 时自动追加 `/download`（公共下载）与 `/documents`（公共文档）。不需要 `FILE_ACCESS_PERSIST` 等 ACL 受限权限。
+- **可访问范围**：共享标签 =「可访问的文件夹」——系统文件夹选择器（`DocumentSelectMode.FOLDER`，API 26 起 Phone 支持）添加文件夹并 `fileShare.persistPermission` 持久授权，
+  电脑访问实时内容（不复制副本）；每个文件夹独立设置 **读取 / 写入** 权限：`允许 / 询问 / 禁止`（`allow / ask / deny`，协议 §6.14）。
+  旧版「导入文件」留下的沙箱副本首次启动自动迁移为普通可访问文件夹 `/files`（读取允许、写入禁止），收件箱 `/inbox` 保留。
+- **权限语义**：读「询问」= 首次访问手机弹窗确认，允许后同一电脑 2 分钟内免重复询问；写「询问」= 每次写入弹窗确认（60 秒过期）；
+  「禁止」直接 403（`read_denied` / `write_denied`）。电脑端 `phonebridge-mcp` 对读请求的 `202` 待审批做透明轮询与重试，上层工具无感。
 - **构建/安装**：API 24 SDK 编译通过，`compatibleSdkVersion 6.0.0(20)`（`TCPSocketServer.close` 需 API 20）；命令行产物为 unsigned HAP，
   模拟器可直接安装，真机用 DevEco 自动签名或自备证书即可。
 - **后台**：长时任务 `DATA_TRANSFER` + 常驻通知（`SERVICE_INFORMATION`，展开后有「断开连接」按钮，WantAgent 带 `pbAction=stop` 拉起 EntryAbility 处理）。
@@ -179,7 +183,7 @@ node tests/run-tests.mjs                    # 31 项协议/模型单测
 - **HarmonyOS 端未实现 `phonebridge_thumbnail`**（`/v1/fs/thumbnail` 返回 404），该端调用缩略图会提示改用 `phonebridge_fetch`；Android 端与 mock 已实现。
 - **配对界面差异**：两端弹窗均提供「拒绝 / 允许并记住」，暂未提供「仅本次」；电脑本地配对页已实现（`phonebridge_pair` 的 `openPage`）；二维码/扫码配对仍未实现（HarmonyOS 扫码作为备选未做）。配对端点免鉴权，依赖单弹窗/队列上限/冷却/60 秒过期限流。
 - 链路是明文 HTTP + Bearer 令牌，仅适合同一可信局域网。不要在公共 Wi-Fi 用。
-- **写入默认关闭**：需在手机端打开「允许电脑写入」并按根开启可写，且每次写入都要手机弹窗/通知批准（60 s 过期）；只写 App 已暴露的根，删除进 `.phonebridge-trash/` 不直接擦除。
+- **写入按文件夹权限决定**（协议 §6.14）：`允许` 直接执行；`询问` 每次写入都要手机弹窗/通知批准（60 s 过期）；`禁止` 403。Android 端仍为「按根可写开关 + 逐次审批」；只写 App 已暴露的根，删除进 `.phonebridge-trash/` 不直接擦除。
 - 只暴露 App 里选中的目录（最多 20 个，每个一个虚拟根），不读相册库、短信、通讯录等；选父目录和子目录会各自成为一个根。
 - 发现与连接：UDP 广播（8788）只能穿过同一二层网段（同 Wi-Fi / 手机热点 / 同网段有线）；跨网段或被客户端隔离的 Wi-Fi（校园网/企业网常见）靠 BLE 会合 + P2P 或直连 P2P（见下），或手动地址。BLE/GATT 需要手机开蓝牙并授予「附近设备」权限、电脑有蓝牙适配器（**本开发机无蓝牙**，PC 侧 BLE 扫描/GATT 只用假辅助程序验证过链路；真实 Windows 脚本只验证了语法、类型加载与“无蓝牙”失败路径）；mDNS 还没做（P1）。
 - Wi-Fi P2P 的边界：PC 侧目前只支持 Windows，且网卡驱动要暴露 `Microsoft Wi-Fi Direct Virtual Adapter`（本机 TP-LINK USB 网卡已确认存在该虚拟适配器，`wifidirect.ps1 -Action check` 通过；**真机加入 Android 组尚未实测**）；**电脑只有一块无线网卡时，加入 P2P 组期间可能断开原 Wi-Fi/热点**（P2P 组不提供外网，WorkBuddy 需要联网的话请先给电脑插网线，或用手机 USB 共享网络）；Android 端 `createGroup` 的权限/并发行为各厂商 ROM 可能有差异（Android 13+ 需「附近 Wi-Fi 设备」权限，Android 12 及以下需定位权限并打开定位），失败只记日志，不影响同一 Wi-Fi / 热点使用。

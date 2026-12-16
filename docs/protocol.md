@@ -23,7 +23,7 @@
 - 请求/响应均为 UTF-8 JSON（文件内容 `fs/content`、`fs/thumbnail`、`fs/zip` 返回原始字节）。连接短连接即可（`Connection: close`）。
 - 请求体上限：JSON 请求 ≤ 16 KiB；`PUT /v1/fs/content` ≤ `limits.maxWriteBytes`（64 MiB）。超限返回 `413 too_large`。
 - 非 GET 请求：
-  - 已实现的写/动作路由按 §6.10–§6.12 处理（成功 = `200` 立即结果，或 `202` + `{status:"pending", approvalId}` 等待手机确认）。
+  - 已实现的写/动作路由按 §6.10–§6.12 处理（成功 = `200` 立即结果，或 `202` + `{status:"pending", approvalId}` 等待手机确认）；读取权限为「询问」时读请求同样可能返回 `202` 待审批（§6.14）。
   - 其它方法/路径返回 `405 method_not_allowed`（除非认证失败先返回 `401`）。
 
 ## 3. 虚拟路径模型
@@ -31,7 +31,7 @@
 - 绝对路径，`/` 分隔，必须 `GET` 参数里的 `path` 已 URL 解码（查询串用 `encodeURIComponent`）。
 - `/` 代表「根列表」：`list` 返回全部根（每个根是一个 `kind=dir` 条目，`name`/`path` 为 `/<alias>`）。
 - 第一段必须是已授权的根别名（如 `camera`、`downloads`、`docs`、`files`、`inbox`），之后是根目录内的相对路径（按显示名逐级匹配）。
-- 机主可同时授权多个目录（Android 端上限 20 个），每个目录是一个独立根；`/v1/info.roots` 返回全部根。`inbox` 是应用私有收件箱根（始终存在，默认只读）；`inbox` 之上允许的写入仅限 §6.12 的清空收件箱。
+- 机主可同时授权多个目录（上限 20 个），每个目录是一个独立根；每个文件夹的**读取 / 写入权限**各自为 `allow`（允许）/ `ask`（询问）/ `deny`（禁止），语义见 §6.14。`/v1/info.roots` 返回全部根（含权限档位）。`inbox` 是应用私有收件箱根（始终存在，`readMode=allow`、`writeMode=deny`）；`inbox` 之上允许的写入仅限 §6.12 的清空收件箱。
 - 保留目录 `.phonebridge-trash`：每个可写根内的隐藏回收站（`<root>/.phonebridge-trash/<tsMillis>/...`）。**任何读路径**（list/stat/search/recent/tree/read_text/content/thumbnail/zip/写入目标）遇到该段都按不存在处理（读 404，写 400 `invalid_path`）；列表/搜索/索引自动隐藏它。
 - 任何段不得为空、不得是 `.` / `..`，不得含 `\`、NUL。违规返回 `400 invalid_path`；不存在返回 `404 not_found`。
 - 机主只通过 SAF（Android）、应用沙箱（HarmonyOS/mock）或启动参数授权根，**范围外一律不可达**，不存在任意文件系统浏览接口。
@@ -70,8 +70,10 @@
 | 400 | `cross_root` | move 的源与目标不在同一个根 |
 | 400 | `cannot_delete_root` | 试图删除/移动共享根本身 |
 | 401 | `unauthorized` | 令牌缺失或错误（或设备已被撤销） |
-| 403 | `write_disabled` | 手机端未开启「允许电脑写入」 |
-| 403 | `not_writable` | 该根未开启写入（只读根，或 inbox） |
+| 403 | `write_disabled` | 未配置审批队列（无法执行需要手机确认的写入） |
+| 403 | `write_denied` | 该根写入权限为「禁止」（`writeMode=deny`） |
+| 403 | `read_denied` | 该根读取权限为「禁止」（`readMode=deny`） |
+| 403 | `read_needs_approval` | 该根读取权限为「询问」但审批通道不可用（正常不会出现） |
 | 404 | `not_found` | 路径/路由不存在 |
 | 405 | `method_not_allowed` | 方法不支持 |
 | 409 | `already_exists` | 目标已存在（写入/创建/移动且未传 overwrite） |
@@ -108,8 +110,8 @@
     "textEncodings": ["utf-8", "gbk", "utf-16le", "utf-16be"]
   },
   "roots": [
-    { "alias": "camera", "name": "Camera", "path": "/camera", "status": "ok", "writable": false },
-    { "alias": "inbox", "name": "收件箱", "path": "/inbox", "status": "ok", "writable": false }
+    { "alias": "camera", "name": "Camera", "path": "/camera", "status": "ok", "writable": false, "readMode": "allow", "writeMode": "deny" },
+    { "alias": "inbox", "name": "收件箱", "path": "/inbox", "status": "ok", "writable": false, "readMode": "allow", "writeMode": "deny" }
   ],
   "limits": {
     "maxTextReadBytes": 262144,
@@ -128,8 +130,9 @@
 
 - `platform`：`mock` | `android` | `harmony`。
 - `roots[].status`：`ok` | `missing` | `denied`（授权失效的根不再被静默吞掉）。
-- `roots[].writable`：该根是否接受写入（还需服务端开启「允许电脑写入」）。inbox 恒为 `false`。
-- `capabilities.writes=true` 表示支持 §6.10 写入端点，但不代表当前已启用（以 403 `write_disabled` 为准）；`capabilities.index` 反映搜索索引是否开启。
+- `roots[].writable`：兼容字段，等价于 `writeMode != "deny"`（`writeMode="ask"` 时仍为 `true`，但每次写入需手机确认）。
+- `roots[].readMode` / `roots[].writeMode`：文件夹权限档位 `allow` | `ask` | `deny`（§6.14）。inbox 恒为 `allow` / `deny`。
+- `capabilities.index` 反映搜索索引是否开启。
 - `sessionExpiresAtMs`：仅在临时共享（1 小时后自动停）启用时出现，Unix 毫秒。
 
 ### 6.2 `GET /v1/fs/list`
@@ -268,9 +271,7 @@
 
 ### 6.13 写入与审批（M3）
 
-**默认关闭**。手机端必须开启「允许电脑写入」，且目标根 `writable=true`（Android 需单独为目录开启写入并授予读写 SAF 权限；HarmonyOS 共享文件夹随总开关可写；mock 用 `--writes on --writable`）。
-
-所有写端点先做完整校验（方法、权限、路径、冲突），通过后**入队等待机主在手机弹窗/高优先级通知点「允许」**，立即返回：
+**按根的写入权限决定**（§6.14）：`writeMode=allow` 时写入**直接执行**，返回 `200` + 结果对象；`writeMode=ask` 时先做完整校验（方法、权限、路径、冲突），通过后**入队等待机主在手机弹窗/高优先级通知点「允许」**，立即返回 `202`；`writeMode=deny` 返回 `403 write_denied`。即旧版语义「`writable=true` 且开启允许电脑写入 → 逐次审批」对应 `writeMode=ask`。
 
 ```json
 HTTP/1.1 202 Accepted
@@ -289,7 +290,7 @@ HTTP/1.1 202 Accepted
 | `POST /v1/fs/delete` | `{path, recursive?: false}` | 移入回收站；根路径 → `400 cannot_delete_root`；非空目录且未 recursive → `409 not_empty`；结果 `{path, trashedTo}` |
 | `POST /v1/inbox/clear` | `{}` 或空 | 清空 `/inbox`（见 §6.12）；结果 `{removed, trashedTo}` |
 
-常见失败：未开启写入或未配置审批 → `403 write_disabled`；根不可写 → `403 not_writable`；路径含 `.phonebridge-trash` → `400 invalid_path`。
+常见失败：根写权限为「禁止」→ `403 write_denied`；根写权限为「询问」但未配置审批队列 → `403 write_disabled`；路径含 `.phonebridge-trash` → `400 invalid_path`。
 
 #### 6.13.2 审批状态 `GET /v1/fs/approval`（鉴权）
 
@@ -310,7 +311,30 @@ HTTP/1.1 202 Accepted
   - delete：`{ "path": "/docs/a.txt", "trashedTo": "/docs/.phonebridge-trash/1765780000000/a.txt" }`
 - 回收站：删除/清空只是移动到同级根下 `.phonebridge-trash/<tsMillis>/…`，可手动恢复；不在任何读接口中出现。
 
-### 6.14 审计日志（M3）
+### 6.14 文件夹权限：读 / 写 × 允许 / 询问 / 禁止
+
+每个根带两个独立档位 `readMode`、`writeMode` ∈ `allow` | `ask` | `deny`（HarmonyOS 端实现；Android / mock 默认 `readMode=allow`，`writeMode` 由旧 `writable` 映射为 `ask` / `deny`）。
+
+| 档位 | 读取（list / stat / search / recent / read_text / content / thumbnail / zip） | 写入（PUT content / mkdir / move / delete） |
+|---|---|---|
+| `allow` | 直接放行 | 直接执行，`200` + 结果对象 |
+| `ask` | 首次返回 `202 {status:"pending", approvalId, action:"read.*"}`，机主在手机点「允许」后该电脑在 **120 秒租约**内对该文件夹免再询问；拒绝/60 秒超时保持拒绝，重试会重新弹窗 | 每次操作弹窗确认（`202` + 轮询 `/v1/fs/approval`，其余同 §6.13） |
+| `deny` | `403 read_denied` | `403 write_denied` |
+
+读取「询问」的完整流程（电脑端 `phonebridge-mcp` 已透明处理，对上层工具无感）：
+
+1. 读请求未带有效租约 → 手机入队审批（`action` 如 `read.list` / `read.stat` / `read.read_text` / `read.content` / `read.search` / `read.recent` / `read.zip`，`path` 为所读路径），返回 `202` + 待审批 JSON（结构与 §6.13 相同）。
+2. 电脑轮询 `GET /v1/fs/approval?approvalId=…`；手机弹窗/通知点「允许」后状态变为 `approved`，`result` 为 `{ "root": "<alias>", "expiresAtMs": … }`（同时写入该电脑对此根的读取租约，120 秒）。
+3. 电脑**原样重试**该请求（无需额外参数）：租约有效 → 正常 `200`/`206`/zip 字节；拒绝 / 过期 → 请求再次得到 `202`（新审批）或由电脑端直接报错。
+4. 租约按 `（clientId, 根别名）` 隔离：不同电脑互不共享；更改权限、移除文件夹或重启服务后失效。
+
+多根操作的规则：
+- `GET /v1/fs/list`（`path=/`）、`/v1/info`、`/v1/index/status`、`/v1/audit` 不触发读取审批；`readMode=deny` 的根不出现在 `/` 根列表、全局搜索与最近文件中，`/v1/info` 仍可看到其档位。
+- `search` / `recent`：显式带 `root` 时按该根权限审批；不带 `root` 时只覆盖 `readMode=allow` 的根（「询问」的根需显式指定并获批，「禁止」永不参与）。
+- `zip` 跨多个根时按路径顺序逐个根过网关，缺租约的根每次返回一条 `202`，全部获批后才会打包返回。
+- 搜索索引只为 `readMode=allow` 的根构建（「询问」的根不提前扫描，获批后走现场遍历）。
+
+### 6.15 审计日志（M3）
 
 `GET /v1/audit?limit=50&since=&action=`（鉴权）：
 - `limit` 1..500（默认 50）；`since` Unix 毫秒；`action` 前缀过滤（如 `write`、`write.put`、`pair`）。

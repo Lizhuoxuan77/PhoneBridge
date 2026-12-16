@@ -56,7 +56,7 @@ export function buildHomeModel(status: LinkStatus, roots: RootBadge[], p2pEnable
 
   let detail: string;
   if (running) {
-    detail = '端口 ' + status.port + ' · ' + roots.length + ' 个共享目录';
+    detail = '端口 ' + status.port + ' · ' + roots.length + ' 个可访问文件夹';
     if (status.keepAlive) {
       detail += ' · 后台长时任务运行中，锁屏不掉线';
     }
@@ -66,9 +66,9 @@ export function buildHomeModel(status: LinkStatus, roots: RootBadge[], p2pEnable
   } else if (error !== null) {
     detail = '启动失败：' + error;
   } else if (roots.length === 0) {
-    detail = '先导入文件，再启动服务';
+    detail = '先添加可访问的文件夹，再启动服务';
   } else {
-    detail = '已配置 ' + roots.length + ' 个共享目录，点击下方按钮启动服务';
+    detail = '已添加 ' + roots.length + ' 个可访问文件夹，点击下方按钮启动服务';
   }
 
   let endpointsText: string;

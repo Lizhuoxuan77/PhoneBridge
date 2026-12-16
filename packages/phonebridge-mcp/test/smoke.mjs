@@ -47,6 +47,7 @@ function startMockPhone(rootDir, discoveryPort, opts = {}) {
   if (opts.writes) args.push("--writes", opts.writes);
   if (opts.writable) args.push("--writable");
   if (opts.writeMode) args.push("--write-mode", opts.writeMode);
+  if (opts.readMode) args.push("--read-mode", opts.readMode);
   if (opts.index) args.push("--index", opts.index);
   if (opts.ttlMinutes) args.push("--ttl-minutes", String(opts.ttlMinutes));
   return new Promise((resolve, reject) => {
@@ -1268,6 +1269,94 @@ async function main() {
         await wdClient.close();
       }
       pass("M3 push against writes-disabled phone -> write_disabled with hint");
+
+      // --- folder permission modes: read ask (202 → phone approval → retry) / deny
+      const permRoot = path.join(featBase, "perm-phone");
+      await fsp.mkdir(path.join(permRoot, "Documents"), { recursive: true });
+      await fsp.writeFile(path.join(permRoot, "Documents", "perm.txt"), "permission ok\n", "utf8");
+      const permAskMock = await startMockPhone(permRoot, await freeUdpPort(), {
+        name: "Read Ask Phone",
+        readMode: "ask",
+        index: "off",
+        noDiscovery: true,
+      });
+      const permAskHome = path.join(featBase, "perm-ask-home");
+      await fsp.mkdir(permAskHome, { recursive: true });
+      const paTransport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(PKG_DIR, "dist", "index.js")],
+        cwd: PKG_DIR,
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          PHONEBRIDGE_URL: permAskMock.url,
+          PHONEBRIDGE_TOKEN: TOKEN,
+          PHONEBRIDGE_WORKSPACE: featWorkspace,
+          HOME: permAskHome,
+          USERPROFILE: permAskHome,
+        },
+      });
+      const paClient = new Client({ name: "phonebridge-smoke-read-ask", version: "0.3.0" });
+      await paClient.connect(paTransport);
+      try {
+        // list → 202 pending → auto-approved on mock → retry with lease → 200
+        const listRes = await paClient.callTool({ name: "phonebridge_list_dir", arguments: { path: "/docs" } });
+        const listText = listRes.content?.[0]?.text ?? "";
+        assert.notEqual(listRes.isError, true, listText);
+        const listPayload = JSON.parse(listText);
+        assert.equal(listPayload.entries.some((e) => e.name === "perm.txt"), true, listText);
+        // 同一文件夹后续读取在租约内不再弹窗（stat + read_text 直接成功）
+        const statRes = await paClient.callTool({ name: "phonebridge_stat", arguments: { path: "/docs/perm.txt" } });
+        assert.notEqual(statRes.isError, true, statRes.content?.[0]?.text ?? "");
+        const readRes = await paClient.callTool({ name: "phonebridge_read_text", arguments: { path: "/docs/perm.txt" } });
+        const readText = readRes.content?.[0]?.text ?? "";
+        assert.notEqual(readRes.isError, true, readText);
+        assert.equal(JSON.parse(readText).text, "permission ok\n");
+        // fetch（内容流同样透明处理 202）
+        const fetchRes = await paClient.callTool({ name: "phonebridge_fetch", arguments: { path: "/docs/perm.txt", dest: "perm/perm.txt" } });
+        const fetchText = fetchRes.content?.[0]?.text ?? "";
+        assert.notEqual(fetchRes.isError, true, fetchText);
+        assert.equal(await fsp.readFile(path.join(featWorkspace, "perm", "perm.txt"), "utf8"), "permission ok\n");
+      } finally {
+        await paClient.close().catch(() => undefined);
+        permAskMock.child.kill();
+      }
+      pass("permission read=ask: MCP reads transparently through phone approval (202 → poll → retry) incl. fetch stream");
+
+      const permDenyMock = await startMockPhone(permRoot, await freeUdpPort(), {
+        name: "Read Deny Phone",
+        readMode: "deny",
+        index: "off",
+        noDiscovery: true,
+      });
+      const permDenyHome = path.join(featBase, "perm-deny-home");
+      await fsp.mkdir(permDenyHome, { recursive: true });
+      const pdTransport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(PKG_DIR, "dist", "index.js")],
+        cwd: PKG_DIR,
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          PHONEBRIDGE_URL: permDenyMock.url,
+          PHONEBRIDGE_TOKEN: TOKEN,
+          PHONEBRIDGE_WORKSPACE: featWorkspace,
+          HOME: permDenyHome,
+          USERPROFILE: permDenyHome,
+        },
+      });
+      const pdClient = new Client({ name: "phonebridge-smoke-read-deny", version: "0.3.0" });
+      await pdClient.connect(pdTransport);
+      try {
+        const denyRes = await pdClient.callTool({ name: "phonebridge_list_dir", arguments: { path: "/docs" } });
+        assert.equal(denyRes.isError, true);
+        const denyPayload = JSON.parse(denyRes.content[0].text);
+        assert.equal(denyPayload.error.code, "read_denied");
+      } finally {
+        await pdClient.close().catch(() => undefined);
+        permDenyMock.child.kill();
+      }
+      pass("permission read=deny: MCP read fails fast with read_denied");
     } finally {
       await featClient.close().catch(() => undefined);
       featMock.child.kill();

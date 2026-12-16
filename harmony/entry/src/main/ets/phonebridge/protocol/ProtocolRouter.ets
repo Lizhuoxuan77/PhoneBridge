@@ -48,6 +48,8 @@ export const INDEX_MAX_AGE_MS: number = 60000;
 export const PAIR_POLL_MAX_MS: number = 25000;
 export const APPROVAL_TTL_MS: number = 60000;
 export const APPROVAL_POLL_MAX_MS: number = 25000;
+/** 读取权限为「询问」时，手机点「允许」后同一台电脑对该文件夹的读取放行时长（毫秒） */
+export const READ_GRANT_TTL_MS: number = 120000;
 export const AUDIT_MAX: number = 500;
 export const TRASH_DIR: string = '.phonebridge-trash';
 
@@ -304,6 +306,23 @@ interface ZipBody {
   paths?: Object[];
 }
 
+interface ReadGrantResultJson {
+  root: string;
+  expiresAtMs: number;
+}
+
+class ZipPlan {
+  name: string;
+  root: ServedRoot;
+  node: FsNode;
+
+  constructor(name: string, root: ServedRoot, node: FsNode) {
+    this.name = name;
+    this.root = root;
+    this.node = node;
+  }
+}
+
 /**
  * 协议路由与端点实现（纯逻辑，不触碰网络/文件系统平台 API）。
  * 移植自 Android 端 PhoneHttpServer.kt，行为、错误码与排序规则保持一致。
@@ -319,6 +338,8 @@ export class ProtocolRouter {
   private options: RouterOptions;
   private builtIndex: BuiltIndex | null = null;
   private indexDirty: boolean = true;
+  /** 读取放行租约：clientId + '|' + rootAlias → 到期毫秒时间戳（「询问」获批后写入） */
+  private readGrants: Map<string, number> = new Map<string, number>();
 
   constructor(roots: ServedRoot[], token: string, deviceId: string, deviceName: string, platform: string,
     pairing?: PairingHandler | null, deviceTokenValidator?: ((token: string) => boolean) | null,
@@ -376,6 +397,84 @@ export class ProtocolRouter {
       }
     }
     return { clientId: 'unknown', clientName: '未知设备' };
+  }
+
+  // ---------------------------------------------------------------------
+  // 文件夹权限网关（读/写 × 允许/询问/禁止）
+  // ---------------------------------------------------------------------
+
+  /**
+   * 读取网关：按根 readMode 决定放行方式。
+   *  - allow：返回 null（直接放行）；
+   *  - deny：抛 403 read_denied；
+   *  - ask：该电脑对该根已有放行租约（READ_GRANT_TTL_MS 内）→ 放行；
+   *         否则提交一条待审批请求并返回 202（电脑轮询 /v1/fs/approval，点允许后重试即可）。
+   */
+  private gateRootRead(root: ServedRoot, action: string, vpath: string, client: ClientInfo): HttpResponse | null {
+    if (root.readMode === 'deny') {
+      throw new ProtocolError(403, 'read_denied',
+        '读取 /' + root.alias + ' 已被手机端设为「禁止」；请在 PhoneBridge 的可访问文件夹里调整读取权限');
+    }
+    if (root.readMode === 'allow') {
+      return null;
+    }
+    const now = Date.now();
+    const key = client.clientId + '|' + root.alias;
+    const until = this.readGrants.get(key);
+    if (until !== undefined && until > now) {
+      return null;
+    }
+    const queue = this.options.approval;
+    if (queue === null) {
+      throw new ProtocolError(403, 'read_needs_approval',
+        '读取 /' + root.alias + ' 需要手机确认，但审批通道不可用');
+    }
+    const alias = root.alias;
+    const grantKey = key;
+    const reply = queue.submit(action, vpath, '', 0, client, (): string => {
+      const expiresAtMs = Date.now() + READ_GRANT_TTL_MS;
+      this.readGrants.set(grantKey, expiresAtMs);
+      const out: ReadGrantResultJson = { root: alias, expiresAtMs: expiresAtMs };
+      return JSON.stringify(out);
+    });
+    return rawJsonResponse(202, reply);
+  }
+
+  /** 对带 path 的读取请求做网关检查（根目录 "/" 本身只是别名列表，不涉及读文件） */
+  private gateReadPath(req: HttpRequest, action: string): HttpResponse | null {
+    const segs = this.readPath(req.query);
+    if (segs.length === 0) {
+      return null;
+    }
+    const root = this.rootFor(segs[0]);
+    return this.gateRootRead(root, action, VirtualPath.join(segs), this.clientFor(req));
+  }
+
+  /** search/recent：显式指定 root 时按该根的读取权限审批；不指定为多根汇总，只覆盖「允许」的根 */
+  private gateScopedRead(req: HttpRequest, action: string): HttpResponse | null {
+    const raw = req.query.get('root');
+    if (raw === undefined || raw.length === 0 || raw === '/') {
+      return null;
+    }
+    const segs = this.readPath(req.query, 'root');
+    if (segs.length === 0) {
+      return null;
+    }
+    const root = this.rootFor(segs[0]);
+    return this.gateRootRead(root, action, VirtualPath.join(segs), this.clientFor(req));
+  }
+
+  /** 当前请求指定的根（未指定或多根时返回 null） */
+  private scopedRoot(query: Map<string, string>): ServedRoot | null {
+    const raw = query.get('root');
+    if (raw === undefined || raw.length === 0 || raw === '/') {
+      return null;
+    }
+    const segs = VirtualPath.parse(raw, 'root');
+    if (segs.length === 0) {
+      return null;
+    }
+    return this.rootFor(segs[0]);
   }
 
   private route(req: HttpRequest): HttpResponse {
@@ -496,21 +595,45 @@ export class ProtocolRouter {
       return jsonResponse(200, this.indexStatusJson(undefined));
     }
     if (path === '/v1/fs/list') {
+      const g = this.gateReadPath(req, 'read.list');
+      if (g !== null) {
+        return g;
+      }
       return jsonResponse(200, this.jsonList(req.query));
     }
     if (path === '/v1/fs/stat') {
+      const g = this.gateReadPath(req, 'read.stat');
+      if (g !== null) {
+        return g;
+      }
       return jsonResponse(200, this.jsonStat(req.query));
     }
     if (path === '/v1/fs/search') {
+      const g = this.gateScopedRead(req, 'read.search');
+      if (g !== null) {
+        return g;
+      }
       return jsonResponse(200, this.jsonSearch(req.query));
     }
     if (path === '/v1/fs/recent') {
+      const g = this.gateScopedRead(req, 'read.recent');
+      if (g !== null) {
+        return g;
+      }
       return jsonResponse(200, this.jsonRecent(req.query));
     }
     if (path === '/v1/fs/read_text') {
+      const g = this.gateReadPath(req, 'read.read_text');
+      if (g !== null) {
+        return g;
+      }
       return jsonResponse(200, this.jsonReadText(req.query));
     }
     if (path === '/v1/fs/content') {
+      const g = this.gateReadPath(req, 'read.content');
+      if (g !== null) {
+        return g;
+      }
       return this.streamContent(req, req.query);
     }
     if (path === '/v1/fs/thumbnail') {
@@ -621,6 +744,17 @@ export class ProtocolRouter {
   // 索引（M2）
   // ---------------------------------------------------------------------
 
+  /** 只有读取权限为「允许」的文件夹参与后台索引（「询问」「禁止」不提前扫描） */
+  private indexRoots(): ServedRoot[] {
+    const out: ServedRoot[] = [];
+    for (const r of this.roots) {
+      if (r.readMode === 'allow') {
+        out.push(r);
+      }
+    }
+    return out;
+  }
+
   private ensureIndex(): BuiltIndex | null {
     if (!this.options.indexEnabled) {
       return null;
@@ -628,7 +762,7 @@ export class ProtocolRouter {
     const now = Date.now();
     const cur = this.builtIndex;
     if (cur === null || this.indexDirty || now - cur.updatedAtMs > INDEX_MAX_AGE_MS) {
-      const fresh = BuiltIndex.build(this.roots, SEARCH_MAX_VISITED, SEARCH_TIMEOUT_MS, TRASH_DIR);
+      const fresh = BuiltIndex.build(this.indexRoots(), SEARCH_MAX_VISITED, SEARCH_TIMEOUT_MS, TRASH_DIR);
       this.builtIndex = fresh;
       this.indexDirty = false;
       return fresh;
@@ -640,7 +774,7 @@ export class ProtocolRouter {
     if (!this.options.indexEnabled) {
       return null;
     }
-    const fresh = BuiltIndex.build(this.roots, SEARCH_MAX_VISITED, SEARCH_TIMEOUT_MS, TRASH_DIR);
+    const fresh = BuiltIndex.build(this.indexRoots(), SEARCH_MAX_VISITED, SEARCH_TIMEOUT_MS, TRASH_DIR);
     this.builtIndex = fresh;
     this.indexDirty = false;
     return fresh;
@@ -650,6 +784,9 @@ export class ProtocolRouter {
     const idx = this.options.indexEnabled ? this.ensureIndex() : null;
     const rootStatus: IndexRootStatusJson[] = [];
     for (const r of this.roots) {
+      if (r.readMode !== 'allow') {
+        continue;
+      }
       const stat = idx === null ? undefined : idx.rootStats.get(r.alias);
       rootStatus.push({
         alias: r.alias,
@@ -722,8 +859,8 @@ export class ProtocolRouter {
     const details = query.get('details') === '1' || query.get('details') === 'true';
     const rootDtos: RootInfoJson[] = [];
     for (const r of this.roots) {
-      const item = rootInfoJson(r.alias, r.name, 'ok', r.writable);
-      if (details) {
+      const item = rootInfoJson(r.alias, r.name, 'ok', r.readMode, r.writeMode);
+      if (details && r.readMode === 'allow') {
         const counts = this.countRoot(r);
         item.entryCount = counts.entryCount;
         item.totalBytes = counts.totalBytes;
@@ -746,6 +883,10 @@ export class ProtocolRouter {
     const all: Listed[] = [];
     if (segs.length === 0) {
       for (const root of this.roots) {
+        if (root.readMode === 'deny') {
+          // 读取权限「禁止」的文件夹不出现在根列表里（/v1/info 仍可看到其权限档位）
+          continue;
+        }
         all.push(new Listed('/' + root.alias, root.alias, root.fs.rootNode()));
       }
     } else {
@@ -914,7 +1055,12 @@ export class ProtocolRouter {
 
     const starts: DirRef[] = [];
     if (rootSegs.length === 0) {
+      // 多根汇总（全局搜索/最近文件）只覆盖读取权限为「允许」的文件夹；
+      // 「询问」需电脑显式指定 root 并获批，「禁止」永不参与。
       for (const root of this.roots) {
+        if (root.readMode !== 'allow') {
+          continue;
+        }
         starts.push(new DirRef('/' + root.alias, root.fs.rootNode(), root));
       }
     } else {
@@ -1009,7 +1155,9 @@ export class ProtocolRouter {
     const filter = this.parseFilter(query, 'any');
     const prefix = this.rootPrefix(query, 'search');
 
-    const idx = this.ensureIndex();
+    // 指定了「询问」档的根（已获批放行）时，索引里没有它，退回现场遍历
+    const scoped = this.scopedRoot(query);
+    const idx = scoped !== null && scoped.readMode !== 'allow' ? null : this.ensureIndex();
     if (idx !== null) {
       const res: IndexQueryResult = idx.query(prefix, qLower,
         (name: string, node: FsNode): boolean => this.nodeMatches(name, node, filter), sort, limit);
@@ -1073,7 +1221,8 @@ export class ProtocolRouter {
     const filter = this.parseFilter(query, 'file');
     const prefix = this.rootPrefix(query, 'recent');
 
-    const idx = this.ensureIndex();
+    const scoped = this.scopedRoot(query);
+    const idx = scoped !== null && scoped.readMode !== 'allow' ? null : this.ensureIndex();
     if (idx !== null) {
       const res: IndexQueryResult = idx.query(prefix, null,
         (name: string, node: FsNode): boolean => this.nodeMatches(name, node, filter), 'mtime', limit);
@@ -1231,8 +1380,10 @@ export class ProtocolRouter {
     if (pathList.length > MAX_ZIP_FILES) {
       throw new ProtocolError(400, 'bad_request', 'at most ' + MAX_ZIP_FILES + ' paths per zip');
     }
-    const sources: ZipSource[] = [];
+    const plans: ZipPlan[] = [];
     const used: Set<string> = new Set<string>();
+    const gated: Set<string> = new Set<string>();
+    const client = this.clientFor(req);
     let totalSize = 0;
     for (const raw of pathList) {
       if (typeof raw !== 'string') {
@@ -1255,6 +1406,15 @@ export class ProtocolRouter {
       if (totalSize > MAX_ZIP_BYTES) {
         throw new ProtocolError(413, 'too_large', 'zip exceeds ' + MAX_ZIP_BYTES + ' bytes');
       }
+      const root = this.rootFor(segs[0]);
+      // 逐根过读取网关：deny → 403；ask 且未获批 → 202 待审批（按路径顺序逐个文件夹询问）
+      if (!gated.has(root.alias)) {
+        gated.add(root.alias);
+        const g = this.gateRootRead(root, 'read.zip', '/' + root.alias, client);
+        if (g !== null) {
+          return g;
+        }
+      }
       let name = segs.join('/');
       if (used.has(name)) {
         const dot = name.lastIndexOf('.');
@@ -1268,10 +1428,13 @@ export class ProtocolRouter {
         name = base + '~' + i + ext;
       }
       used.add(name);
-      const root = this.rootFor(segs[0]);
-      const len = node.size >= 0 ? node.size : 0;
-      const data = root.fs.readRange(node, 0, len);
-      sources.push(new ZipSource(name, data, node.mtimeMs ?? Date.now()));
+      plans.push(new ZipPlan(name, root, node));
+    }
+    const sources: ZipSource[] = [];
+    for (const plan of plans) {
+      const len = plan.node.size >= 0 ? plan.node.size : 0;
+      const data = plan.root.fs.readRange(plan.node, 0, len);
+      sources.push(new ZipSource(plan.name, data, plan.node.mtimeMs ?? Date.now()));
     }
     const zipBytes = buildStoreZip(sources);
     const headers = new Map<string, string>();
@@ -1287,17 +1450,33 @@ export class ProtocolRouter {
   private requireWriteQueue(): ApprovalQueue {
     const queue = this.options.approval;
     if (queue === null) {
-      throw new ProtocolError(403, 'write_disabled', 'writes are disabled on the phone; enable 「允许电脑写入」 in the app');
+      throw new ProtocolError(403, 'write_disabled', '手机端审批通道不可用，无法写入');
     }
     return queue;
   }
 
-  private writableRoot(alias: string): ServedRoot {
+  /** 写入权限为「禁止」直接 403；「允许」/「询问」交给 submitOrRun 决定是否弹窗 */
+  private writeRoot(alias: string): ServedRoot {
     const root = this.rootFor(alias);
-    if (!root.writable) {
-      throw new ProtocolError(403, 'not_writable', 'root /' + alias + ' is read-only; enable write access for it in the app');
+    if (root.writeMode === 'deny') {
+      throw new ProtocolError(403, 'write_denied',
+        '写入 /' + alias + ' 已被手机端设为「禁止」；请在 PhoneBridge 的可访问文件夹里调整写入权限');
     }
     return root;
+  }
+
+  /**
+   * 写入执行策略：
+   *  - writeMode === 'allow'：直接执行，返回 200 + 结果 JSON（不弹窗）；
+   *  - writeMode === 'ask'：入队待审批（60 秒 TTL），返回 202，手机点「允许」后执行闭包。
+   */
+  private submitOrRun(root: ServedRoot, action: string, path: string, targetPath: string, bytes: number,
+    client: ClientInfo, run: () => string): HttpResponse {
+    if (root.writeMode === 'allow') {
+      return rawJsonResponse(200, run());
+    }
+    const queue = this.requireWriteQueue();
+    return rawJsonResponse(202, queue.submit(action, path, targetPath, bytes, client, run));
   }
 
   private entryResult(e: EntryJson): EntryResultJson {
@@ -1323,12 +1502,11 @@ export class ProtocolRouter {
   }
 
   private handlePutContent(req: HttpRequest): HttpResponse {
-    const queue = this.requireWriteQueue();
     const segs = this.parseWritePath(req.query.get('path'));
     if (segs.length < 2) {
       throw new ProtocolError(400, 'bad_request', 'cannot write to a shared root');
     }
-    const root = this.writableRoot(segs[0]);
+    const root = this.writeRoot(segs[0]);
     const rel = segs.slice(1);
     const vpath = '/' + segs.join('/');
     const parentSegs = segs.slice(0, segs.length - 1);
@@ -1362,7 +1540,7 @@ export class ProtocolRouter {
     const sha = toHex(sha256(bytes));
     const client = this.clientFor(req);
     const wasExisting = existing !== null;
-    const reply = queue.submit('write.put', vpath, '', bytes.length, client, (): string => {
+    return this.submitOrRun(root, 'write.put', vpath, '', bytes.length, client, (): string => {
       const node = root.fs.writeFile(rel, bytes, overwrite);
       const base = entryJson(vpath, node.name.length > 0 ? node.name : name, node);
       const out = this.entryResult(base);
@@ -1371,18 +1549,16 @@ export class ProtocolRouter {
       this.indexDirty = true;
       return JSON.stringify(out);
     });
-    return rawJsonResponse(202, reply);
   }
 
   private handleMkdir(req: HttpRequest): HttpResponse {
-    const queue = this.requireWriteQueue();
     const body = this.parseJson(req) as MkdirBody;
     const segs = this.parseWritePath(this.requireStringField(body.path, 'path'));
     const parents = body.parents === undefined ? true : body.parents;
     if (segs.length < 2) {
       throw new ProtocolError(400, 'bad_request', 'cannot create a shared root');
     }
-    const root = this.writableRoot(segs[0]);
+    const root = this.writeRoot(segs[0]);
     const rel = segs.slice(1);
     const vpath = '/' + segs.join('/');
     if (root.fs.resolve(rel) !== null) {
@@ -1392,16 +1568,14 @@ export class ProtocolRouter {
       throw new ProtocolError(404, 'not_found', 'parent directory not found: ' + vpath);
     }
     const client = this.clientFor(req);
-    const reply = queue.submit('write.mkdir', vpath, '', 0, client, (): string => {
+    return this.submitOrRun(root, 'write.mkdir', vpath, '', 0, client, (): string => {
       const node = root.fs.mkdir(rel, parents);
       this.indexDirty = true;
       return JSON.stringify(this.entryResult(entryJson(vpath, node.name.length > 0 ? node.name : rel[rel.length - 1], node)));
     });
-    return rawJsonResponse(202, reply);
   }
 
   private handleMove(req: HttpRequest): HttpResponse {
-    const queue = this.requireWriteQueue();
     const body = this.parseJson(req) as MoveBody;
     const fromSegs = this.parseWritePath(this.requireStringField(body.from, 'from'));
     const toSegs = this.parseWritePath(this.requireStringField(body.to, 'to'));
@@ -1412,7 +1586,7 @@ export class ProtocolRouter {
     if (fromSegs[0] !== toSegs[0]) {
       throw new ProtocolError(400, 'cross_root', 'move only supports paths inside the same root');
     }
-    const root = this.writableRoot(fromSegs[0]);
+    const root = this.writeRoot(fromSegs[0]);
     const fromRel = fromSegs.slice(1);
     const toRel = toSegs.slice(1);
     const fromVpath = '/' + fromSegs.join('/');
@@ -1449,24 +1623,22 @@ export class ProtocolRouter {
       throw new ProtocolError(409, 'already_exists', 'destination already exists: ' + toVpath);
     }
     const client = this.clientFor(req);
-    const reply = queue.submit('write.move', fromVpath, toVpath, 0, client, (): string => {
+    return this.submitOrRun(root, 'write.move', fromVpath, toVpath, 0, client, (): string => {
       const node = root.fs.move(fromRel, toRel, overwrite);
       this.indexDirty = true;
       return JSON.stringify(this.entryResult(entryJson(toVpath,
         node.name.length > 0 ? node.name : toRel[toRel.length - 1], node)));
     });
-    return rawJsonResponse(202, reply);
   }
 
   private handleDelete(req: HttpRequest): HttpResponse {
-    const queue = this.requireWriteQueue();
     const body = this.parseJson(req) as DeleteBody;
     const segs = this.parseWritePath(this.requireStringField(body.path, 'path'));
     const recursive = body.recursive === undefined ? false : body.recursive;
     if (segs.length < 2) {
       throw new ProtocolError(400, 'cannot_delete_root', 'cannot delete a shared root');
     }
-    const root = this.writableRoot(segs[0]);
+    const root = this.writeRoot(segs[0]);
     const rel = segs.slice(1);
     const vpath = '/' + segs.join('/');
     const src = this.resolveNode(segs, vpath);
@@ -1483,7 +1655,7 @@ export class ProtocolRouter {
       }
     }
     const client = this.clientFor(req);
-    const reply = queue.submit('write.delete', vpath, '', 0, client, (): string => {
+    return this.submitOrRun(root, 'write.delete', vpath, '', 0, client, (): string => {
       const ts = String(Date.now());
       const trashParent: string[] = [TRASH_DIR, ts];
       for (let i = 0; i < rel.length - 1; i++) {
@@ -1503,7 +1675,6 @@ export class ProtocolRouter {
       };
       return JSON.stringify(out);
     });
-    return rawJsonResponse(202, reply);
   }
 
   private handleInboxClear(req: HttpRequest): HttpResponse {

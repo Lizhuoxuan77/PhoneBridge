@@ -8,7 +8,7 @@ const KEY_TOKEN: string = 'token';
 const KEY_P2P: string = 'p2p_enabled';
 const KEY_DEVICE_ID: string = 'device_id';
 const KEY_PAIRED_DEVICES: string = 'paired_devices';
-const KEY_WRITES: string = 'writes_enabled';
+const KEY_SHARED_ROOTS: string = 'shared_roots_v1';
 const KEY_INDEX: string = 'index_enabled';
 const KEY_TEMP_UNTIL: string = 'temp_share_until';
 
@@ -73,13 +73,14 @@ export class AppSettings {
     return fresh;
   }
 
-  /** 允许电脑写入（M3，默认关闭；每次操作仍需手机确认） */
-  writesEnabled(): boolean {
-    return this.prefs.getSync(KEY_WRITES, false) as boolean;
+  /** 可访问文件夹列表（JSON 数组：uri/name/alias/readMode/writeMode；首次为 null 表示尚未迁移） */
+  sharedRootsJson(): string | null {
+    const existing = this.prefs.getSync(KEY_SHARED_ROOTS, '') as string;
+    return existing.length > 0 ? existing : null;
   }
 
-  setWritesEnabled(enabled: boolean): void {
-    this.prefs.putSync(KEY_WRITES, enabled);
+  setSharedRootsJson(json: string): void {
+    this.prefs.putSync(KEY_SHARED_ROOTS, json);
     this.flushQuietly();
   }
 

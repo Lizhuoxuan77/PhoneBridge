@@ -321,7 +321,7 @@ dev.phonebridge.app
 ### 9.1 分层（单 HAP 模块 `entry`，按目录分层）
 
 - `ets/phonebridge/protocol/`：纯逻辑内核（不 import 任何 `@kit.*`），`ProtocolRouter` 负责认证 + 路由 + 6 个端点，`VirtualPath` / `HttpRange` / `Dtos` / `BleRendezvous` / `DiscoveryProtocol` / `HttpParse` / `Utf8` / `Sha256` 与 Android `:core:protocol` 逐条对应；根存储走 `RootFs` SPI（`protocol/Types.ets`）。
-- `ets/phonebridge/storage/`：`AppSettings`（preferences：令牌/P2P 开关/设备 ID）、`SharedFolder`（沙箱共享文件夹导入/删除）、`HarmonyFs`（`RootFs` 的 fileIo 实现，MIME 按扩展名推断）、`FileNaming`（纯逻辑文件名清洗/去重）。
+- `ets/phonebridge/storage/`：`AppSettings`（preferences：令牌/P2P 开关/设备 ID/可访问文件夹 JSON）、`SharedRoots`（可访问文件夹模型：读/写权限 `allow|ask|deny`、别名分配、JSON 编解码，纯逻辑）、`SharedFolder`（收件箱导入与旧版共享文件夹迁移）、`HarmonyFs`（`RootFs` 的 fileIo 实现，MIME 按扩展名推断）、`FileNaming`（纯逻辑文件名清洗/去重）。
 - `ets/phonebridge/lan/`：`PhoneHttpServer`（`TCPSocketServer` 上自实现 HTTP/1.1 短连接 + 分块流式输出 + 出错重绑）、`DiscoveryResponder`（`UDPSocket` 8788，出错重建）。
 - `ets/phonebridge/nearby/`：`BleAdvertiser`（`ble.startAdvertising`，Manufacturer Data 0xFFFF 14 字节）、`BleGattServer`（`ble.createGattServer` + `characteristicRead` 应答）、`BleRendezvousNode`、`P2pGroupOwner`（`wifiManager.createGroup` + 轮询 `getCurrentGroup`）。
 - `ets/phonebridge/service/`：`LinkOrchestrator`（传输状态机与 StatusStore 唯一写入方；`LinkController` 单例负责长时任务、常驻通知、WantAgent 断开、文件导入/删除）。
@@ -331,7 +331,7 @@ dev.phonebridge.app
 
 ### 9.2 与 Android 端的架构取舍
 
-- **共享来源**：手机形态的 HarmonyOS 第三方应用无法长期授权任意目录（`DocumentSelectMode.FOLDER` 仅 2in1/PC/TV；`persistPermission` 依赖 ACL 权限 `FILE_ACCESS_PERSIST`）。鸿蒙端因此以**沙箱共享文件夹 `/files`**为主：系统选择器（FILE 模式，可多选）选文件 → 复制副本进 `<filesDir>/shared`（永久可读、无需受限权限）；设备支持 `FolderObtain` syscap 时额外暴露公共 `/download`、`/documents` 目录。App 不再需要任何受限权限，`module.json5` 只申请 4 个系统权限 + `ACCESS_BLUETOOTH`（user_grant）。
+- **共享来源（2026-12-17 起改为可访问的文件夹）**：`LinkController.pickAndAddFolder()` 调系统文件夹选择器（`DocumentSelectMode.FOLDER`，API 26 起 Phone 支持）→ `fileShare.persistPermission` 持久授权（`module.json5` 声明 `ohos.permission.FILE_ACCESS_PERSIST`，normal/system_grant）→ 持久化为 `SharedRootEntry{uri,name,alias,readMode,writeMode}`；`LinkOrchestrator.buildRoots()` 按 `readMode/writeMode` 组装 `ServedRoot`，失效文件夹跳过并记日志。`ProtocolRouter` 执行读/写网关：读 `deny` → 403 `read_denied`，读 `ask` → 202 审批 + 获批后 120 秒租约（按 电脑×根）；写 `allow` → 200 立即执行，写 `ask` → 202 审批，写 `deny` → 403 `write_denied`。旧版 `<filesDir>/shared` 导入副本首次启动迁移为 `/files`。
 - **后台保活**：`PARTIAL_WAKE_LOCK` → 长时任务 `backgroundTaskManager.startBackgroundRunning(ctx, BackgroundMode.DATA_TRANSFER, wantAgent)`（`module.json5` 声明 `backgroundModes: ["dataTransfer"]`、`KEEP_BACKGROUND_RUNNING`）。
 - **通知**：`notificationManager.publish`（`SERVICE_INFORMATION`，`isOngoing`）+ `actionButtons: [{ title: '断开连接', wantAgent }]`；WantAgent 以 `want.parameters.pbAction='stop'` 拉起 `EntryAbility`，`EntryAbility.onCreate/onNewWant` + `LinkController.handleWant` 执行停止。系统另显示一条长时任务自身通知。
 - **HTTP 栈**：HarmonyOS 无内置 HTTP 服务端，`TCPSocketServer` 仅给 TCP 连接；`PhoneHttpServer` 负责请求头累积/解析（≤16 KiB，对应 Android 16 KiB 行上限）、`Connection: close` 响应封帧、`Content-Length` UTF-8 字节长度、文件按 64 KiB 分块 `RootFs.readRange` 写出。`TCPSocketServer.close()` 自 API 20 起提供，故 `compatibleSdkVersion=6.0.0(20)`。

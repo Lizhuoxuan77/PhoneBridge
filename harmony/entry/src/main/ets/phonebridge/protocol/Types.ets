@@ -37,7 +37,7 @@ export interface RootFs {
 
   readRange(node: FsNode, offset: number, maxBytes: number): Uint8Array;
 
-  /** M3 writes: read-only roots throw ProtocolError(400 read_only); router checks root.writable first. */
+  /** M3 writes: 写入实现；是否放行由路由层按根的 writeMode 决定（deny → 403） */
   writeFile(relative: string[], data: Uint8Array, overwrite: boolean): FsNode;
 
   mkdir(relative: string[], parents: boolean): FsNode;
@@ -45,30 +45,35 @@ export interface RootFs {
   move(from: string[], to: string[], overwrite: boolean): FsNode;
 }
 
-/** 一个共享目录，对外暴露为虚拟根 /<alias> */
+/**
+ * 文件夹权限档位（协议 v0.3 扩展）：
+ *  - allow：直接允许，不再询问；
+ *  - ask：每次（首次）操作前在手机上弹窗询问，允许后在短时间内放行同一文件夹；
+ *  - deny：禁止，直接返回 403。
+ */
+export type PermissionMode = 'allow' | 'ask' | 'deny';
+
+/** 一个可访问文件夹，对外暴露为虚拟根 /<alias> */
 export class ServedRoot {
   alias: string;
   name: string;
   fs: RootFs;
-  writable: boolean;
+  /** 读取权限：默认允许 */
+  readMode: PermissionMode;
+  /** 写入权限：默认禁止（遵循最小权限） */
+  writeMode: PermissionMode;
 
-  constructor(alias: string, name: string, fs: RootFs, writable: boolean = false) {
+  constructor(alias: string, name: string, fs: RootFs, readMode: PermissionMode = 'allow',
+    writeMode: PermissionMode = 'deny') {
     this.alias = alias;
     this.name = name;
     this.fs = fs;
-    this.writable = writable;
+    this.readMode = readMode;
+    this.writeMode = writeMode;
   }
-}
 
-/** 持久化的共享目录配置（HarmonyOS 端以 Picker 返回的目录 URI 作为授权句柄） */
-export class SharedRootSpec {
-  uri: string;
-  name: string;
-  alias: string;
-
-  constructor(uri: string, name: string, alias: string) {
-    this.uri = uri;
-    this.name = name;
-    this.alias = alias;
+  /** 兼容旧字段：写入权限不是「禁止」即视为可写（「询问」仍需手机逐次确认） */
+  isWritable(): boolean {
+    return this.writeMode !== 'deny';
   }
 }

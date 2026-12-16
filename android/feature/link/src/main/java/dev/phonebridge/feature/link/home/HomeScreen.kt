@@ -14,15 +14,19 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -64,6 +68,7 @@ import dev.phonebridge.feature.link.kit.PbCard
 import dev.phonebridge.feature.link.kit.PbCodeSurface
 import dev.phonebridge.feature.link.kit.PbPill
 import dev.phonebridge.feature.link.kit.PbSectionTitle
+import dev.phonebridge.feature.link.kit.PillShape
 import dev.phonebridge.feature.link.kit.FolderIcon
 import dev.phonebridge.feature.link.picker.DirectoryPickerActivity
 import dev.phonebridge.protocol.PairRequestInfo
@@ -302,7 +307,18 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
     )
 }
 
-/** Stateless home screen: every dynamic value comes from [model] / parameters. */
+/** Bottom-navigation destinations. Each tab owns one job instead of one endless scroll page. */
+private enum class HomeTab(val label: String) {
+    Overview("概览"),
+    Share("共享"),
+    Devices("电脑"),
+    Settings("设置"),
+}
+
+/**
+ * Stateless home shell: every dynamic value comes from [model] / parameters. Tab selection is
+ * the only local UI state; all four tabs share the same [model] so switching never re-subscribes.
+ */
 @Composable
 fun HomeScreen(
     model: HomeModel,
@@ -326,21 +342,310 @@ fun HomeScreen(
     onToggleWritable: (SharedRootSpec) -> Unit,
     onTempShare: () -> Unit,
 ) {
+    var tab by remember { mutableStateOf(HomeTab.Overview) }
+    Column(modifier = Modifier.fillMaxSize().background(Pb.Bg)) {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            when (tab) {
+                HomeTab.Overview -> OverviewTab(
+                    model = model,
+                    rootCount = roots.size,
+                    deviceCount = pairing.devices.size,
+                    onMainClick = onMainClick,
+                    onOpenShare = { tab = HomeTab.Share },
+                    onOpenDevices = { tab = HomeTab.Devices },
+                )
+                HomeTab.Share -> ShareTab(
+                    roots = roots,
+                    onManageRoots = onManageRoots,
+                    onRemoveRoot = onRemoveRoot,
+                    onToggleWritable = onToggleWritable,
+                )
+                HomeTab.Devices -> DevicesTab(pairing.devices, onRevokeDevice)
+                HomeTab.Settings -> SettingsTab(
+                    model = model,
+                    token = token,
+                    logText = logText,
+                    auditText = auditText,
+                    p2pEnabled = p2pEnabled,
+                    writesEnabled = writesEnabled,
+                    indexEnabled = indexEnabled,
+                    tempShareActive = tempShareActive,
+                    onCopyToken = onCopyToken,
+                    onP2pChange = onP2pChange,
+                    onWritesChange = onWritesChange,
+                    onIndexChange = onIndexChange,
+                    onTempShare = onTempShare,
+                )
+            }
+        }
+        PbBottomBar(current = tab, onSelect = { tab = it })
+    }
+}
+
+/** Scrollable body of one tab; keeps the top/horizontal insets and uniform page padding. */
+@Composable
+private fun TabColumn(content: @Composable ColumnScope.() -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Pb.Bg)
-            .windowInsetsPadding(WindowInsets.safeDrawing)
             .verticalScroll(rememberScrollState())
-            .padding(start = 20.dp, top = 14.dp, end = 20.dp, bottom = 28.dp),
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .padding(start = 20.dp, top = 14.dp, end = 20.dp, bottom = 24.dp),
+        content = content,
+    )
+}
+
+/** Large title used at the top of secondary tabs. */
+@Composable
+private fun TabTitle(title: String, subtitle: String, modifier: Modifier = Modifier) {
+    Column(modifier = modifier) {
+        Text(text = title, color = Pb.Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        Text(
+            text = subtitle,
+            modifier = Modifier.padding(top = 4.dp),
+            color = Pb.Muted,
+            fontSize = 13.sp,
+            lineHeight = 19.sp,
+        )
+    }
+}
+
+@Composable
+private fun PbBottomBar(current: HomeTab, onSelect: (HomeTab) -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Pb.Card)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
     ) {
+        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Pb.CardBorder))
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            HomeTab.values().forEach { item ->
+                val selected = item == current
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .clip(PillShape)
+                        .background(if (selected) Pb.TealSoft else Color.Transparent)
+                        .clickable(role = Role.Tab, onClickLabel = "切换到${item.label}") { onSelect(item) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = item.label,
+                        color = if (selected) Pb.Teal else Pb.Muted,
+                        fontSize = 14.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverviewTab(
+    model: HomeModel,
+    rootCount: Int,
+    deviceCount: Int,
+    onMainClick: () -> Unit,
+    onOpenShare: () -> Unit,
+    onOpenDevices: () -> Unit,
+) {
+    TabColumn {
         Header(model)
         StatusCard(model, onMainClick)
-        PairedDevicesSection(pairing.devices, onRevokeDevice)
-        SharedRootsSection(roots, onManageRoots, onRemoveRoot, onToggleWritable)
+        if (model.endpointsActive) {
+            ConnectionCard(model)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            QuickTile(
+                title = "共享目录",
+                value = "$rootCount",
+                hint = "管理 ›",
+                onClickLabel = "打开共享目录",
+                onClick = onOpenShare,
+                modifier = Modifier.weight(1f),
+            )
+            QuickTile(
+                title = "已配对电脑",
+                value = "$deviceCount",
+                hint = "查看 ›",
+                onClickLabel = "打开已配对电脑",
+                onClick = onOpenDevices,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuickTile(
+    title: String,
+    value: String,
+    hint: String,
+    onClickLabel: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.clickable(role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)) {
+        PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+            Text(text = title, color = Pb.Muted, fontSize = 12.sp)
+            Text(
+                text = value,
+                modifier = Modifier.padding(top = 4.dp),
+                color = Pb.Ink,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = hint,
+                modifier = Modifier.padding(top = 4.dp),
+                color = Pb.Teal,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConnectionCard(model: HomeModel) {
+    PbSectionTitle(
+        text = "电脑连接地址",
+        modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 8.dp),
+    )
+    PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
+        PbCodeSurface(modifier = Modifier.fillMaxWidth()) {
+            SelectionContainer {
+                Text(
+                    text = model.endpointsText,
+                    modifier = Modifier.padding(14.dp),
+                    color = if (model.endpointsActive) Pb.CodeText else Pb.CodeFaint,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                )
+            }
+        }
+        Text(
+            text = "电脑端自动发现失败时，把上面的地址填入 PHONEBRIDGE_URL 或电脑配置的 url",
+            modifier = Modifier.padding(top = 10.dp),
+            color = Pb.Faint,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+        )
+    }
+}
+
+@Composable
+private fun ShareTab(
+    roots: List<SharedRootSpec>,
+    onManageRoots: () -> Unit,
+    onRemoveRoot: (SharedRootSpec) -> Unit,
+    onToggleWritable: (SharedRootSpec) -> Unit,
+) {
+    TabColumn {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TabTitle(
+                title = "共享目录",
+                subtitle = "电脑只能访问这里列出的文件夹",
+                modifier = Modifier.weight(1f),
+            )
+            PbPill(
+                text = "＋ 添加目录",
+                background = Pb.TealSoft,
+                textColor = Pb.Teal,
+                onClickLabel = "管理共享目录",
+                onClick = onManageRoots,
+            )
+        }
+        PbCard(
+            modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+            contentPadding = PaddingValues(12.dp),
+        ) {
+            if (roots.isEmpty()) {
+                Text(
+                    text = "还没有共享目录\n点右上角「＋ 添加目录」选择一个或多个文件夹",
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 18.dp),
+                    color = Pb.Muted,
+                    fontSize = 13.sp,
+                    lineHeight = 20.sp,
+                    textAlign = TextAlign.Center,
+                )
+            } else {
+                roots.forEach { spec ->
+                    SharedRootRow(
+                        spec = spec,
+                        onRemove = { onRemoveRoot(spec) },
+                        onToggleWritable = { onToggleWritable(spec) },
+                    )
+                }
+            }
+        }
+        Text(
+            text = "「可写」只对该目录生效；电脑每次写入、移动或删除仍需你在手机上点允许",
+            modifier = Modifier.padding(start = 2.dp, top = 10.dp),
+            color = Pb.Faint,
+            fontSize = 12.sp,
+            lineHeight = 18.sp,
+        )
+    }
+}
+
+@Composable
+private fun DevicesTab(devices: List<PairedDevice>, onRevokeDevice: (String) -> Unit) {
+    TabColumn {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TabTitle(
+                title = "已配对电脑",
+                subtitle = "已验证身份、可访问共享目录的电脑",
+                modifier = Modifier.weight(1f),
+            )
+            PbPill(
+                text = "${devices.size} 台",
+                background = if (devices.isEmpty()) Pb.StopBg else Pb.TealSoft,
+                textColor = if (devices.isEmpty()) Pb.StopText else Pb.Teal,
+                fontSize = 11.sp,
+                paddingH = 10.dp,
+                paddingV = 4.dp,
+            )
+        }
+        PairedDevicesCard(devices, onRevokeDevice)
+    }
+}
+
+@Composable
+private fun SettingsTab(
+    model: HomeModel,
+    token: String,
+    logText: String,
+    auditText: String,
+    p2pEnabled: Boolean,
+    writesEnabled: Boolean,
+    indexEnabled: Boolean,
+    tempShareActive: Boolean,
+    onCopyToken: () -> Unit,
+    onP2pChange: (Boolean) -> Unit,
+    onWritesChange: (Boolean) -> Unit,
+    onIndexChange: (Boolean) -> Unit,
+    onTempShare: () -> Unit,
+) {
+    TabColumn {
+        TabTitle(
+            title = "设置",
+            subtitle = "访问权限、传输方式与排障",
+            modifier = Modifier.padding(bottom = 2.dp),
+        )
         AccessSection(writesEnabled, indexEnabled, tempShareActive, onWritesChange, onIndexChange, onTempShare)
-        AdvancedSection(model, token, auditText, onCopyToken)
         TransportSection(model, p2pEnabled, onP2pChange)
+        AdvancedSection(token, auditText, onCopyToken)
         LogSection(logText)
     }
 }
@@ -655,7 +960,7 @@ private fun AccessSection(
 }
 
 @Composable
-private fun PairedDevicesSection(devices: List<PairedDevice>, onRevoke: (String) -> Unit) {
+private fun PairedDevicesCard(devices: List<PairedDevice>, onRevoke: (String) -> Unit) {
     var revokeTarget by remember { mutableStateOf<PairedDevice?>(null) }
     revokeTarget?.let { target ->
         AlertDialog(
@@ -685,21 +990,10 @@ private fun PairedDevicesSection(devices: List<PairedDevice>, onRevoke: (String)
         )
     }
 
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 2.dp, top = 20.dp, end = 2.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    PbCard(
+        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+        contentPadding = PaddingValues(12.dp),
     ) {
-        PbSectionTitle(text = "已配对电脑", modifier = Modifier.weight(1f))
-        PbPill(
-            text = "${devices.size} 台",
-            background = if (devices.isEmpty()) Pb.StopBg else Pb.TealSoft,
-            textColor = if (devices.isEmpty()) Pb.StopText else Pb.Teal,
-            fontSize = 11.sp,
-            paddingH = 10.dp,
-            paddingV = 4.dp,
-        )
-    }
-    PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
         if (devices.isEmpty()) {
             Text(
                 text = "还没有配对电脑\n电脑上的 Agent 调用 phonebridge_pair 时，这里会弹出确认框，点「允许」即可，无需复制令牌",
@@ -754,7 +1048,7 @@ private fun formatPairedDate(ms: Long): String {
 }
 
 @Composable
-private fun AdvancedSection(model: HomeModel, token: String, auditText: String, onCopyToken: () -> Unit) {
+private fun AdvancedSection(token: String, auditText: String, onCopyToken: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier.fillMaxWidth().padding(start = 2.dp, top = 20.dp, end = 2.dp, bottom = 8.dp),
@@ -777,26 +1071,8 @@ private fun AdvancedSection(model: HomeModel, token: String, auditText: String, 
             lineHeight = 18.sp,
         )
         if (expanded) {
-            Text(
-                text = "电脑端地址（自动发现失败时用于 PHONEBRIDGE_URL）",
-                modifier = Modifier.padding(top = 14.dp),
-                color = Pb.Muted,
-                fontSize = 12.sp,
-            )
-            PbCodeSurface(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                SelectionContainer {
-                    Text(
-                        text = model.endpointsText,
-                        modifier = Modifier.padding(14.dp),
-                        color = if (model.endpointsActive) Pb.CodeText else Pb.CodeFaint,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                    )
-                }
-            }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -842,44 +1118,6 @@ private fun AdvancedSection(model: HomeModel, token: String, auditText: String, 
                         lineHeight = 17.sp,
                     )
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SharedRootsSection(
-    roots: List<SharedRootSpec>,
-    onManageRoots: () -> Unit,
-    onRemoveRoot: (SharedRootSpec) -> Unit,
-    onToggleWritable: (SharedRootSpec) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 2.dp, top = 20.dp, end = 2.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PbSectionTitle(text = "共享目录", modifier = Modifier.weight(1f))
-        PbPill(
-            text = "＋ 添加目录",
-            background = Pb.TealSoft,
-            textColor = Pb.Teal,
-            onClickLabel = "管理共享目录",
-            onClick = onManageRoots,
-        )
-    }
-    PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(12.dp)) {
-        if (roots.isEmpty()) {
-            Text(
-                text = "还没有共享目录\n点右上角「＋ 添加目录」选择一个或多个文件夹",
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 18.dp),
-                color = Pb.Muted,
-                fontSize = 13.sp,
-                lineHeight = 20.sp,
-                textAlign = TextAlign.Center,
-            )
-        } else {
-            roots.forEach { spec ->
-                SharedRootRow(spec = spec, onRemove = { onRemoveRoot(spec) }, onToggleWritable = { onToggleWritable(spec) })
             }
         }
     }
@@ -971,24 +1209,36 @@ private fun TransportSection(model: HomeModel, p2pEnabled: Boolean, onP2pChange:
 
 @Composable
 private fun LogSection(logText: String) {
-    PbSectionTitle(
-        text = "运行日志",
-        modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 8.dp),
-    )
-    PbCard(
-        modifier = Modifier
-            .fillMaxWidth()
-            .defaultMinSize(minHeight = 120.dp),
-        contentPadding = PaddingValues(14.dp),
+    var expanded by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(start = 2.dp, top = 20.dp, end = 2.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        SelectionContainer {
-            Text(
-                text = logText.ifEmpty { "（暂无日志）" },
-                color = Pb.Body,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                lineHeight = 17.sp,
-            )
+        PbSectionTitle(text = "运行日志", modifier = Modifier.weight(1f))
+        PbPill(
+            text = if (expanded) "收起" else "展开",
+            background = Pb.StopBg,
+            textColor = Pb.StopText,
+            onClickLabel = if (expanded) "收起运行日志" else "展开运行日志",
+            onClick = { expanded = !expanded },
+        )
+    }
+    if (expanded) {
+        PbCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 120.dp),
+            contentPadding = PaddingValues(14.dp),
+        ) {
+            SelectionContainer {
+                Text(
+                    text = logText.ifEmpty { "（暂无日志）" },
+                    color = Pb.Body,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    lineHeight = 17.sp,
+                )
+            }
         }
     }
 }
