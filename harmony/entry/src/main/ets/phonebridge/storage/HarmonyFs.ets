@@ -1,6 +1,7 @@
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { FsNode, RootFs } from '../protocol/Types';
+import { ProtocolError } from '../protocol/ProtocolError';
 
 const MIME_TABLE: Map<string, string> = new Map<string, string>([
   ['jpg', 'image/jpeg'], ['jpeg', 'image/jpeg'], ['png', 'image/png'], ['gif', 'image/gif'],
@@ -165,6 +166,127 @@ export class HarmonyRootFs implements RootFs {
       fs.closeSync(file);
     }
     return dst.slice(0, total);
+  }
+
+  // ---------------------------------------------------------------------
+  // M3 writes (used for the app-private shared folder & inbox only)
+  // ---------------------------------------------------------------------
+
+  private pathFor(relative: string[]): string {
+    let p = this.rootPath;
+    for (const seg of relative) {
+      if (seg.length === 0 || seg === '.' || seg === '..' || seg.indexOf('\\') >= 0 || seg.indexOf('/') >= 0) {
+        throw new ProtocolError(400, 'invalid_path', 'illegal path segment: ' + seg);
+      }
+      p = joinPath(p, seg);
+    }
+    return p;
+  }
+
+  private makeNode(path: string, name: string, st: fs.Stat): FsNode {
+    const isDir = st.isDirectory();
+    return new FsNode(path, name, isDir, isDir ? 0 : st.size, Math.round(st.mtime * 1000),
+      isDir ? 'inode/directory' : guessMime(name));
+  }
+
+  private exists(path: string): boolean {
+    try {
+      return fs.accessSync(path);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  writeFile(relative: string[], data: Uint8Array, overwrite: boolean): FsNode {
+    if (relative.length === 0) {
+      throw new ProtocolError(400, 'bad_request', 'cannot write to a shared root');
+    }
+    const parentRel = relative.slice(0, relative.length - 1);
+    const parent = this.resolve(parentRel);
+    if (parent === null) {
+      throw new ProtocolError(404, 'not_found', 'parent directory not found: /' + relative.join('/'));
+    }
+    if (!parent.isDir) {
+      throw new ProtocolError(400, 'not_a_directory', 'parent is not a directory: /' + relative.join('/'));
+    }
+    const name = relative[relative.length - 1];
+    const target = this.pathFor(relative);
+    if (this.exists(target)) {
+      const st = fs.lstatSync(target);
+      if (st.isDirectory()) {
+        throw new ProtocolError(400, 'not_a_file', 'target is a directory: /' + relative.join('/'));
+      }
+      if (!overwrite) {
+        throw new ProtocolError(409, 'already_exists', 'file already exists: /' + relative.join('/'));
+      }
+    }
+    const file = fs.openSync(target, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+    try {
+      if (data.length > 0) {
+        const ab = new ArrayBuffer(data.length);
+        new Uint8Array(ab).set(data);
+        fs.writeSync(file.fd, ab);
+      }
+    } finally {
+      fs.closeSync(file);
+    }
+    return this.makeNode(target, name, fs.statSync(target));
+  }
+
+  mkdir(relative: string[], parents: boolean): FsNode {
+    if (relative.length === 0) {
+      throw new ProtocolError(400, 'bad_request', 'cannot create a shared root');
+    }
+    const target = this.pathFor(relative);
+    if (this.exists(target)) {
+      throw new ProtocolError(409, 'already_exists', 'already exists: /' + relative.join('/'));
+    }
+    if (!parents) {
+      const parentPath = this.pathFor(relative.slice(0, relative.length - 1));
+      if (!this.exists(parentPath) || !fs.lstatSync(parentPath).isDirectory()) {
+        throw new ProtocolError(404, 'not_found', 'parent directory not found: /' + relative.join('/'));
+      }
+    }
+    fs.mkdirSync(target, parents);
+    return this.makeNode(target, relative[relative.length - 1], fs.statSync(target));
+  }
+
+  move(from: string[], to: string[], overwrite: boolean): FsNode {
+    if (from.length === 0 || to.length === 0) {
+      throw new ProtocolError(400, 'bad_request', 'relative paths required');
+    }
+    const src = this.resolve(from);
+    if (src === null) {
+      throw new ProtocolError(404, 'not_found', 'path not found: /' + from.join('/'));
+    }
+    const srcPath = this.pathFor(from);
+    const destPath = this.pathFor(to);
+    const destParent = this.resolve(to.slice(0, to.length - 1));
+    if (destParent === null) {
+      throw new ProtocolError(404, 'not_found', 'destination parent not found: /' + to.join('/'));
+    }
+    if (!destParent.isDir) {
+      throw new ProtocolError(400, 'not_a_directory', 'destination parent is not a directory');
+    }
+    if (this.exists(destPath)) {
+      if (!overwrite) {
+        throw new ProtocolError(409, 'already_exists', 'destination already exists: /' + to.join('/'));
+      }
+      if (srcPath === destPath) {
+        throw new ProtocolError(400, 'bad_request', 'source and destination are the same');
+      }
+      if (src.isDir && destPath.startsWith(srcPath + '/')) {
+        throw new ProtocolError(400, 'bad_request', 'cannot move a directory into itself');
+      }
+      const destSt = fs.lstatSync(destPath);
+      if (destSt.isDirectory()) {
+        fs.rmdirSync(destPath);
+      } else {
+        fs.unlinkSync(destPath);
+      }
+    }
+    fs.renameSync(srcPath, destPath);
+    return this.makeNode(destPath, to[to.length - 1], fs.statSync(destPath));
   }
 }
 

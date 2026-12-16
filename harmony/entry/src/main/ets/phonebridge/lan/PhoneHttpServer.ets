@@ -3,7 +3,9 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { HttpRequest, parseRequestHead } from '../protocol/HttpParse';
 import {
   HttpResponse,
+  PairingHandler,
   ProtocolRouter,
+  RouterOptions,
   StreamSpec,
   jsonErrorResponse
 } from '../protocol/ProtocolRouter';
@@ -12,6 +14,7 @@ import { decodeUtf8, encodeUtf8 } from '../protocol/Utf8';
 import { ServedRoot } from '../protocol/Types';
 
 const MAX_HEAD_BYTES: number = 16384;
+const MAX_REQUEST_BODY_BYTES: number = 67174400;
 const STREAM_CHUNK: number = 65536;
 
 export type LogFn = (message: string) => void;
@@ -21,22 +24,30 @@ function reasonPhrase(status: number): string {
   switch (status) {
     case 200:
       return 'OK';
+    case 202:
+      return 'Accepted';
     case 206:
       return 'Partial Content';
     case 400:
       return 'Bad Request';
     case 401:
       return 'Unauthorized';
+    case 403:
+      return 'Forbidden';
     case 404:
       return 'Not Found';
     case 405:
       return 'Method Not Allowed';
+    case 409:
+      return 'Conflict';
     case 413:
       return 'Payload Too Large';
     case 415:
       return 'Unsupported Media Type';
     case 416:
       return 'Range Not Satisfiable';
+    case 429:
+      return 'Too Many Requests';
     case 500:
       return 'Internal Server Error';
     default:
@@ -91,8 +102,11 @@ export class PhoneHttpServer {
 
   /** @throws Error 端口绑定失败（致命：服务无法提供） */
   async start(port: number, roots: ServedRoot[], token: string, deviceId: string,
-    deviceName: string, onState?: HttpStateFn): Promise<number> {
-    this.router = new ProtocolRouter(roots, token, deviceId, deviceName, 'harmony');
+    deviceName: string, pairing?: PairingHandler | null, deviceTokenValidator?: ((token: string) => boolean) | null,
+    options?: RouterOptions, onState?: HttpStateFn): Promise<number> {
+    this.router = new ProtocolRouter(roots, token, deviceId, deviceName, 'harmony',
+      pairing === undefined ? null : pairing, deviceTokenValidator === undefined ? null : deviceTokenValidator,
+      options);
     this.boundPort = port;
     this.onState = onState ?? null;
     try {
@@ -178,6 +192,10 @@ export class PhoneHttpServer {
     let received = 0;
     let handled = false;
     let chain: Promise<void> = Promise.resolve();
+    let head: HttpRequest | null = null;
+    let headEndPos = 0;
+    let contentLength = 0;
+    let remoteIp = '';
 
     conn.on('error', (err: BusinessError) => {
       // 客户端提前断开属正常现象
@@ -190,35 +208,57 @@ export class PhoneHttpServer {
       const chunk = new Uint8Array(info.message).slice();
       chunks.push(chunk);
       received += chunk.length;
+      if (remoteIp.length === 0 && info.remoteInfo !== undefined && info.remoteInfo !== null) {
+        remoteIp = info.remoteInfo.address ?? '';
+      }
       const merged = concatChunks(chunks, received);
-      const headEnd = findHeaderEnd(merged, received);
-      if (headEnd < 0) {
-        if (received > MAX_HEAD_BYTES) {
-          handled = true;
-          chain = chain.then(() => this.sendError(conn, 400, 'bad_request', 'header line too long'));
+      if (head === null) {
+        const headEnd = findHeaderEnd(merged, received);
+        if (headEnd < 0) {
+          if (received > MAX_HEAD_BYTES) {
+            handled = true;
+            chain = chain.then(() => this.sendError(conn, 400, 'bad_request', 'header line too long'));
+          }
+          return;
         }
+        try {
+          head = parseRequestHead(decodeUtf8(merged, 0, headEnd));
+        } catch (e) {
+          handled = true;
+          if (e instanceof ProtocolError) {
+            chain = chain.then(() => this.sendError(conn, e.status, e.code, e.message));
+          } else {
+            chain = chain.then(() => this.sendError(conn, 400, 'bad_request', 'malformed request'));
+          }
+          return;
+        }
+        head.remoteIp = remoteIp;
+        const clRaw = head.headers.get('content-length') ?? '';
+        if (clRaw.length > 0) {
+          const n = Number(clRaw);
+          if (!isFinite(n) || n < 0 || n > MAX_REQUEST_BODY_BYTES) {
+            handled = true;
+            chain = chain.then(() => this.sendError(conn, 413, 'too_large', 'request body exceeds limit'));
+            return;
+          }
+          contentLength = n;
+        }
+        headEndPos = headEnd + 4;
+      }
+      if (received < headEndPos + contentLength) {
         return;
       }
       handled = true;
-      chain = chain.then(() => this.process(conn, merged, headEnd)).catch((e: Error) => {
+      const req = head;
+      req.body = merged.slice(headEndPos, headEndPos + contentLength);
+      chain = chain.then(() => this.process(conn, req)).catch((e: Error) => {
         this.log('连接处理异常：' + e.message);
         return this.closeQuietly(conn);
       });
     });
   }
 
-  private async process(conn: socket.TCPSocketConnection, bytes: Uint8Array, headEnd: number): Promise<void> {
-    let req: HttpRequest;
-    try {
-      req = parseRequestHead(decodeUtf8(bytes, 0, headEnd));
-    } catch (e) {
-      if (e instanceof ProtocolError) {
-        await this.sendError(conn, e.status, e.code, e.message);
-        return;
-      }
-      await this.sendError(conn, 400, 'bad_request', 'malformed request');
-      return;
-    }
+  private async process(conn: socket.TCPSocketConnection, req: HttpRequest): Promise<void> {
     const router = this.router;
     if (router === null) {
       await this.closeQuietly(conn);

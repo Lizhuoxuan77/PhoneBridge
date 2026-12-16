@@ -6,12 +6,17 @@ export class HttpRequest {
   path: string;
   query: Map<string, string>;
   headers: Map<string, string>;
+  body: Uint8Array;
+  remoteIp: string;
 
-  constructor(method: string, path: string, query: Map<string, string>, headers: Map<string, string>) {
+  constructor(method: string, path: string, query: Map<string, string>, headers: Map<string, string>,
+    body: Uint8Array = new Uint8Array(0), remoteIp: string = '') {
     this.method = method;
     this.path = path;
     this.query = query;
     this.headers = headers;
+    this.body = body;
+    this.remoteIp = remoteIp;
   }
 }
 

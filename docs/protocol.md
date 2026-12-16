@@ -1,33 +1,40 @@
-# PhoneBridge 协议 v0.1（P0）
+# PhoneBridge 协议 v0.3
 
-状态：P0 实现约定。手机端是服务端，电脑端 `phonebridge-mcp` 主动连接。
-P0 只支持**同一局域网 + HTTP + Bearer 令牌**，只读文件。TLS / 配对 / 写操作见文末「保留与演进」。
+状态：P0 + M1 + M2 + M3（弹窗配对 / 最近 / 缩略图 / 过滤 / 索引 / 文本编码与行范围 / 批量 zip / 收件箱 / 临时共享 / 审计 / 写入与回收站）。手机端是服务端，电脑端 `phonebridge-mcp` 主动连接。
+传输仍是同一局域网 + HTTP + Bearer 凭据（全局令牌或配对得到的设备令牌）；TLS / 证书固定见文末「保留与演进」。
 
 ## 1. 角色
 
 | 角色 | 位置 | 说明 |
 |---|---|---|
 | Agent 宿主 | 电脑 | MCP Client，经 stdio 启动并调用 `phonebridge-mcp` |
-| phonebridge-mcp | 电脑 | MCP Server；持配置、把工具调用翻译成对手机的 HTTP 请求，大文件落盘到本地工作区 |
-| 手机端 LinkService | 手机 | 前台服务里的 HTTP 服务端；暴露被机主授权的根目录 |
+| phonebridge-mcp | 电脑 | MCP Server；持配置/配对凭据、把工具调用翻译成对手机的 HTTP 请求，大文件落盘到本地工作区 |
+| 手机端 LinkService | 手机 | 前台服务里的 HTTP 服务端；暴露被机主授权的根目录，弹窗/通知确认配对与写入，记录审计 |
 
-`phonebridged` 守护进程在 P0 合并进 `phonebridge-mcp` 进程，代码边界留在 `src/link/`；P1 拆分。
+`phonebridged` 守护进程暂合并进 `phonebridge-mcp` 进程，代码边界留在 `src/link/`。
 
-## 2. 传输与认证（P0）
+## 2. 传输与认证
 
 - 基址：`http://<手机局域网 IP>:<port>`，默认端口 `8787`。
-- 所有 `/v1/*` 请求必须带 `Authorization: Bearer <token>`，令牌由手机端生成并在 App 界面显示。缺失或错误返回 `401 unauthorized`。
-- 请求/响应均为 UTF-8 JSON（文件内容接口 `fs/content` 除外，返回原始字节）。连接短连接即可（`Connection: close`），P1 升级为 WSS 长连接。
-- 服务端对不支持的方法返回 `405`。
+- 所有 `/v1/*` 请求必须带 `Authorization: Bearer <token>`，缺失或错误返回 `401 unauthorized`。`/v1/pair/request` 与 `/v1/pair/status` 例外（免鉴权，由配对状态机限流）。
+- 令牌有两种，服务端都接受：
+  - **设备令牌**：配对时由手机按电脑发放（32 字节随机串），手机只存 SHA-256；可单台撤销（手机「已配对电脑」）。手机端由令牌反查电脑名，用于写入确认弹窗与审计。
+  - **旧全局令牌**：App「高级（手动连接）」展示，兼容 mock / 旧版客户端。
+- 请求/响应均为 UTF-8 JSON（文件内容 `fs/content`、`fs/thumbnail`、`fs/zip` 返回原始字节）。连接短连接即可（`Connection: close`）。
+- 请求体上限：JSON 请求 ≤ 16 KiB；`PUT /v1/fs/content` ≤ `limits.maxWriteBytes`（64 MiB）。超限返回 `413 too_large`。
+- 非 GET 请求：
+  - 已实现的写/动作路由按 §6.10–§6.12 处理（成功 = `200` 立即结果，或 `202` + `{status:"pending", approvalId}` 等待手机确认）。
+  - 其它方法/路径返回 `405 method_not_allowed`（除非认证失败先返回 `401`）。
 
 ## 3. 虚拟路径模型
 
 - 绝对路径，`/` 分隔，必须 `GET` 参数里的 `path` 已 URL 解码（查询串用 `encodeURIComponent`）。
 - `/` 代表「根列表」：`list` 返回全部根（每个根是一个 `kind=dir` 条目，`name`/`path` 为 `/<alias>`）。
-- 第一段必须是已授权的根别名（如 `camera`、`downloads`、`docs`），之后是根目录内的相对路径（按显示名逐级匹配）。
-- 机主可同时授权多个目录（Android 端上限 20 个），每个目录是一个独立根：`/` 的 `list` 与 `/v1/info.roots` 返回全部根，`search` 的 `root` 省略或为 `/` 时遍历所有根。Android 端旧版单目录升级后保留别名 `files`；新目录别名由目录名生成（小写 ASCII `[a-z0-9-]`，空则 `dir`，冲突追加 `-2`、`-3`…），实际别名以 `/v1/info` 为准。
+- 第一段必须是已授权的根别名（如 `camera`、`downloads`、`docs`、`files`、`inbox`），之后是根目录内的相对路径（按显示名逐级匹配）。
+- 机主可同时授权多个目录（Android 端上限 20 个），每个目录是一个独立根；`/v1/info.roots` 返回全部根。`inbox` 是应用私有收件箱根（始终存在，默认只读）；`inbox` 之上允许的写入仅限 §6.12 的清空收件箱。
+- 保留目录 `.phonebridge-trash`：每个可写根内的隐藏回收站（`<root>/.phonebridge-trash/<tsMillis>/...`）。**任何读路径**（list/stat/search/recent/tree/read_text/content/thumbnail/zip/写入目标）遇到该段都按不存在处理（读 404，写 400 `invalid_path`）；列表/搜索/索引自动隐藏它。
 - 任何段不得为空、不得是 `.` / `..`，不得含 `\`、NUL。违规返回 `400 invalid_path`；不存在返回 `404 not_found`。
-- 机主只通过 SAF（Android）或启动参数（mock）授权根，**范围外一律不可达**，不存在任意文件系统浏览接口。
+- 机主只通过 SAF（Android）、应用沙箱（HarmonyOS/mock）或启动参数授权根，**范围外一律不可达**，不存在任意文件系统浏览接口。
 
 ## 4. 条目对象（Entry）
 
@@ -57,68 +64,88 @@ P0 只支持**同一局域网 + HTTP + Bearer 令牌**，只读文件。TLS / �
 
 | HTTP | code | 含义 |
 |---|---|---|
-| 400 | `bad_request` | 参数缺失/格式错（如 limit 非法） |
-| 400 | `invalid_path` | 路径含 `..`、空段等非法形式 |
+| 400 | `bad_request` | 参数缺失/格式错（如 limit 非法、lines 语法错、编码不支持） |
+| 400 | `invalid_path` | 路径含 `..`、空段、保留目录等非法形式 |
 | 400 | `not_a_directory` / `not_a_file` | 类型不符 |
-| 401 | `unauthorized` | 令牌缺失或错误 |
+| 400 | `cross_root` | move 的源与目标不在同一个根 |
+| 400 | `cannot_delete_root` | 试图删除/移动共享根本身 |
+| 401 | `unauthorized` | 令牌缺失或错误（或设备已被撤销） |
+| 403 | `write_disabled` | 手机端未开启「允许电脑写入」 |
+| 403 | `not_writable` | 该根未开启写入（只读根，或 inbox） |
 | 404 | `not_found` | 路径/路由不存在 |
 | 405 | `method_not_allowed` | 方法不支持 |
-| 413 | `too_large` | 超出该接口大小上限（例如文本文件 > 1 MiB） |
-| 415 | `not_text` | 内容含 NUL 字节，非文本，应改用 `fs/content` |
+| 409 | `already_exists` | 目标已存在（写入/创建/移动且未传 overwrite） |
+| 409 | `not_empty` | 目录非空且未传 recursive |
+| 413 | `too_large` | 超出接口大小上限（文本 >1 MiB、请求体 >64 MiB、zip 过大） |
+| 415 | `not_text` | 内容含 NUL 字节，非文本（指定 UTF-16 编码时除外） |
+| 415 | `not_image` | 缩略图目标不是图片或无法解码 |
 | 416 | `range_not_satisfiable` | Range 越界 |
-| 400 | `read_only` | 写操作在 P0 被禁用 |
+| 429 | `pairing_busy` | 手机端待确认配对请求已达上限（3 个） |
 | 500 | `internal` | 服务端内部错误 |
 
 ## 6. 接口
 
 ### 6.1 `GET /v1/info`
 
+查询参数：`details=1`（可选，布尔）时每根附带 `entryCount`、`totalBytes`、`truncated`（手机端限时/限量遍历，可能截断）。
+
 ```json
 {
-  "protoVersion": "0.1",
+  "protoVersion": "0.3",
   "deviceId": "a1b2c3d4e5f6",
   "deviceName": "Mock Phone",
   "platform": "mock",
+  "capabilities": {
+    "pairing": "ecdh-p256-sas-v1",
+    "recent": true,
+    "thumbnail": true,
+    "searchFilters": true,
+    "index": true,
+    "zip": true,
+    "inbox": true,
+    "audit": true,
+    "writes": true,
+    "textEncodings": ["utf-8", "gbk", "utf-16le", "utf-16be"]
+  },
   "roots": [
-    { "alias": "camera", "name": "Camera", "path": "/camera" },
-    { "alias": "downloads", "name": "Downloads", "path": "/downloads" },
-    { "alias": "docs", "name": "Documents", "path": "/docs" }
+    { "alias": "camera", "name": "Camera", "path": "/camera", "status": "ok", "writable": false },
+    { "alias": "inbox", "name": "收件箱", "path": "/inbox", "status": "ok", "writable": false }
   ],
   "limits": {
     "maxTextReadBytes": 262144,
     "maxTextFileBytes": 1048576,
     "maxListLimit": 1000,
-    "maxSearchLimit": 500
+    "maxSearchLimit": 500,
+    "maxRecentLimit": 200,
+    "maxWriteBytes": 67108864,
+    "maxZipFiles": 20,
+    "maxZipBytes": 268435456
   },
-  "timeMs": 1765780000000
+  "timeMs": 1765780000000,
+  "sessionExpiresAtMs": 1765783600000
 }
 ```
 
-`platform`：`mock` | `android`。`roots[].name` 为人类可读名，`path` 恒为 `/<alias>`。
+- `platform`：`mock` | `android` | `harmony`。
+- `roots[].status`：`ok` | `missing` | `denied`（授权失效的根不再被静默吞掉）。
+- `roots[].writable`：该根是否接受写入（还需服务端开启「允许电脑写入」）。inbox 恒为 `false`。
+- `capabilities.writes=true` 表示支持 §6.10 写入端点，但不代表当前已启用（以 403 `write_disabled` 为准）；`capabilities.index` 反映搜索索引是否开启。
+- `sessionExpiresAtMs`：仅在临时共享（1 小时后自动停）启用时出现，Unix 毫秒。
 
 ### 6.2 `GET /v1/fs/list`
 
 查询参数：`path`（必填）、`offset`（默认 0）、`limit`（默认 200，最大 1000）。
-
-排序：目录在前，其余按名称不区分大小写升序。
+排序：目录在前，其余按名称不区分大小写升序。隐藏 `.phonebridge-trash`。
 
 ```json
-{
-  "path": "/camera/DCIM/Camera",
-  "entries": [ /* Entry[] */ ],
-  "nextOffset": 200
-}
+{ "path": "/camera/DCIM/Camera", "entries": [ /* Entry[] */ ], "nextOffset": 200 }
 ```
-
-`nextOffset` 为 `null` 表示没有更多；否则为下一页应传的 `offset`。
 
 ### 6.3 `GET /v1/fs/stat`
 
-查询参数：`path`（必填，可为 `/` 或 `/camera`）。返回单个 Entry。
+查询参数：`path`（必填，可为 `/` 或 `/camera`）。返回单个 Entry；保留目录/回收站路径返回 404。
 
 ### 6.4 `GET /v1/fs/search`
-
-查询参数：
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
@@ -126,159 +153,230 @@ P0 只支持**同一局域网 + HTTP + Bearer 令牌**，只读文件。TLS / �
 | `root` | `/` | 起始虚拟路径，必须存在且为目录 |
 | `kind` | `any` | `any` \| `file` \| `dir` |
 | `limit` | `50` | 1..500，命中数上限 |
+| `ext` | 无 | 逗号分隔扩展名（`jpg,mp4,pdf`）或类别（`image,video,audio,doc`）；设置后只匹配文件 |
+| `since` / `until` | 无 | 修改时间范围（Unix 毫秒，闭区间；需要 `mtimeMs`） |
+| `minSize` / `maxSize` | 无 | 文件字节数范围（只匹配文件） |
+| `sort` | 无 | `name`（升序）\| `mtime`（降序）\| `size`（降序）；省略保持遍历/索引顺序 |
 
 ```json
-{ "matches": [ /* Entry[] */ ], "truncated": false, "visited": 128 }
+{ "matches": [ /* Entry[] */ ], "truncated": false, "visited": 128, "total": 3, "source": "index" }
 ```
 
-服务端保证有限：最多访问 20000 个节点、3000 ms 超时，超限时 `truncated: true` 并返回已找到的结果。
+- 手机端开启搜索索引（`capabilities.index=true`）且索引就绪时使用索引（`source:"index"`，结果完整、受索引构建上限约束）；否则退回限时遍历（`source:"walk"`，最多访问 20000 节点 / 3000 ms / 2000 候选，超限 `truncated:true`）。
+- `total` 为截断前匹配数；`truncated` 为 `true` 表示还有更多或数据被截断。
 
 ### 6.5 `GET /v1/fs/read_text`
 
-查询参数：`path`（必填）、`offset`（字节偏移，默认 0）、`limit`（字节数，默认 65536，最大 262144）。
+查询参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `path` | 必填 | 文件虚拟路径 |
+| `offset` | 0 | 字节偏移（未指定 `lines` 时生效） |
+| `limit` | 65536 | 字节数（最大 262144） |
+| `encoding` | `auto` | `auto` \| `utf-8` \| `gbk` \| `utf-16` \| `utf-16le` \| `utf-16be`；`auto` 按 BOM 判断，无 BOM 按 UTF-8；`utf-16` 无 BOM 按 LE |
+| `lines` | 无 | 行范围：`10-20`、`10-`（到末尾）或 `7`（单行），**1 起始、闭区间** |
 
 - 文件总大小 > 1 MiB → `413 too_large`。
-- 读取区间含 NUL 字节 → `415 not_text`。
-- 其余按 UTF-8 解码，非法序列替换为 U+FFFD。
+- 字节模式：读取区间含 NUL 字节 → `415 not_text`（除非 `encoding` 为 UTF-16 系列或 auto 识别到 UTF-16 BOM）。
+- 行模式：整文件按编码解码后按 `\r\n`/`\n`/`\r` 分行（末尾换行不产生额外空行），返回所请求行，单次最多 262144 字符（超出截断并 `truncated:true`）。
 
 ```json
 {
-  "path": "/docs/todo.md",
+  "path": "/docs/lines.txt",
   "encoding": "utf-8",
   "offset": 0,
-  "bytesRead": 42,
+  "bytesRead": 20,
   "totalSize": 42,
   "truncated": false,
-  "text": "..."
+  "text": "line two\nline three",
+  "lineStart": 2,
+  "lineEnd": 3,
+  "totalLines": 5
 }
 ```
 
+- `lineStart`/`lineEnd`/`totalLines` 仅在 `lines` 模式出现；`encoding` 为实际使用的编码。
+
 ### 6.6 `GET /v1/fs/content`
 
-原始字节下载，支持 `Range: bytes=start-end` / `bytes=start-`。
+原始字节下载，支持 `Range: bytes=start-end` / `bytes=start-`（单区间）。
+200 / 206 / 416 同 v0.2（`Accept-Ranges: bytes`、`Content-Range`）。目录 → `400 not_a_file`。
 
-- 200：`Content-Length: total`、`Accept-Ranges: bytes`、`Content-Type: application/octet-stream`（或更具体类型）。
-- 206：`Content-Range: bytes start-end/total`、`Content-Length: end-start+1`。
-- 416：`Content-Range: bytes */total`，错误码 `range_not_satisfiable`。
-- 仅支持单区间；无法解析或多区间时按 200 全量返回。
-- 目录 → `400 not_a_file`。
+### 6.7 `GET /v1/fs/recent`
 
-## 7. 设备自动发现（UDP 广播，v0.1 已实现）
+查询参数：`root`（默认全部根）、`kind`（默认 `file`）、`ext`（同 search）、`since`（Unix 毫秒）、`limit`（默认 50，最大 200）。
+按 `mtimeMs` 倒序，结果结构同 search（含 `source`）。手机端索引就绪时走索引，否则限时遍历。
 
-PC 端在未配置 `PHONEBRIDGE_URL` 时自动找手机，适用同一 LAN 与手机热点两种 P0 场景。
+### 6.8 `GET /v1/fs/thumbnail`
 
-- 端口：UDP `8788`（可用 `PHONEBRIDGE_DISCOVERY_PORT` 覆盖，主要用于测试）。
-- 探测：PC 向 `255.255.255.255:8788`、本机各 IPv4 网卡的定向广播地址以及 `127.0.0.1:8788` 发送 UTF-8 文本 `PHONEBRIDGE_DISCOVER 1`。
-- 应答：手机向探测包的源地址/源端口回单播 JSON：
+查询参数：`path`（必填）、`maxEdge`（默认 1024，64..2048）。
+成功返回 200，`Content-Type: image/jpeg`（mock 手机不转码；手机端把长边缩到 `maxEdge` 并把 JPEG 压到约 ≤300 KB）。非图片/无法解码 → `415 not_image`；目录 → `400 not_a_file`。
+> HarmonyOS 端当前未实现该端点（返回 `404 not_found`），电脑端提示改用 `phonebridge_fetch`。
+
+### 6.9 弹窗配对（免复制令牌）
+
+电脑端无需预置令牌：`phonebridge_status` 返回 `pairing_required` 后调用 MCP 工具 `phonebridge_pair`。密码学：**P-256 ECDH → HKDF-SHA256 → 6 位 SAS 核对码 + AES-256-GCM 密封设备令牌**（`ecdh-p256-sas-v1`）。可选：`phonebridge_pair {openPage:true}` 在本机 `127.0.0.1` 启动配对页面显示核对码与实时状态（或由 Agent 复述核对码）。
+
+#### 6.9.1 `POST /v1/pair/request`（免鉴权）
+
+请求体：`{v:1, clientId, clientName, clientPlatform, pubKey(base64 SPKI DER)}`
+响应：`{v:1, pairId, phoneDeviceId, phoneName, phonePlatform, pubKey, expiresInSec:60}`
+- 同一 `clientId` 在 pending 期间幂等返回同一 `pairId`；待确认上限 3 条，超出 `429 pairing_busy`；60 秒过期。
+- 手机端弹窗/通知展示电脑名与核对码 `sas = HKDF-SHA256(shared, salt=UTF8(pairId), info="phonebridge-sas", 4) mod 1,000,000` 补零 6 位（显示 `xxx xxx`）。
+
+#### 6.9.2 `GET /v1/pair/status`（免鉴权）
+
+参数：`pairId`（必填）、`wait`（0..25000 ms）。HarmonyOS 端不阻塞，立即返回当前状态（电脑端节流轮询）。
+
+| 状态 | 响应 |
+|---|---|
+| `pending` | `{"status":"pending"}` |
+| `approved` | `{"status":"approved","sealed":"<base64>","phone":{"deviceId","name","platform"}}` |
+| `denied` / `expired` | `{"status":"denied"}` / `{"status":"expired"}` |
+| 不存在/已清理 | `404 not_found`（电脑端视作 `expired`） |
+
+`sealed = base64(nonce[12] || ciphertext || tag[16])`；密钥 `HKDF(shared, salt=pairId, info="phonebridge-token", 32)`，AES-256-GCM，AAD=`UTF8(pairId)`，明文为设备令牌。
+电脑端解密后写入 `~/.phonebridge/config.json` 的 `credentials[]`（含 `url`，支持多台手机）；手机只存令牌哈希，可单台撤销。
+
+### 6.10 搜索索引（M2）
+
+- `GET /v1/index/status`（鉴权）：
+  ```json
+  {
+    "enabled": true, "ready": true, "building": false,
+    "entries": 128, "truncated": false, "updatedAtMs": 1765780000000, "source": "index",
+    "roots": [ { "alias": "camera", "entries": 12, "truncated": false, "updatedAtMs": 1765780000000 } ]
+  }
+  ```
+  手机端索引是每根轻量条目快照（path/name/kind/size/mtimeMs/mime），服务运行时限速构建/刷新（超过 60 秒或写入后失效重建，受 20000 节点 / 3000 ms 上限约束，超限 `truncated:true`），可在 App 关闭（关闭后 `enabled:false`、search/recent 退回 `walk`）。
+- `POST /v1/index/rebuild`（鉴权，空 body 或 `{}`）：立即重建；返回状态对象并附 `"ok": true|false`（索引关闭时 `ok:false` 且不构建）。
+
+### 6.11 批量打包 `POST /v1/fs/zip`（M2）
+
+请求体 JSON：`{ "paths": ["/camera/a.jpg", "/docs/b.txt"] }`（1..20 个**文件**虚拟路径）。
+成功：`200`，`Content-Type: application/zip`，body 为 zip 字节（store 或 deflate 均可；电脑端解包支持两者）。
+- 条目名：`<alias>/<根内相对路径>`（无前导 `/`），UTF-8 文件名；重名追加 `~2`。
+- 任一目标不存在 → `404 not_found`；目录 → `400 not_a_file`；总大小超过上限 → `413 too_large`。
+- 手机端在内存中组装（上限 `limits.maxZipBytes`，HarmonyOS/mock 为 store 无压缩；Android 用 `ZipOutputStream` 流式压缩）。
+
+### 6.12 收件箱（M2）
+
+`/inbox` 是始终存在的根（应用私有目录，收件箱内容可由系统分享面板「分享到 PhoneBridge」写入，或由 App 已实现入口导入）。MCP `phonebridge_inbox` 通过普通 `fs/*` 端点列/取 `/inbox` 下文件；清空通过：
+
+`POST /v1/inbox/clear`（鉴权，body `{}` 或空）→ 走 §6.13 审批流程；批准后把 `/inbox` 顶层条目移入 `/inbox/.phonebridge-trash/<ts>/`。结果：`{ "removed": n, "trashedTo": "/inbox/.phonebridge-trash/<ts>" | null }`。
+
+### 6.13 写入与审批（M3）
+
+**默认关闭**。手机端必须开启「允许电脑写入」，且目标根 `writable=true`（Android 需单独为目录开启写入并授予读写 SAF 权限；HarmonyOS 共享文件夹随总开关可写；mock 用 `--writes on --writable`）。
+
+所有写端点先做完整校验（方法、权限、路径、冲突），通过后**入队等待机主在手机弹窗/高优先级通知点「允许」**，立即返回：
 
 ```json
-{ "phonebridge": 1, "deviceId": "android-c4564091dfcc", "deviceName": "LMR-AL00", "platform": "android", "port": 8787 }
+HTTP/1.1 202 Accepted
+{ "status": "pending", "approvalId": "…", "action": "write.put", "path": "/docs/a.txt", "bytes": 1234, "expiresInSec": 60 }
 ```
 
-- PC 以应答包源地址 + `port` 得到 `http://<ip>:<port>`，之后照常带 Bearer 令牌访问；发现不改变认证，**令牌仍需配置一次**（P1 扫码配对后才省掉）。
-- phonebridge-mcp 缓存发现结果 60 秒；请求报 `unreachable` 时清缓存，下次调用重新发现。
-- 手机端 UDP 8788 绑定失败不影响 HTTP 服务，只记日志（可改回手动填 `PHONEBRIDGE_URL`）。
-- 限制：广播只能穿过同一二层网段；跨网段或被客户端隔离的 Wi-Fi 发现不到，需要手动地址或手机热点。
+（若手机端策略直接执行，也可返回 200 + 结果对象；电脑端两种都接受。）
+
+#### 6.13.1 端点
+
+| 端点 | 请求 | 说明 |
+|---|---|---|
+| `PUT /v1/fs/content?path=&overwrite=1` | 原始字节 body（≤ `limits.maxWriteBytes`） | 创建/覆盖文件（原子替换）；已存在且未 `overwrite` → `409 already_exists`；目标是目录 → `400 not_a_file`；父目录必须存在 |
+| `POST /v1/fs/mkdir` | `{path, parents?: true}` | 创建目录；`parents=false` 且父目录不存在 → `404 not_found`；已存在 → `409 already_exists` |
+| `POST /v1/fs/move` | `{from, to, overwrite?: false}` | 同根移动/重命名；跨根 → `400 cross_root`；目标是共享根 → `400 bad_request`；目录移入自身 → `400 bad_request`；目标存在且未 overwrite → `409 already_exists` |
+| `POST /v1/fs/delete` | `{path, recursive?: false}` | 移入回收站；根路径 → `400 cannot_delete_root`；非空目录且未 recursive → `409 not_empty`；结果 `{path, trashedTo}` |
+| `POST /v1/inbox/clear` | `{}` 或空 | 清空 `/inbox`（见 §6.12）；结果 `{removed, trashedTo}` |
+
+常见失败：未开启写入或未配置审批 → `403 write_disabled`；根不可写 → `403 not_writable`；路径含 `.phonebridge-trash` → `400 invalid_path`。
+
+#### 6.13.2 审批状态 `GET /v1/fs/approval`（鉴权）
+
+参数：`approvalId`（必填）、`wait`（0..25000 ms，长轮询；HarmonyOS 端立即返回当前状态）。
+
+| 状态 | 响应 |
+|---|---|
+| `pending` | `{"status":"pending","action":"write.put"}` |
+| `approved` | `{"status":"approved","action":"…","result":{…}}`（`result` 为对应端点的结果对象，如 Entry + `sha256`/`overwritten`） |
+| `failed` | `{"status":"failed","action":"…","error":{"code":"already_exists","message":"…"}}`（批准后执行失败，如并发冲突） |
+| `denied` / `expired` | `{"status":"denied","action":"…"}` / `{"status":"expired","action":"…"}` |
+| 不存在/已清理 | `404 not_found` |
+
+- 待确认操作 60 秒 TTL；服务停止时待确认操作按 `denied` 处理，PC 轮询仍能读到终态。
+- 手机端**前台**用确认弹窗（拒绝 / 允许，点击外部不关闭），**后台**用高优先级通知（正文含电脑名与操作摘要，带允许/拒绝动作按钮）。
+- 写入结果对象：
+  - put/mkdir/move：Entry 字段 + `sha256`、`overwritten`（put）
+  - delete：`{ "path": "/docs/a.txt", "trashedTo": "/docs/.phonebridge-trash/1765780000000/a.txt" }`
+- 回收站：删除/清空只是移动到同级根下 `.phonebridge-trash/<tsMillis>/…`，可手动恢复；不在任何读接口中出现。
+
+### 6.14 审计日志（M3）
+
+`GET /v1/audit?limit=50&since=&action=`（鉴权）：
+- `limit` 1..500（默认 50）；`since` Unix 毫秒；`action` 前缀过滤（如 `write`、`write.put`、`pair`）。
+- 响应：`{ "entries": [ { "atMs", "action", "clientId", "clientName", "path"?, "targetPath"?, "ok", "detail"? } ], "total": n }`，按时间倒序，`total` 为过滤后总数。
+- 事件：`pair.approve` / `pair.deny` / `pair.revoke` / `pair.revoke_all`；`write.put` / `write.mkdir` / `write.move` / `write.delete` / `inbox.clear`（成功 `ok:true`）；对应的 `.denied` / `.expired`（`ok:false`）；批准后失败记录为原 action + `ok:false` + `detail`。
+- 手机端内存环形缓冲保留最近 500 条；**永不记录令牌**。Android/HarmonyOS 的 App 界面也可查看最近事件。
+
+## 7. 设备自动发现（UDP 广播，已实现）
+
+- 端口 UDP `8788`（`PHONEBRIDGE_DISCOVERY_PORT` 可覆盖）。探测包：`PHONEBRIDGE_DISCOVER 1`。
+- 应答 JSON：`{ "phonebridge": 1, "deviceId", "deviceName", "platform", "port": 8787 }`；PC 以源地址 + `port` 访问。
+- 电脑端缓存发现结果 60 秒；`unreachable` 时清缓存。发现不改变认证（仍需配对或手动令牌）。
+- UDP 绑定失败不影响 HTTP 服务。
 
 ### 7.1 BLE 广播发现（可选，与 UDP 并存）
 
-用于 UDP 广播到不了、甚至不在同一网段的场合：BLE 负责“会合”（找到手机），可经 GATT 读取手机的 P2P 连接信息后再加入 Wi-Fi Direct 组；文件数据仍走 Wi-Fi HTTP。
-
-- **手机端（Android）**：服务运行时用 `BluetoothLeAdvertiser` 发 **可连接（connectable）** legacy 广播，不带设备名；需要蓝牙开启并授予「附近设备」权限（Android 12+：`BLUETOOTH_ADVERTISE` + `BLUETOOTH_CONNECT`；Android 11 及以下为安装时 `BLUETOOTH`/`BLUETOOTH_ADMIN`）；不支持多广播的机型跳过并在日志说明；停止服务即停止广播。广播成功时同时启动 `BleGattServer`（见 §7.1.1）。
-- **广播负载**：Manufacturer Specific Data，Company ID `0xFFFF`，14 字节：
-
-| 偏移 | 长度 | 字段 |
-|---|---|---|
-| 0 | 2 | magic `0x50 0x4C`（"PL"） |
-| 2 | 1 | version = 1 |
-| 3 | 1 | flags：bit0 = 含 IPv4；**bit1 = P2P 已就绪（GATT 已写入连接信息）** |
-| 4 | 2 | HTTP 端口，uint16 小端（当前 8787） |
-| 6 | 4 | IPv4，网络字节序（无可用地址时为 0.0.0.0 且 flags bit0=0） |
-| 10 | 4 | idHash = SHA-256(deviceId) 前 4 字节 |
-
-- **PC 端（phonebridge-mcp，未配置 `PHONEBRIDGE_URL` 时）**：先 UDP 发现（约 1.2 s），无应答则调用 BLE 扫描辅助程序 `PHONEBRIDGE_BLE_SCANNER`；默认 Windows 用 `tools/ble-scan.ps1`（Windows PowerShell 5.1 + WinRT `BluetoothLEAdvertisementWatcher`，主动扫描；无可用蓝牙时约 1 s 内以退出码 3 失败）。辅助程序每行输出一个 JSON：
-
-```json
-{"address":"123456789012345","rssi":-60,"port":8787,"ip":"192.168.43.1","idHash":"1a2b3c4d","p2p":true}
-```
-
-  `address` 为蓝牙地址（十进制，也有假测试用 `aa:bb:...`），供 GATT 读取；`p2p` 对应 flags bit1。退出码 0 正常、2 初始化/启动失败、3 watcher 中止（没有可用蓝牙）。任何平台都可自定义该命令，只要遵守同样的输出格式。
-- **选择与后续**：丢弃 `ip` 为空 / `0.0.0.0` 的条目，按 RSSI 从强到弱取第一个：
-  - `p2p=true` 且电脑有 GATT 读取能力 → 读 GATT（§7.1.1）拿手机 P2P 连接信息 → 用其中的 `p2pDeviceName` 加入 Wi-Fi Direct 组 → 用组内地址访问，`phonebridge_status.link.via = ble-p2p`；
-  - 否则直接用广播里的 IPv4 + `port` 访问，`via = ble`（旧行为，只给地址）；
-  - 发现结果缓存 60 s，`unreachable` 时清缓存并释放 P2P。
-- **安全**：BLE 广播明文且可伪造、GATT 读取不鉴权，只当发现与会合线索；P0 的 Bearer 令牌走明文 HTTP，P1 TLS + 配对后根治。
-- **限制**：iOS 不支持后台 BLE 广播；PC 需要蓝牙适配器（本仓库开发机无蓝牙硬件；PC 侧只验证了假扫描器/假 GATT 链路与无蓝牙错误路径）；广播里的 IPv4 是发起广播时的地址，手机切网后需重启服务刷新。
+- 广播 Manufacturer Data（Company `0xFFFF`，14 字节）：`magic "PL" | version=1 | flags(bit0 IPv4, bit1 P2P 就绪) | port | IPv4 | idHash`。
+- PC 端 BLE 扫描（`tools/ble-scan.ps1` / `PHONEBRIDGE_BLE_SCANNER`）输出每行一个 JSON：`{"address","rssi","port","ip","idHash","p2p"}`；只当发现线索，不承载文件与令牌。
 
 #### 7.1.1 GATT 会合（已实现）
 
-手机当 Wi-Fi Direct 组所有者后，PC 通过 BLE GATT 读取“连哪个 P2P 设备”的信息，再交给 Windows Wi-Fi Direct 加入组（WPS 完成鉴权，**不交换密码**）：
-
-- **Service UUID**：`6e2f8a10-7b3c-4d5e-9f01-50484f4e454c`
-- **Characteristic UUID**：`6e2f8a11-7b3c-4d5e-9f01-50484f4e454c`（只读，READ）
-- **值**：UTF-8 JSON，例如
-
-```json
-{"v":1,"ready":true,"goIp":"192.168.49.1","port":8787,"ssid":"DIRECT-...","p2pDeviceName":"PhoneBridge","deviceName":"LMR-AL00"}
-```
-
-  - `ready=false`（P2P 未开启或尚在创建）时只有 `v/ready/port/deviceName`，没有 `goIp`；
-  - `p2pDeviceName` 取自 P2P 组所有者设备名，用于电脑在 Wi-Fi Direct 扫描结果里匹配目标设备（也可退回 `PHONEBRIDGE_P2P_DEVICE` 的名字匹配）；
-  - `goIp` 为组所有者地址；`ssid` 仅作调试/后续扩展，不参与加入；
-  - 广播 flags bit1 仅在 P2P 就绪后置位（`BleAdvertiser.setP2pReady(true)`，约 300 ms 后以新标志重启广播）；停止/失败时复位。
-- **电脑端**：`tools/ble-gatt.ps1`（WinRT `BluetoothLEDevice.FromBluetoothAddressAsync` → `GetGattServicesForUuidAsync` → `GetCharacteristicsForUuidAsync` → `ReadValueAsync`），输出一行：
-
-```json
-{"event":"gatt","ok":true,"address":"123456789012345","info":{...}}
-```
-
-  失败时 stderr 给出 `GATT_*` 原因并退出非零（2 初始化/地址、3 找不到设备、4 服务或特征不存在、5 读取失败、6 值非法）。`PHONEBRIDGE_GATT_HELPER` 可替换该命令（测试用假 helper）。读取超时 8 s。
-- **安全说明**：该特征无需配对即可读，附近任何 BLE 设备都能拿到 `goIp`、`ssid`、`p2pDeviceName`、`deviceName`；因此刻意不放 passphrase，也不放任何 HTTP 令牌。P2P 组本身仅用于传数据，无外网。
+- Service UUID `6e2f8a10-7b3c-4d5e-9f01-50484f4e454c`，Characteristic UUID `6e2f8a11-…`（只读）。
+- 值：`{"v":1,"ready":true,"goIp":"192.168.49.1","port":8787,"ssid":"…","p2pDeviceName":"PhoneBridge","deviceName":"LMR-AL00"}`（`ready=false` 时无 `goIp`）。
+- PC 端 `tools/ble-gatt.ps1` / `PHONEBRIDGE_GATT_HELPER` 读取后交给 P2P 辅助加入组；失败码 `GATT_*`。
 
 ### 7.2 Wi-Fi P2P（Wi-Fi Direct）直连（与 UDP/BLE 并存）
 
-手机与电脑**不在同一 Wi-Fi、也不开热点**时使用：手机做 P2P Group Owner（GO），电脑作为 P2P Client 加入手机创建的组，再在组内网（`192.168.49.0/24`）访问同一个 HTTP 服务。发现顺序：① UDP 广播（同一二层网段，`via=udp`）→ ② BLE 会合：扫描广播 → 读 GATT 连接信息（§7.1.1）→ 用其中的 `p2pDeviceName` 加入 P2P（`via=ble-p2p`）；广播没有 P2P 标志或 P2P 关闭时退回广播 IP 直连（`via=ble`）→ ③ 直连 P2P 兜底：电脑没有蓝牙或没扫到广播时，直接按名字加入（`via=p2p`）。
+- 手机做 P2P Group Owner（`192.168.49.1` 常见），电脑作为 Client 加入同一 HTTP 服务。发现顺序：UDP → BLE 会合/GATT → P2P；`link.via` = `udp` | `ble-p2p` | `ble` | `p2p` | `configured`。
+- 电脑端 `tools/wifidirect.ps1` / `PHONEBRIDGE_P2P_HELPER`：`{"event":"joined","goIp","pcIp","port","deviceName","networkName"}` 后保持进程存活持有连接；断开输出 `{"event":"disconnected"}`。
+- 限制：P2P 组无外网，仅用于手机↔电脑直连；单无线网卡电脑加入组期间可能断开原 Wi-Fi/热点。
 
-- **手机端（Android，`P2pGroupOwner.kt`）**：
-  - 服务启动且勾选「启用 Wi-Fi P2P 直连」时调用 `WifiP2pManager.initialize` + `createGroup` 成为 GO；若已有组（上次残留）则复用。停止服务时 `removeGroup`。
-  - 组所有者地址由 `Net.p2pIPv4()` 从 `p2p*` 网卡读取（标准为 `192.168.49.1`，读不到时回退到该默认值）。HTTP 服务绑定 `0.0.0.0`，无需改端口。
-  - 尽力把 P2P 设备名设为 `PhoneBridge`（`setDeviceName` 非公开 SDK，反射失败则保留系统默认名）。P2P 就绪后 `group.owner.deviceName` 经 GATT 提供给电脑（`p2pDeviceName`），电脑据此匹配目标；GATT 不可用时按 `PHONEBRIDGE_P2P_DEVICE`（默认 `PhoneBridge`）或“唯一附近 P2P 设备”匹配。
-  - 权限：Android 13+ 需 `NEARBY_WIFI_DEVICES`（`neverForLocation`）；Android 12 及以下需 `ACCESS_FINE_LOCATION`（部分 ROM 还要求打开定位开关）。页面新增 P2P 复选框与状态行。
-- **PC 端（Windows，`tools/wifidirect.ps1` + `src/link/p2p.ts`）**：
-  - UDP 无应答且需要走 P2P 时（② GATT 就绪，或 ③ 没有 BLE 广播），启动辅助脚本（PowerShell 5.1 + WinRT `Windows.Devices.WiFiDirect.WiFiDirectDevice`）：`DeviceInformation.FindAllAsync(WiFiDirectDevice.GetDeviceSelector())` 枚举附近 P2P 设备 → 匹配设备名（优先 GATT 的 `p2pDeviceName`，否则 `PHONEBRIDGE_P2P_DEVICE` 含 `PhoneBridge`；没有匹配但只有一个候选时选它）→ `WiFiDirectDevice.FromIdAsync(id)` 加入组 → 等 P2P 网卡拿到 `192.168.49.x` 地址后向 stdout 打印一行并保持进程存活以持有连接：
+mDNS（`_phonebridge._tcp`）规划在后续版本。
 
-```json
-{"event":"joined","goIp":"192.168.49.1","pcIp":"192.168.49.23","port":8787,"deviceName":"PhoneBridge","networkName":""}
-```
+## 8. 保留接口（未实现）
 
-    连接断开时输出 `{"event":"disconnected"}` 并退出 1；`-ParentPid` 对应进程消失时自行退出。脚本另有 `-Action check`（只检查虚拟适配器，不扫描）与 `-Action list`（列出附近 P2P 设备）。
-  - phonebridge-mcp 收到 `joined` 后以 `http://<goIp>:8787` 访问手机；`phonebridge_status.link.via` 为 `ble-p2p`（BLE 会合 + GATT + P2P）或 `p2p`（直连 P2P 兜底）。之后复用同一活动会话，不重复加入；MCP 进程退出或链路 `unreachable` 时 kill 辅助进程释放连接。`PHONEBRIDGE_P2P_HELPER` 可替换辅助命令（测试 / 其他平台）。
-- **限制**：PC 侧目前仅 Windows；需要支持 Wi-Fi Direct 的无线网卡（驱动需创建 `Microsoft Wi-Fi Direct Virtual Adapter`）；电脑若只有一块无线网卡，加入 P2P 组期间可能断开原来的 Wi-Fi/热点（WorkBuddy 还需联网时，电脑应另接网线或用手机 USB 共享网络）；P2P 组不提供外网，只用于电脑↔手机直连；Android 各厂商 ROM 对 `createGroup` 的并发与权限行为仍需真机验证。
-
-mDNS（`_phonebridge._tcp`，TXT：`id`, `name`, `proto=0.1`）—— 规划在 P1 补，作为不依赖广播的补充。
-
-## 8. 保留接口（P0 不实现，返回 `400 read_only` 或 404）
-
-- `PUT /v1/fs/content?path=&overwrite=`、`POST /v1/fs/mkdir`、`POST /v1/fs/move`、`DELETE /v1/fs/content` —— P2，需手机端机主确认。
-- `GET /v1/ws`（升级 WebSocket）—— P1/P2 事件与通知。
-- 配对：`POST /v1/pair/{begin,finish}`（QR 一次性码 + X25519 + 6 位核对码），之后 HTTPS/WSS + 证书固定 —— P1。
-- 传输扩展：LocalOnlyHotspot 兜底、USB（adb）—— 后续；对上层只暴露同一个 `open() -> 已认证会话`。Wi-Fi Direct（手机 GO + Windows 加入）已实现，见 §7.2。
+- `GET /v1/ws`（升级 WebSocket 事件推送）——后续。
+- TLS / 证书固定：当前配对核对码与加密令牌可防被动嗅探者在配对时替换密钥，但文件流量仍为明文 HTTP，仅建议可信局域网使用。
+- 传输扩展：LocalOnlyHotspot 兜底、USB（adb）——后续。
+- HarmonyOS 端 `fs/thumbnail` 与 `fs/content` 的 `Range`（已实现 StreamSpec；缩略图未实现）；HarmonyOS 端扫码/分享接收仅完成协议与入口，待真机验证。
 
 ## 9. MCP 工具（phonebridge-mcp 暴露给 Agent）
 
+所有工具都支持可选 `device` 参数（`deviceId`、手机名子串或 1 起始序号）在已配对的多台手机间选择，默认第一台/当前手机。成功结果 `content[0].text` 为格式化 JSON；失败 `isError:true` 且 `content[0].text` 为 `{"error":{"code","message","hint"?}}`。
+
 | 工具 | 参数 | 行为 |
 |---|---|---|
-| `phonebridge_status` | — | 连通性、设备信息、根列表、工作区路径、链路方式（`link.mode`: `configured` / `discovery`；`link.via`: `configured` / `udp` / `ble-p2p` / `p2p` / `ble`）；不返回令牌 |
-| `phonebridge_list_dir` | `path`, `offset?`, `limit?` | 列出目录 |
-| `phonebridge_stat` | `path` | 单个条目元数据 |
-| `phonebridge_search` | `query`, `root?`, `kind?`, `limit?` | 按名称搜索 |
-| `phonebridge_read_text` | `path`, `offset?`, `limit?` | 小文本直接返回；二进制或超大文件报错并提示用 `phonebridge_fetch` |
-| `phonebridge_fetch` | `path`, `dest?` | 流式下载到工作区；返回 `localPath`, `size`, `sha256`；默认路径 `<workspace>/<deviceId>/<虚拟路径去前导斜杠>` |
+| `phonebridge_pair` | `waitMs?`, `openPage?` | 发起/等待配对；批准后保存设备令牌与手机 URL（多设备）；`openPage` 启动本机配对页面 |
+| `phonebridge_status` | `details?`, `device?` | 连通性、设备、能力、根（含 `writable`/`status`，`details` 含条目数/大小/索引状态）、配对态、`devices` 列表、`sessionExpiresAtMs`、工作区、链路方式；未配对返回 `pairing_required` |
+| `phonebridge_list_dir` | `path`, `offset?`, `limit?`, `device?` | 列出目录 |
+| `phonebridge_stat` | `path`, `device?` | 单个条目元数据 |
+| `phonebridge_search` | `query`, `root?`, `kind?`, `limit?`, `ext?`, `since?`, `until?`, `minSize?`, `maxSize?`, `sort?`, `device?` | 按名称搜索并过滤/排序（返回 `source`/`total`） |
+| `phonebridge_recent` | `root?`, `kind?`, `ext?`, `since?`, `limit?`, `device?` | 按修改时间倒序列文件 |
+| `phonebridge_tree` | `path?`, `depth?`, `limitPerDir?`, `maxDirs?`, `device?` | 递归目录概览（电脑端多次 `list_dir` 组装） |
+| `phonebridge_thumbnail` | `path`, `maxEdge?`, `device?` | 返回 MCP image 内容块（JPEG ≤300 KB）+ 元数据 |
+| `phonebridge_read_text` | `path`, `offset?`, `limit?`, `encoding?`, `lines?`, `device?` | 小文本内联返回，支持 GBK/UTF-16 与行范围；二进制或超大文件报错并提示 `phonebridge_fetch` |
+| `phonebridge_fetch` | `path?` 或 `paths[]`, `dest?`, `ifChanged?`, `device?` | 单文件或批量（≤20）流式下载到工作区；`ifChanged` 默认 true |
+| `phonebridge_fetch_many` | `paths[]`(1..20), `zip?`, `destDir?`, `ifChanged?`, `device?` | 批量下载；`zip:true` 时手机打包 zip 并解包到 `destDir`，返回逐文件 `{name,localPath,size,sha256}`；`zip:false` 时逐项结果 + 失败清单 |
+| `phonebridge_inbox` | `action: list\|fetch\|clear`, `path?`, `limit?`, `device?` | 列/取/清空收件箱；`clear` 需手机确认，返回 `{ok,status,result}`（`denied`/`expired` 表示未改动） |
+| `phonebridge_push` | `localPath`, `path`, `overwrite?`, `device?` | 上传本地文件到手机（≤64 MiB，手机确认后执行）；返回 `{ok,status,result?:{…entry,sha256,overwritten}}` |
+| `phonebridge_mkdir` | `path`, `parents?`, `device?` | 在手机创建目录（需手机确认） |
+| `phonebridge_move` | `from`, `to`, `overwrite?`, `device?` | 同根移动/重命名（需手机确认） |
+| `phonebridge_delete` | `path`, `recursive?`, `device?` | 移入回收站（需手机确认；返回 `trashedTo`） |
+| `phonebridge_audit` | `limit?`, `since?`, `action?`, `device?` | 读取手机审计日志（倒序） |
 
 约定：
-
-- 成功结果：`content[0].text` 为格式化 JSON。
-- 失败结果：`isError: true`，`content[0].text` 为 `{"error":{"code":"...","message":"..."}}`。
-- `dest` 只能是工作区内的相对路径（或工作区内的绝对路径），越界拒绝（`invalid_dest`）。
-- `phonebridge_fetch` 先写 `<target>.part-<rand>`，完成后原子重命名；失败清理临时文件。
-- 令牌永不进入工具输出或日志。
+- `dest`/`destDir` 只能是工作区内的相对路径（或工作区内的绝对路径），越界返回 `invalid_dest`；批量下载不允许 `dest`。
+- `phonebridge_fetch` 先写 `<target>.part-<rand>`，完成后原子重命名；下载记录存于 `<workspace>/.phonebridge-manifest.json`（仅用于 `ifChanged`）。
+- 写工具若被手机拒绝或超时返回**非错误**结果 `{ "ok": false, "status": "denied"|"expired"|"pending", "message": "…" }`（未改动手机）；权限/校验类错误仍为 `isError:true`。
+- 令牌/设备凭据永不进入工具输出、审计或日志。

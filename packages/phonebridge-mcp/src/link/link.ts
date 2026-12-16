@@ -5,9 +5,9 @@ import type { Readable } from "node:stream";
 /**
  * Link layer: everything that talks to the phone.
  *
- * In P0 this is a plain HTTP + bearer-token client and lives in the same
- * process as the MCP server. In P1 it moves behind the `phonebridged` daemon
- * (pairing, TLS, reconnects, P2P transports) without changing the tool layer.
+ * Plain HTTP + bearer-token client that lives in the same process as the MCP
+ * server. All protocol v0.3 endpoints (read, index, zip, audit, writes with
+ * phone-side approval) are exposed as methods here.
  */
 
 export class PhoneBridgeError extends Error {
@@ -26,6 +26,24 @@ export interface PhoneRoot {
   alias: string;
   name: string;
   path: string;
+  status?: "ok" | "missing" | "denied";
+  writable?: boolean;
+  entryCount?: number;
+  totalBytes?: number;
+  truncated?: boolean;
+}
+
+export interface PhoneCapabilities {
+  pairing?: string;
+  recent?: boolean;
+  thumbnail?: boolean;
+  searchFilters?: boolean;
+  index?: boolean;
+  zip?: boolean;
+  inbox?: boolean;
+  audit?: boolean;
+  writes?: boolean;
+  textEncodings?: string[];
 }
 
 export interface PhoneLimits {
@@ -33,6 +51,10 @@ export interface PhoneLimits {
   maxTextFileBytes: number;
   maxListLimit: number;
   maxSearchLimit: number;
+  maxRecentLimit?: number;
+  maxWriteBytes?: number;
+  maxZipFiles?: number;
+  maxZipBytes?: number;
 }
 
 export interface PhoneInfo {
@@ -40,9 +62,11 @@ export interface PhoneInfo {
   deviceId: string;
   deviceName: string;
   platform: string;
+  capabilities?: PhoneCapabilities;
   roots: PhoneRoot[];
   limits: PhoneLimits;
   timeMs: number;
+  sessionExpiresAtMs?: number;
 }
 
 export interface Entry {
@@ -64,6 +88,34 @@ export interface SearchResult {
   matches: Entry[];
   truncated: boolean;
   visited?: number;
+  total?: number;
+  source?: "index" | "walk";
+}
+
+export interface SearchOptions {
+  query: string;
+  root?: string;
+  kind?: SearchKind;
+  limit?: number;
+  ext?: string;
+  since?: number;
+  until?: number;
+  minSize?: number;
+  maxSize?: number;
+  sort?: "name" | "mtime" | "size";
+}
+
+export interface RecentOptions {
+  root?: string;
+  kind?: "any" | "file" | "dir";
+  ext?: string;
+  since?: number;
+  limit?: number;
+}
+
+export interface ThumbnailResult {
+  data: Buffer;
+  mimeType: string;
 }
 
 export interface ReadTextResult {
@@ -74,6 +126,58 @@ export interface ReadTextResult {
   totalSize: number;
   truncated: boolean;
   text: string;
+  lineStart?: number;
+  lineEnd?: number;
+  totalLines?: number;
+}
+
+export interface ReadTextOptions {
+  offset?: number;
+  limit?: number;
+  encoding?: "auto" | "utf-8" | "gbk" | "utf-16" | "utf-16le" | "utf-16be";
+  lines?: string;
+}
+
+export interface IndexStatus {
+  enabled: boolean;
+  ready: boolean;
+  building: boolean;
+  entries: number;
+  truncated?: boolean;
+  updatedAtMs: number;
+  source?: string;
+  roots: { alias: string; entries: number; truncated: boolean; updatedAtMs: number }[];
+  ok?: boolean;
+}
+
+export interface ApprovalResult {
+  status: "pending" | "approved" | "denied" | "expired" | "failed";
+  action?: string;
+  approvalId?: string;
+  expiresInSec?: number;
+  result?: Record<string, unknown>;
+  error?: { code: string; message: string };
+}
+
+export interface WriteSubmitResult {
+  httpStatus: number;
+  body: ApprovalResult & Record<string, unknown>;
+}
+
+export interface AuditEntry {
+  atMs: number;
+  action: string;
+  clientId: string;
+  clientName: string;
+  path?: string;
+  targetPath?: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface AuditResult {
+  entries: AuditEntry[];
+  total: number;
 }
 
 export type SearchKind = "any" | "file" | "dir";
@@ -147,8 +251,23 @@ export class PhoneBridgeClient {
     }
   }
 
-  getInfo(): Promise<PhoneInfo> {
-    return this.requestJson<PhoneInfo>("/v1/info");
+  private async postJson<T>(pathname: string, payload: unknown, timeoutMs = 20_000): Promise<T> {
+    const res = await this.fetchOrThrow(this.baseUrl + pathname, {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) throw await this.toError(res);
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new PhoneBridgeError("bad_response", `phone returned invalid JSON for ${pathname}`, res.status);
+    }
+  }
+
+  getInfo(opts: { details?: boolean } = {}): Promise<PhoneInfo> {
+    return this.requestJson<PhoneInfo>("/v1/info", { query: { details: opts.details ? 1 : undefined } });
   }
 
   listDir(path: string, opts: { offset?: number; limit?: number } = {}): Promise<ListResult> {
@@ -159,15 +278,174 @@ export class PhoneBridgeClient {
     return this.requestJson<Entry>("/v1/fs/stat", { query: { path } });
   }
 
-  search(opts: { query: string; root?: string; kind?: SearchKind; limit?: number }): Promise<SearchResult> {
+  search(opts: SearchOptions): Promise<SearchResult> {
     return this.requestJson<SearchResult>("/v1/fs/search", {
-      query: { q: opts.query, root: opts.root, kind: opts.kind, limit: opts.limit },
+      query: {
+        q: opts.query,
+        root: opts.root,
+        kind: opts.kind,
+        limit: opts.limit,
+        ext: opts.ext,
+        since: opts.since,
+        until: opts.until,
+        minSize: opts.minSize,
+        maxSize: opts.maxSize,
+        sort: opts.sort,
+      },
       timeoutMs: 20_000,
     });
   }
 
-  readText(path: string, opts: { offset?: number; limit?: number } = {}): Promise<ReadTextResult> {
-    return this.requestJson<ReadTextResult>("/v1/fs/read_text", { query: { path, offset: opts.offset, limit: opts.limit } });
+  recent(opts: RecentOptions = {}): Promise<SearchResult> {
+    return this.requestJson<SearchResult>("/v1/fs/recent", {
+      query: {
+        root: opts.root,
+        kind: opts.kind,
+        ext: opts.ext,
+        since: opts.since,
+        limit: opts.limit,
+      },
+      timeoutMs: 20_000,
+    });
+  }
+
+  /** Fetch a phone-rendered image thumbnail (JPEG ≤ ~300 KB). */
+  async thumbnail(path: string, opts: { maxEdge?: number } = {}): Promise<ThumbnailResult> {
+    const url = this.buildUrl("/v1/fs/thumbnail", { path, maxEdge: opts.maxEdge });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        redirect: "error",
+        headers: { Authorization: `Bearer ${this.token}` },
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new PhoneBridgeError("unreachable", `cannot reach phone at ${this.baseUrl}: ${reason}`);
+    }
+    if (!res.ok) throw await this.toError(res);
+    const mimeType = (res.headers.get("content-type") ?? "image/jpeg").split(";")[0].trim();
+    if (!mimeType.startsWith("image/")) {
+      throw new PhoneBridgeError("not_image", `phone returned non-image content for ${path}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length === 0) throw new PhoneBridgeError("not_image", `phone returned an empty thumbnail for ${path}`);
+    return { data: buf, mimeType };
+  }
+
+  readText(path: string, opts: ReadTextOptions = {}): Promise<ReadTextResult> {
+    return this.requestJson<ReadTextResult>("/v1/fs/read_text", {
+      query: { path, offset: opts.offset, limit: opts.limit, encoding: opts.encoding, lines: opts.lines },
+      timeoutMs: 20_000,
+    });
+  }
+
+  indexStatus(): Promise<IndexStatus> {
+    return this.requestJson<IndexStatus>("/v1/index/status");
+  }
+
+  indexRebuild(): Promise<IndexStatus> {
+    return this.postJson<IndexStatus>("/v1/index/rebuild", {});
+  }
+
+  /** Ask the phone to pack files (≤ maxZipFiles) into a zip archive. */
+  async zip(paths: string[]): Promise<Buffer> {
+    let res: Response;
+    try {
+      res = await fetch(this.baseUrl + "/v1/fs/zip", {
+        method: "POST",
+        redirect: "error",
+        headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify({ paths }),
+        signal: AbortSignal.timeout(120_000),
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new PhoneBridgeError("unreachable", `cannot reach phone at ${this.baseUrl}: ${reason}`);
+    }
+    if (!res.ok) throw await this.toError(res);
+    return Buffer.from(await res.arrayBuffer());
+  }
+
+  audit(opts: { limit?: number; since?: number; action?: string } = {}): Promise<AuditResult> {
+    return this.requestJson<AuditResult>("/v1/audit", {
+      query: { limit: opts.limit, since: opts.since, action: opts.action },
+    });
+  }
+
+  // --- M3 writes: every call returns 202 pending approval or 200 immediate ---
+
+  private async submitWrite(url: string, init: RequestInit): Promise<WriteSubmitResult> {
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        ...init,
+        redirect: "error",
+        headers: { Authorization: `Bearer ${this.token}`, ...(init.headers ?? {}) },
+        signal: AbortSignal.timeout(120_000),
+      });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      throw new PhoneBridgeError("unreachable", `cannot reach phone at ${this.baseUrl}: ${reason}`);
+    }
+    if (!res.ok) throw await this.toError(res);
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await res.json()) as Record<string, unknown>;
+    } catch {
+      throw new PhoneBridgeError("bad_response", `phone returned invalid JSON (HTTP ${res.status})`);
+    }
+    return { httpStatus: res.status, body: body as WriteSubmitResult["body"] };
+  }
+
+  putContent(path: string, data: Buffer, opts: { overwrite?: boolean } = {}): Promise<WriteSubmitResult> {
+    const url = this.buildUrl("/v1/fs/content", { path, overwrite: opts.overwrite ? 1 : undefined });
+    return this.submitWrite(url, {
+      method: "PUT",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(data),
+    });
+  }
+
+  mkdir(path: string, opts: { parents?: boolean } = {}): Promise<WriteSubmitResult> {
+    return this.postWrite("/v1/fs/mkdir", { path, parents: opts.parents ?? true });
+  }
+
+  move(from: string, to: string, opts: { overwrite?: boolean } = {}): Promise<WriteSubmitResult> {
+    return this.postWrite("/v1/fs/move", { from, to, overwrite: opts.overwrite ?? false });
+  }
+
+  delete(path: string, opts: { recursive?: boolean } = {}): Promise<WriteSubmitResult> {
+    return this.postWrite("/v1/fs/delete", { path, recursive: opts.recursive ?? false });
+  }
+
+  inboxClear(): Promise<WriteSubmitResult> {
+    return this.postWrite("/v1/inbox/clear", {});
+  }
+
+  private async postWrite(pathname: string, payload: unknown): Promise<WriteSubmitResult> {
+    const res = await this.fetchOrThrow(this.baseUrl + pathname, {
+      method: "POST",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!res.ok) throw await this.toError(res);
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await res.json()) as Record<string, unknown>;
+    } catch {
+      throw new PhoneBridgeError("bad_response", `phone returned invalid JSON for ${pathname}`);
+    }
+    return { httpStatus: res.status, body: body as WriteSubmitResult["body"] };
+  }
+
+  approval(approvalId: string, waitMs: number): Promise<ApprovalResult> {
+    const wait = Math.max(0, Math.min(25_000, Math.floor(waitMs)));
+    return this.requestJson<ApprovalResult>("/v1/fs/approval", {
+      query: { approvalId, wait: wait > 0 ? wait : undefined },
+      timeoutMs: wait + 8_000,
+    });
   }
 
   /**

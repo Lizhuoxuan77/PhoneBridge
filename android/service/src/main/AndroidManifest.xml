@@ -7,6 +7,12 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
             android:stopWithTask="false" />
+        <receiver
+            android:name="dev.phonebridge.service.PairingActionReceiver"
+            android:exported="false" />
+        <receiver
+            android:name="dev.phonebridge.service.WriteActionReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

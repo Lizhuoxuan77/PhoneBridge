@@ -36,6 +36,13 @@ export interface RootFs {
   resolve(relative: string[]): FsNode | null;
 
   readRange(node: FsNode, offset: number, maxBytes: number): Uint8Array;
+
+  /** M3 writes: read-only roots throw ProtocolError(400 read_only); router checks root.writable first. */
+  writeFile(relative: string[], data: Uint8Array, overwrite: boolean): FsNode;
+
+  mkdir(relative: string[], parents: boolean): FsNode;
+
+  move(from: string[], to: string[], overwrite: boolean): FsNode;
 }
 
 /** 一个共享目录，对外暴露为虚拟根 /<alias> */
@@ -43,11 +50,13 @@ export class ServedRoot {
   alias: string;
   name: string;
   fs: RootFs;
+  writable: boolean;
 
-  constructor(alias: string, name: string, fs: RootFs) {
+  constructor(alias: string, name: string, fs: RootFs, writable: boolean = false) {
     this.alias = alias;
     this.name = name;
     this.fs = fs;
+    this.writable = writable;
   }
 }
 

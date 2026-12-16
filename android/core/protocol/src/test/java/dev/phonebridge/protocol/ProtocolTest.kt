@@ -118,11 +118,120 @@ class ProtocolTest {
             12345L,
         )
         val s = json.toString()
-        assertTrue(s.contains(""""protoVersion":"0.1""""))
-        assertTrue(s.contains(""""roots":[{"alias":"files","name":"Download","path":"/files"},{"alias":"dcim","name":"DCIM","path":"/dcim"}]"""))
+        assertTrue(s.contains(""""protoVersion":"0.3""""))
+        assertTrue(s.contains(""""capabilities":{"pairing":"ecdh-p256-sas-v1","recent":true,"thumbnail":true,"searchFilters":true,"index":true,"zip":true,"inbox":true,"audit":true,"writes":true,"textEncodings":["utf-8","gbk","utf-16le","utf-16be"]}"""))
+        assertTrue(s.contains(""""roots":[{"alias":"files","name":"Download","path":"/files","status":"ok","writable":false},{"alias":"dcim","name":"DCIM","path":"/dcim","status":"ok","writable":false}]"""))
         assertTrue(s.contains(""""maxTextReadBytes":262144"""))
+        assertTrue(s.contains(""""maxRecentLimit":200"""))
         assertTrue(s.contains(""""timeMs":12345"""))
         assertFalse(s.contains("token"))
+    }
+
+    // ---- Pairing (protocol v0.2) ----
+
+    @Test fun pairingCryptoSharedSecretSasAndSealRoundTrip() {
+        val pc = PairingCrypto.generateKeyPair()
+        val phone = PairingCrypto.generateKeyPair()
+        val sharedPc = PairingCrypto.sharedSecret(pc.private, phone.public)
+        val sharedPhone = PairingCrypto.sharedSecret(phone.private, pc.public)
+        assertArrayEquals(sharedPc, sharedPhone)
+        assertEquals(32, sharedPc.size)
+        val sas = PairingCrypto.sasCode(sharedPc, "abc123")
+        assertEquals(6, sas.length)
+        assertEquals(sas, PairingCrypto.sasCode(sharedPhone, "abc123"))
+        assertTrue(sas.all { it.isDigit() })
+        assertEquals("${sas.substring(0, 3)} ${sas.substring(3)}", PairingCrypto.formatSas(sas))
+
+        val token = PairingCrypto.newDeviceToken()
+        val sealed = PairingCrypto.sealToken(token, sharedPhone, "abc123")
+        assertEquals(token, PairingCrypto.openToken(sealed, sharedPc, "abc123"))
+        // Wrong pairId fails authentication (SAS/context binding).
+        try {
+            PairingCrypto.openToken(sealed, sharedPc, "other")
+            fail("expected decryption failure")
+        } catch (_: Exception) {
+        }
+        assertEquals(64, PairingCrypto.sha256Hex("x").length)
+    }
+
+    @Test fun jsonParserObjectsArraysAndEscapes() {
+        val obj = JsonParser.parseObject("""{"v":1,"name":"a\"b\n\u4e16","ok":true,"n":-2.5,"arr":[1,"x",null]}""")
+        assertEquals(1L, obj["v"])
+        assertEquals("a\"b\n世", obj["name"])
+        assertEquals(true, obj["ok"])
+        assertEquals(-2.5, obj["n"])
+        assertEquals(listOf(1L, "x", null), obj["arr"])
+        assertProtocolError("bad_request", 400) { JsonParser.parseObject("[1]") }
+        assertProtocolError("bad_request", 400) { JsonParser.parseObject("{bad}") }
+    }
+
+    @Test fun pairingServerApproveFlowAndTokenSealing() {
+        var now = 1_000_000L
+        val server = PairingServer("android-test", "Test Phone", "android") { now }
+        val client = PairingCrypto.generateKeyPair()
+        val body = """{"v":1,"clientId":"pc-1","clientName":"DESKTOP","clientPlatform":"windows","pubKey":"${PairingCrypto.encodePublicKey(client.public)}"}"""
+        val request = JsonParser.parseObject(server.handleRequest(body, "192.168.1.9"))
+        val pairId = request["pairId"] as String
+        assertEquals("android-test", request["phoneDeviceId"])
+        assertEquals("Test Phone", request["phoneName"])
+        assertEquals(60L, request["expiresInSec"])
+        val pending = server.pendingSnapshot()
+        assertEquals(1, pending.size)
+        assertEquals("DESKTOP", pending[0].clientName)
+        assertEquals(6, pending[0].sasCode.length)
+
+        // Idempotent for the same clientId while pending
+        val again = JsonParser.parseObject(server.handleRequest(body, "192.168.1.9"))
+        assertEquals(pairId, again["pairId"])
+        assertEquals(1, server.pendingSnapshot().size)
+
+        val statusPending = JsonParser.parseObject(server.handleStatus(pairId, 0))
+        assertEquals("pending", statusPending["status"])
+
+        var storedToken: String? = null
+        server.listener = object : PairingServer.Listener {
+            override fun onPendingChanged(pending: List<PairRequestInfo>) {}
+            override fun onApproved(request: PairRequestInfo, deviceToken: String) {
+                storedToken = deviceToken
+            }
+        }
+        assertTrue(server.approve(pairId))
+        assertTrue(storedToken!!.isNotEmpty())
+        val sharedPc = PairingCrypto.sharedSecret(client.private, PairingCrypto.decodePublicKey(request["pubKey"] as String))
+        assertEquals(storedToken, PairingCrypto.openToken(JsonParser.parseObject(server.handleStatus(pairId, 0))["sealed"] as String, sharedPc, pairId))
+        // Second approve is a no-op
+        assertFalse(server.approve(pairId))
+
+        // Deny flow
+        val pair2 = JsonParser.parseObject(server.handleRequest(body, "192.168.1.9"))["pairId"] as String
+        assertTrue(server.deny(pair2))
+        assertEquals("denied", JsonParser.parseObject(server.handleStatus(pair2, 0))["status"])
+        // Unknown pair id -> 404 not_found
+        assertProtocolError("not_found", 404) { server.handleStatus("missing", 0) }
+        assertProtocolError("bad_request", 400) { server.handleRequest("""{"v":2}""", "ip") }
+        assertProtocolError("bad_request", 400) { server.handleRequest("""{"v":1,"clientId":"c","clientName":"n","pubKey":"bad"}""", "ip") }
+    }
+
+    @Test fun pairingServerExpiresAndLimitsPending() {
+        var now = 5_000_000L
+        val server = PairingServer("android-test", "Test Phone", "android") { now }
+        fun req(id: String): String {
+            val kp = PairingCrypto.generateKeyPair()
+            return """{"v":1,"clientId":"$id","clientName":"PC-$id","pubKey":"${PairingCrypto.encodePublicKey(kp.public)}"}"""
+        }
+        val first = JsonParser.parseObject(server.handleRequest(req("a"), "ip"))["pairId"] as String
+        val second = JsonParser.parseObject(server.handleRequest(req("b"), "ip"))["pairId"] as String
+        server.handleRequest(req("c"), "ip")
+        assertProtocolError("pairing_busy", 429) { server.handleRequest(req("d"), "ip") }
+
+        // Expiry: after 60 s the pending request is expired, freeing capacity.
+        now += PairingCrypto.TTL_MS + 1
+        val third = JsonParser.parseObject(server.handleRequest(req("d"), "ip"))["pairId"] as String
+        assertEquals("expired", JsonParser.parseObject(server.handleStatus(first, 0))["status"])
+        assertEquals("expired", JsonParser.parseObject(server.handleStatus(second, 0))["status"])
+        assertEquals(1, server.pendingSnapshot().size)
+        assertEquals("pending", JsonParser.parseObject(server.handleStatus(third, 0))["status"])
+        assertFalse(server.approve("unknown"))
     }
 
     // ---- Discovery / BLE rendezvous ----

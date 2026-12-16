@@ -1,10 +1,13 @@
 # PhoneBridge 鸿蒙端（HarmonyOS / ArkTS）
 
 把手机文件只读地交给电脑上的 Agent —— HarmonyOS 手机端伴侣 App。
-实现 `docs/protocol.md` v0.1，与 `packages/phonebridge-mcp`（电脑端 MCP 服务器）**直接互通，电脑端无需任何修改**。
+实现 `docs/protocol.md` v0.3（含弹窗配对、搜索索引、`read_text` 编码/行、zip 打包、`/inbox` 收件箱、写入审批与回收站、审计日志、临时共享），与 `packages/phonebridge-mcp`（电脑端 MCP 服务器）**直接互通，电脑端无需任何修改**。
 
-> 与 Android 端（`android/`）是同一份协议的两个实现：同样的 6 个 `/v1` 接口、同样的 Bearer 令牌、
+> 与 Android 端（`android/`）是同一份协议的两个实现：同样的 `/v1` 接口、同样的 Bearer 凭据（全局令牌或配对设备令牌）、
 > 同样的 UDP 发现（8788）与 BLE 广播/GATT 会合报文（字节级兼容）、同样的 Wi-Fi P2P Group Owner 角色。
+> 配对：`PairingKdf`（纯逻辑 HMAC/HKDF/SAS/Base64）+ `PairingCrypto`（cryptoFramework ECC256/AES256-GCM）+ `PairingManager`；
+> 前台应用内弹窗、后台高优先级通知（允许/拒绝动作），首页含「已配对电脑」与「高级（手动连接）」折叠。
+> 尚未实现：`/v1/fs/thumbnail`（返回 404，电脑端会提示改用 `phonebridge_fetch`）、扫码配对（已有电脑本地配对页）。
 
 ## 能访问什么（先看这段）
 
@@ -19,7 +22,8 @@ HarmonyOS 手机上的第三方应用拿不到「任意目录的长期授权」�
 | `/download`（设备支持时自动出现） | 公共下载目录（`Environment.getUserDownloadDir()`，syscap `...File.Environment.FolderObtain`） | 实测 HarmonyOS 6.1.1 模拟器上可用；不支持该 syscap 的手机上不会出现。 |
 | `/documents`（设备支持时自动出现） | 公共文档目录（`Environment.getUserDocumentDir()`） | 同上。 |
 
-- 协议只读：电脑端不能写入、删除、改名；导入与删除只在手机 App 内由机主操作。
+- 读写由机主控制：默认只读；首页打开「允许电脑写入」并逐根允许可写后，电脑写操作仍需手机弹窗/通知审批（60 s 过期）；删除/清空进 `.phonebridge-trash/` 不直接擦除，读路径隐藏。
+- `/inbox`（应用私有收件箱）：系统分享面板「分享到 PhoneBridge」的文件落入此根（只读暴露给电脑），App 高级区/审批可清空（入回收站）。
 - 同名文件重复导入自动改名为 `name-2.ext`。
 - 电脑端实际看到哪些根，以 `/v1/info` 与首页日志「共享目录 N 个：…」为准。
 
@@ -38,14 +42,16 @@ harmony/
 │  │     ├─ protocol/                # 纯逻辑协议内核（不依赖平台 API，可在 Node 单测）
 │  │     │  ├─ ProtocolError.ets  VirtualPath.ets  HttpRange.ets  Dtos.ets
 │  │     │  ├─ Utf8.ets  Sha256.ets  BleRendezvous.ets  DiscoveryProtocol.ets
+│  │     │  ├─ TextCodec.ets         # GBK/UTF-16 解码、行范围
+│  │     │  ├─ FileIndex.ets  StoreZip.ets  AuditLog.ets  # 索引快照 / store zip / 审计环形日志
 │  │     │  ├─ HttpParse.ets         # HTTP/1.1 请求头解析
-│  │     │  └─ ProtocolRouter.ets    # 认证、路由与 6 个端点（list/stat/search/read_text/content Range）
+│  │     │  └─ ProtocolRouter.ets    # 认证、路由与全部 v0.3 端点（读/索引/zip/inbox/写入审批/审计）
 │  │     ├─ model/HomeModel.ets      # 首页展示模型（纯函数）
 │  │     ├─ storage/
 │  │     │  ├─ AppSettings.ets       # preferences：令牌、P2P 开关、设备 ID
 │  │     │  ├─ FileNaming.ets        # 文件名清洗与去重（纯逻辑）
 │  │     │  ├─ SharedFolder.ets      # 沙箱共享文件夹：导入（复制）、列表、删除
-│  │     │  └─ HarmonyFs.ets         # RootFs SPI 的 HarmonyOS 实现（fileIo，按扩展名推断 MIME）
+│  │     │  └─ HarmonyFs.ets         # RootFs SPI 的 HarmonyOS 实现（fileIo，读写/回收站/按扩展名推断 MIME）
 │  │     ├─ lan/
 │  │     │  ├─ PhoneHttpServer.ets   # TCPSocketServer 上的 HTTP/1.1 服务与分块流式输出
 │  │     │  └─ DiscoveryResponder.ets# UDP 8788 发现应答，出错后重建套接字
@@ -55,12 +61,13 @@ harmony/
 │  │     │  ├─ BleRendezvousNode.ets # 广播 + GATT 组合
 │  │     │  └─ P2pGroupOwner.ets     # wifiManager.createGroup 成为 P2P 组所有者
 │  │     └─ service/
-│  │        ├─ LinkController.ets    # 单例：初始化、后台长时任务、常驻通知、文件导入/删除
+│  │        ├─ LinkController.ets    # 单例：初始化、后台长时任务、常驻通知、文件导入/删除、写入审批弹窗/通知、临时共享、收件箱
+│  │        ├─ WriteApprovalManager.ets # 写入审批队列（弹窗/通知允许拒绝，60 s 过期）
 │  │        ├─ LinkOrchestrator.ets  # 传输生命周期状态机 + 共享根组装（唯一发布 LinkStatus 的地方）
 │  │        ├─ LinkStatus.ets  StatusStore.ets  LinkLog.ets  Net.ets
 │  │        └─ ui/Theme.ets
 └─ tests/
-   ├─ protocol.test.ts               # 22 项 Node 单测
+   ├─ protocol.test.ts               # 31 项 Node 单测（配对/过滤/recent/编码/索引/zip/inbox/写入审批/审计）
    └─ run-tests.mjs                  # 复制纯逻辑 .ets → .ts，用 DevEco 自带 tsc 编译后 node --test
 ```
 
@@ -89,7 +96,7 @@ node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
 
 ```bash
 cd harmony
-node tests/run-tests.mjs      # 22 项协议/模型/命名单测，全通过
+node tests/run-tests.mjs      # 31 项协议/模型/配对/编码/索引/写入/审计单测，全通过
 
 # PC MCP ↔ 运行中的手机/模拟器 端到端（先启动 App 服务，并把手机 8787 映射到本机）
 #   hdc fport tcp:18787 tcp:8787
@@ -100,7 +107,7 @@ PHONEBRIDGE_URL=http://127.0.0.1:18787 PHONEBRIDGE_TOKEN=<App 显示的令牌> n
 `tests/protocol.test.ts` 覆盖：虚拟路径与非法段、Range 解析（200/206/416 各形态）、UTF-8 解码替换、
 SHA-256 对照 `node:crypto`、DTO 字段形状、UDP 发现应答、BLE 广播 14 字节与 GATT JSON、HTTP 请求头解析、
 `ProtocolRouter` 的认证/方法限制/列目录排序分页/stat/search/read_text/content Range/401/404/405/413/415/416、
-首页模型四态、文件名清洗与去重。
+首页模型四态、文件名清洗与去重；M2/M3 的 TextCodec（GBK/UTF-16/行范围）、FileIndex、StoreZip、WriteApprovalManager、AuditLog 与路由（索引/zip/inbox/写入审批/回收站/审计）。
 
 `test/e2e-device.mjs` 通过真实 MCP stdio 客户端调用 `phonebridge_status / list_dir / stat / search /
 read_text / fetch` 并核对 sha256 与只读错误。
@@ -161,7 +168,8 @@ read_text / fetch` 并核对 sha256 与只读错误。
 
 ## 限制（诚实清单）
 
-- 同 Android 端 P0：明文 HTTP + Bearer 令牌，仅限同一可信局域网；只读；未做 TLS/配对/写操作/mDNS。
+- 同 Android 端 P0：明文 HTTP + Bearer 令牌，仅限同一可信局域网；写入默认关闭、逐次审批；未做 TLS/mDNS/扫码配对。
+- `/v1/fs/thumbnail` 未实现（返回 404）。
 - 手机上通常只有 `/files` 一个根（沙箱共享文件夹），想共享手机里已有文件需要先「导入」一份副本；
   是否出现 `/download`、`/documents` 取决于设备是否支持 `FolderObtain`。
 - 从多任务界面划掉应用可能触发系统取消长时任务（平台行为），请在后台保留应用；把 PhoneBridge 设为电池「无限制」更稳。

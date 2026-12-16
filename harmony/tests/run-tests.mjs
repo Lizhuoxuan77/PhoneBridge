@@ -26,7 +26,13 @@ const PURE_MODULES = [
   'phonebridge/protocol/DiscoveryProtocol.ets',
   'phonebridge/protocol/BleRendezvous.ets',
   'phonebridge/protocol/HttpParse.ets',
+  'phonebridge/protocol/PairingKdf.ets',
+  'phonebridge/protocol/AuditLog.ets',
+  'phonebridge/protocol/TextCodec.ets',
+  'phonebridge/protocol/StoreZip.ets',
+  'phonebridge/protocol/FileIndex.ets',
   'phonebridge/protocol/ProtocolRouter.ets',
+  'phonebridge/service/WriteApprovalManager.ets',
   'phonebridge/service/LinkStatus.ets',
   'phonebridge/model/HomeModel.ets',
   'phonebridge/storage/FileNaming.ets'
@@ -34,7 +40,9 @@ const PURE_MODULES = [
 
 const TS_CANDIDATES = [
   process.env.PB_TS_MODULE,
+  'C:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript',
   'D:/deveco/DevEco Studio/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript',
+  'C:/Program Files/Huawei/DevEco Studio/tools/hvigor/hvigor/node_modules/typescript',
   'D:/deveco/DevEco Studio/tools/hvigor/hvigor/node_modules/typescript',
   'typescript'
 ].filter(Boolean);

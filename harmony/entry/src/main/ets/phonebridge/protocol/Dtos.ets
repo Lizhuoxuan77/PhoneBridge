@@ -1,6 +1,6 @@
 import { FsNode } from './Types';
 
-/** 协议 v0.1 响应 DTO（docs/protocol.md §6、§5）。字段顺序与文档示例保持一致。 */
+/** 协议 v0.3 响应 DTO（docs/protocol.md §6、§5）。字段顺序与文档示例保持一致。 */
 
 export interface ErrorDetail {
   code: string;
@@ -15,6 +15,11 @@ export interface RootInfoJson {
   alias: string;
   name: string;
   path: string;
+  status: string;
+  writable: boolean;
+  entryCount?: number;
+  totalBytes?: number;
+  truncated?: boolean;
 }
 
 export interface LimitsJson {
@@ -22,6 +27,23 @@ export interface LimitsJson {
   maxTextFileBytes: number;
   maxListLimit: number;
   maxSearchLimit: number;
+  maxRecentLimit: number;
+  maxWriteBytes: number;
+  maxZipFiles: number;
+  maxZipBytes: number;
+}
+
+export interface CapabilitiesJson {
+  pairing: string;
+  recent: boolean;
+  thumbnail: boolean;
+  searchFilters: boolean;
+  index: boolean;
+  zip: boolean;
+  inbox: boolean;
+  audit: boolean;
+  writes: boolean;
+  textEncodings: string[];
 }
 
 export interface InfoJson {
@@ -29,9 +51,11 @@ export interface InfoJson {
   deviceId: string;
   deviceName: string;
   platform: string;
+  capabilities: CapabilitiesJson;
   roots: RootInfoJson[];
   limits: LimitsJson;
   timeMs: number;
+  sessionExpiresAtMs?: number;
 }
 
 export interface EntryJson {
@@ -53,6 +77,8 @@ export interface SearchJson {
   matches: EntryJson[];
   truncated: boolean;
   visited: number;
+  total: number;
+  source: string;
 }
 
 export interface ReadTextJson {
@@ -63,14 +89,18 @@ export interface ReadTextJson {
   totalSize: number;
   truncated: boolean;
   text: string;
+  lineStart?: number;
+  lineEnd?: number;
+  totalLines?: number;
 }
 
 export function errorBody(code: string, message: string): ErrorBody {
   return { error: { code: code, message: message } };
 }
 
-export function rootInfoJson(alias: string, name: string): RootInfoJson {
-  return { alias: alias, name: name, path: '/' + alias };
+export function rootInfoJson(alias: string, name: string, status: string = 'ok',
+  writable: boolean = false): RootInfoJson {
+  return { alias: alias, name: name, path: '/' + alias, status: status, writable: writable };
 }
 
 export function entryJson(path: string, name: string, node: FsNode): EntryJson {
@@ -89,33 +119,69 @@ export function entryJson(path: string, name: string, node: FsNode): EntryJson {
   return e;
 }
 
-export function infoJson(protoVersion: string, deviceId: string, deviceName: string, platform: string,
-  roots: RootInfoJson[], timeMs: number): InfoJson {
+export function capabilitiesJson(indexEnabled: boolean = true): CapabilitiesJson {
   return {
+    pairing: 'ecdh-p256-sas-v1',
+    recent: true,
+    thumbnail: true,
+    searchFilters: true,
+    index: indexEnabled,
+    zip: true,
+    inbox: true,
+    audit: true,
+    writes: true,
+    textEncodings: ['utf-8', 'gbk', 'utf-16le', 'utf-16be']
+  };
+}
+
+export function infoJson(protoVersion: string, deviceId: string, deviceName: string, platform: string,
+  roots: RootInfoJson[], timeMs: number, capabilities?: CapabilitiesJson,
+  sessionExpiresAtMs?: number): InfoJson {
+  const out: InfoJson = {
     protoVersion: protoVersion,
     deviceId: deviceId,
     deviceName: deviceName,
     platform: platform,
+    capabilities: capabilities === undefined ? capabilitiesJson(true) : capabilities,
     roots: roots,
     limits: {
       maxTextReadBytes: 262144,
       maxTextFileBytes: 1048576,
       maxListLimit: 1000,
-      maxSearchLimit: 500
+      maxSearchLimit: 500,
+      maxRecentLimit: 200,
+      maxWriteBytes: 67108864,
+      maxZipFiles: 20,
+      maxZipBytes: 268435456
     },
     timeMs: timeMs
   };
+  if (sessionExpiresAtMs !== undefined && sessionExpiresAtMs > 0) {
+    out.sessionExpiresAtMs = sessionExpiresAtMs;
+  }
+  return out;
 }
 
 export function readTextJson(path: string, offset: number, bytesRead: number, totalSize: number,
-  truncated: boolean, text: string): ReadTextJson {
-  return {
+  truncated: boolean, text: string, encoding: string = 'utf-8', lineStart?: number,
+  lineEnd?: number, totalLines?: number): ReadTextJson {
+  const out: ReadTextJson = {
     path: path,
-    encoding: 'utf-8',
+    encoding: encoding,
     offset: offset,
     bytesRead: bytesRead,
     totalSize: totalSize,
     truncated: truncated,
     text: text
   };
+  if (lineStart !== undefined) {
+    out.lineStart = lineStart;
+  }
+  if (lineEnd !== undefined) {
+    out.lineEnd = lineEnd;
+  }
+  if (totalLines !== undefined) {
+    out.totalLines = totalLines;
+  }
+  return out;
 }

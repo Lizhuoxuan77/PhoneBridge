@@ -18,7 +18,7 @@ object ServedRoots {
                 val fs = SafFs(resolver, Uri.parse(spec.treeUri), spec.docId)
                 val node = fs.queryNode(spec.docId) ?: error("目录不存在或授权已失效")
                 if (!node.isDir) error("不是目录")
-                roots.add(ServedRoot(spec.alias, node.name.ifEmpty { spec.name }, fs))
+                roots.add(ServedRoot(spec.alias, node.name.ifEmpty { spec.name }, fs, spec.writable))
             } catch (e: Exception) {
                 skipped.add(SkippedRoot(spec, e.message ?: e.javaClass.simpleName))
             }

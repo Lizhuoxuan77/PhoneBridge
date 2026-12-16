@@ -1,6 +1,10 @@
 package dev.phonebridge.service
 
 import android.content.Context
+import android.content.Intent
+import android.os.Handler
+import android.os.Looper
+import dev.phonebridge.protocol.LinkClient
 import dev.phonebridge.protocol.Protocol
 import dev.phonebridge.runtime.ComponentState
 import dev.phonebridge.runtime.LinkEvent
@@ -8,10 +12,14 @@ import dev.phonebridge.runtime.LinkStatus
 import dev.phonebridge.runtime.Net
 import dev.phonebridge.runtime.P2pInfo
 import dev.phonebridge.runtime.P2pStatus
+import dev.phonebridge.protocol.fs.ServedRoot
+import dev.phonebridge.storage.LocalFs
 import dev.phonebridge.storage.ServedRoots
+import dev.phonebridge.transport.lan.HttpOptions
 import dev.phonebridge.transport.lan.PhoneHttpServer
 import dev.phonebridge.transport.nearby.BleRendezvousNode
 import dev.phonebridge.transport.nearby.P2pGroupOwner
+import java.io.File
 
 /**
  * State machine that owns every transport's lifecycle and is the single writer of
@@ -20,6 +28,10 @@ import dev.phonebridge.transport.nearby.P2pGroupOwner
  * Failure policy: HTTP server failure is fatal (teardown + release WakeLock + publish error);
  * UDP discovery, BLE/GATT and Wi-Fi P2P failures only degrade their own component.
  * BLE <-> P2P wiring happens here, transports never reference each other.
+ *
+ * M2/M3: always adds the app-private `/inbox` root (files shared into PhoneBridge), wires the
+ * search index / write-approval server / audit log into the HTTP server, and enforces the
+ * optional temporary-share expiry ("临时共享 1 小时").
  */
 class LinkOrchestrator(
     private val context: Context,
@@ -30,6 +42,9 @@ class LinkOrchestrator(
     private val lan: PhoneHttpServer = PhoneHttpServer(log)
     private var ble: BleRendezvousNode? = null
     private var p2p: P2pGroupOwner? = null
+
+    private val main = Handler(Looper.getMainLooper())
+    private var expiryRunnable: Runnable? = null
 
     private var sessionActive = false
     private var running = false
@@ -66,13 +81,39 @@ class LinkOrchestrator(
             failStart("共享目录的访问授权已失效，请重新选择")
             return
         }
-        val roots = opened.roots
+        // Always expose the app-private inbox root (files shared to PhoneBridge from other apps).
+        val inboxDir = File(context.filesDir, "inbox").also { it.mkdirs() }
+        val roots: List<ServedRoot> = opened.roots + ServedRoot("inbox", "收件箱", LocalFs(inboxDir), false)
+        val unavailableRoots = opened.skipped.map { it.spec.alias to it.spec.name }
         val device = DeviceIdentityProvider.read(context.contentResolver)
         val emit: (LinkEvent) -> Unit = { event -> handleEvent(event) }
 
+        val expiryAt = settings.tempShareUntilMs.takeIf { it > System.currentTimeMillis() }
+        val options = HttpOptions(
+            writesEnabled = settings.writesEnabled,
+            indexEnabled = settings.indexEnabled,
+            approval = host.writeApprovals.server,
+            audit = host.audit,
+            clientResolver = { presented ->
+                host.pairing.identifyToken(presented)?.let { LinkClient(it.clientId, it.name) }
+            },
+            sessionExpiresAtMs = expiryAt,
+        )
+
         // 1) Same-LAN HTTP server (+ UDP discovery). Binding failure is fatal.
+        val pairing = host.pairing
         val port = try {
-            lan.start(settings.port, roots, settings.token, device, emit)
+            lan.start(
+                settings.port,
+                roots,
+                settings.token,
+                device,
+                emit,
+                pairing.server,
+                { presented -> pairing.isValidDeviceToken(presented) },
+                unavailableRoots,
+                options,
+            )
         } catch (e: Exception) {
             failStart(e.message ?: e.javaClass.simpleName)
             return
@@ -83,6 +124,10 @@ class LinkOrchestrator(
         rootLabels = roots.map { "/${it.alias} → ${it.name}" }
         val summary = roots.joinToString("，") { "/${it.alias} → ${it.name}" }
         log("服务已启动：端口 $port，共享目录 ${roots.size} 个：$summary")
+        if (expiryAt != null) {
+            log("临时共享模式：将在 ${java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(expiryAt))} 自动停止")
+        }
+        if (settings.writesEnabled) log("允许电脑写入已开启（每次写入/删除仍需在手机上确认）")
 
         // 2) BLE rendezvous (advert + GATT). Non-fatal.
         val bleNode = BleRendezvousNode(context, log)
@@ -105,17 +150,22 @@ class LinkOrchestrator(
             p2pState = P2pStatus.Off
             log("Wi-Fi P2P 已关闭（仅同一 Wi-Fi / 热点可用）")
         }
+        scheduleTempExpiry()
         publish()
     }
 
     /** Idempotent: stops every component, releases the WakeLock and publishes a stopped status. */
     fun stop() {
+        cancelTempExpiry()
         if (!sessionActive) {
             wakeLock.release()
             return
         }
         sessionActive = false
         teardownComponents()
+        host.pairing.onServiceStopped()
+        host.writeApprovals.onServiceStopped()
+        host.appSettings.tempShareUntilMs = 0L
         running = false
         rootLabels = emptyList()
         errorText = null
@@ -125,14 +175,48 @@ class LinkOrchestrator(
     }
 
     private fun failStart(reason: String) {
+        cancelTempExpiry()
         sessionActive = false
         teardownComponents()
+        host.writeApprovals.onServiceStopped()
         running = false
         rootLabels = emptyList()
         errorText = reason
         log("启动失败：$reason")
         wakeLock.release()
         publish()
+    }
+
+    // ---------------------------------------------------------------------
+    // Temporary share (auto-stop at expiry)
+    // ---------------------------------------------------------------------
+
+    private fun scheduleTempExpiry() {
+        cancelTempExpiry()
+        if (!sessionActive) return
+        val until = host.appSettings.tempShareUntilMs
+        if (until <= 0L) return
+        val delay = until - System.currentTimeMillis()
+        if (delay <= 0L) {
+            expireTempShare()
+            return
+        }
+        val r = Runnable { expireTempShare() }
+        expiryRunnable = r
+        main.postDelayed(r, delay)
+    }
+
+    private fun cancelTempExpiry() {
+        expiryRunnable?.let { main.removeCallbacks(it) }
+        expiryRunnable = null
+    }
+
+    private fun expireTempShare() {
+        if (!sessionActive) return
+        host.appSettings.tempShareUntilMs = 0L
+        log("临时共享已到期，自动停止服务")
+        stop()
+        runCatching { context.stopService(Intent(context, LinkService::class.java)) }
     }
 
     private fun teardownComponents() {

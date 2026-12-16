@@ -7,6 +7,10 @@ const STORE_NAME: string = 'phonebridge';
 const KEY_TOKEN: string = 'token';
 const KEY_P2P: string = 'p2p_enabled';
 const KEY_DEVICE_ID: string = 'device_id';
+const KEY_PAIRED_DEVICES: string = 'paired_devices';
+const KEY_WRITES: string = 'writes_enabled';
+const KEY_INDEX: string = 'index_enabled';
+const KEY_TEMP_UNTIL: string = 'temp_share_until';
 
 function randomHex(bytes: number): string {
   const rnd = cryptoFramework.createRandom();
@@ -67,5 +71,45 @@ export class AppSettings {
     this.prefs.putSync(KEY_DEVICE_ID, fresh);
     this.flushQuietly();
     return fresh;
+  }
+
+  /** 允许电脑写入（M3，默认关闭；每次操作仍需手机确认） */
+  writesEnabled(): boolean {
+    return this.prefs.getSync(KEY_WRITES, false) as boolean;
+  }
+
+  setWritesEnabled(enabled: boolean): void {
+    this.prefs.putSync(KEY_WRITES, enabled);
+    this.flushQuietly();
+  }
+
+  /** 搜索索引（M2，默认开启；关闭后 search/recent 退回限时遍历） */
+  indexEnabled(): boolean {
+    return this.prefs.getSync(KEY_INDEX, true) as boolean;
+  }
+
+  setIndexEnabled(enabled: boolean): void {
+    this.prefs.putSync(KEY_INDEX, enabled);
+    this.flushQuietly();
+  }
+
+  /** 临时共享到期时间（毫秒时间戳；0 表示关闭） */
+  tempShareUntilMs(): number {
+    return this.prefs.getSync(KEY_TEMP_UNTIL, 0) as number;
+  }
+
+  setTempShareUntilMs(untilMs: number): void {
+    this.prefs.putSync(KEY_TEMP_UNTIL, untilMs);
+    this.flushQuietly();
+  }
+
+  /** 已配对电脑列表（JSON 字符串，由 PairingManager 读写） */
+  pairedDevicesJson(): string {
+    return this.prefs.getSync(KEY_PAIRED_DEVICES, '[]') as string;
+  }
+
+  setPairedDevicesJson(json: string): void {
+    this.prefs.putSync(KEY_PAIRED_DEVICES, json);
+    this.flushQuietly();
   }
 }

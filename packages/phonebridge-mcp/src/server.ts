@@ -1,17 +1,35 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { PhoneBridgeConfig } from "./config.js";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { ensureClientId, saveCredential, type PhoneBridgeConfig, type StoredCredential, type TokenSource } from "./config.js";
 import { scanBle } from "./link/ble.js";
 import { discoverPhones } from "./link/discovery.js";
 import { readGattInfo, type P2pGattInfo } from "./link/gatt.js";
-import { PhoneBridgeClient, PhoneBridgeError } from "./link/link.js";
+import {
+  PhoneBridgeClient,
+  PhoneBridgeError,
+  type ApprovalResult,
+  type Entry,
+  type SearchResult,
+  type WriteSubmitResult,
+} from "./link/link.js";
+import { decryptSealedToken, pollPairing, requestPairing, type PairingSession, type PairStatusResult } from "./link/pairing.js";
 import { joinP2p, releaseP2p } from "./link/p2p.js";
-import { fetchToWorkspace } from "./workspace.js";
+import { startPairPage, type PairPageHandle } from "./pair-page.js";
+import {
+  extractZipToWorkspace,
+  fetchToWorkspace,
+  resolveLocalSource,
+  resolveWorkspaceDir,
+  safeLocalSegment,
+} from "./workspace.js";
 
 type LinkVia = "configured" | "udp" | "ble-p2p" | "p2p" | "ble";
 
 export const SERVER_NAME = "phonebridge-mcp";
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.3.0";
 
 interface ToolResult {
   [key: string]: unknown;
@@ -19,28 +37,59 @@ interface ToolResult {
   isError?: boolean;
 }
 
+interface ImageToolResult {
+  [key: string]: unknown;
+  content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[];
+  isError?: boolean;
+}
+
 const ok = (payload: unknown): ToolResult => ({
   content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
 });
 
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 function hintFor(code: string): string | undefined {
   switch (code) {
-    case "not_configured":
-      return "Set PHONEBRIDGE_TOKEN in the MCP server config (env), or create ~/.phonebridge/config.json with {\"token\":\"...\"}. PHONEBRIDGE_URL is optional: when omitted, phonebridge-mcp finds the phone automatically on the local network.";
+    case "pairing_required":
+      return "This PC is not paired (or its pairing was revoked on the phone). Call phonebridge_pair: the phone shows an approval dialog with a 6-digit code, the user taps Allow, and the credential is stored automatically. No token copying is needed. A manual PHONEBRIDGE_TOKEN/PHONEBRIDGE_URL setup still works for mock-phone / headless use.";
+    case "pairing_busy":
+      return "The phone already has too many pending pairing requests. Approve or deny them on the phone, then call phonebridge_pair again.";
+    case "sas_mismatch":
+    case "pairing_failed":
+      return "Pairing failed its code/token check. Call phonebridge_pair again and make sure the PC and phone show the same 6-digit code before tapping Allow.";
     case "no_device":
       return "No phone answered discovery. Make sure the PhoneBridge app service is running and the app is allowed to run in the background. On the same Wi-Fi or hotspot UDP broadcast finds it; on different networks the PC reads the phone's BLE advert + GATT connection info (phone: Bluetooth on, Wi-Fi P2P enabled in the app; PC: Bluetooth adapter) and joins its Wi-Fi Direct group, or joins Wi-Fi Direct directly when the PC has no Bluetooth (Windows + Wi-Fi Direct capable adapter). You can also set PHONEBRIDGE_URL explicitly.";
     case "unreachable":
-      return "Check that the PhoneBridge app is running on the phone and the token is current; when discovery picked an address you cannot reach (cross-subnet Wi-Fi, AP isolation), enable Wi-Fi P2P in the app so the PC can join the phone's Wi-Fi Direct group instead. Call phonebridge_status to inspect.";
+      return "Check that the PhoneBridge app is running on the phone and the credential is current; when discovery picked an address you cannot reach (cross-subnet Wi-Fi, AP isolation), enable Wi-Fi P2P in the app so the PC can join the phone's Wi-Fi Direct group instead. Call phonebridge_status to inspect.";
     case "unauthorized":
-      return "The phone rejected the token. Copy the current token from the PhoneBridge app into PHONEBRIDGE_TOKEN (or ~/.phonebridge/config.json).";
+      return "The phone rejected this credential. If this PC was unpaired on the phone, call phonebridge_pair to pair again. If you configured PHONEBRIDGE_TOKEN manually, copy the current token from the app's Advanced section.";
+    case "unknown_device":
+      return "No paired phone matches the device parameter. Call phonebridge_status to list paired phones (use deviceId, name substring or 1-based index).";
     case "not_found":
       return "Path does not exist. Call phonebridge_list_dir on the parent directory, or phonebridge_status to see the shared roots.";
+    case "not_image":
+      return "File is not an image (or the phone could not render a thumbnail). Use phonebridge_fetch to download it and inspect it locally.";
     case "not_text":
     case "too_large":
       return "Content is not returned inline. Use phonebridge_fetch to download it into the workspace and work on the returned localPath with local file tools.";
     case "invalid_path":
     case "invalid_dest":
-      return "Use virtual absolute paths like /files/Download (see phonebridge_status roots). For phonebridge_fetch, dest must stay inside the workspace.";
+      return "Use virtual absolute paths like /camera/DCIM/Camera/IMG_0001.jpg (see phonebridge_status roots). For fetch, dest/destDir must stay inside the workspace.";
+    case "write_disabled":
+      return "Writes are disabled on the phone. Enable 「允许电脑写入」 in the app's 高级 (Advanced) section, then retry. Read-only tools keep working.";
+    case "not_writable":
+      return "This shared root is read-only on the phone. Enable 「允许写入」 for that folder in the app, or copy into a writable root such as /downloads.";
+    case "already_exists":
+      return "The target already exists on the phone. Pass overwrite: true to replace it, or choose another path.";
+    case "not_empty":
+      return "The directory is not empty. Pass recursive: true to move it (with its contents) to the phone's trash.";
+    case "cross_root":
+      return "move only works inside one shared root. Fetch the file and push it to the other root instead.";
+    case "cannot_delete_root":
+      return "A shared root itself cannot be deleted from the PC; remove it in the phone app's 共享目录 section.";
+    case "write_pending":
+      return "The phone has not decided yet. Make sure the PhoneBridge app is open (or notifications allowed) and the user approves the request, then retry the same tool call.";
     default:
       return undefined;
   }
@@ -55,28 +104,100 @@ const fail = (err: unknown): ToolResult => {
   return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], isError: true };
 };
 
+function clientPlatform(): string {
+  if (process.platform === "win32") return "windows";
+  if (process.platform === "darwin") return "macos";
+  return process.platform;
+}
+
+interface WriteOutcome {
+  ok: boolean;
+  status: string;
+  result?: Record<string, unknown>;
+  approvalId?: string;
+  message?: string;
+}
+
 export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
 
-  /** Fixed client when PHONEBRIDGE_URL is configured. */
-  const fixedClient = config.url && config.token ? new PhoneBridgeClient(config.url, config.token) : null;
-  /** Cached client resolved through UDP broadcast or BLE scan (PHONEBRIDGE_URL omitted). */
-  let discovered: { client: PhoneBridgeClient; via: LinkVia; at: number } | null = null;
+  let clientId = config.clientId;
+  const getClientId = (): string => {
+    if (!clientId) clientId = ensureClientId();
+    return clientId;
+  };
 
-  const requireLink = async (): Promise<{ client: PhoneBridgeClient; via: LinkVia }> => {
-    if (fixedClient) return { client: fixedClient, via: "configured" };
-    if (!config.token) {
-      throw new PhoneBridgeError("not_configured", "PHONEBRIDGE_TOKEN is not configured for phonebridge-mcp");
+  /** Paired phones; each entry holds its own device token (never logged/returned) and saved URL. */
+  let credentials: StoredCredential[] = config.credentials.slice();
+
+  interface Target {
+    url: string;
+    via: LinkVia;
+  }
+
+  /** Discovery cache (URL + how it was found). Cleared when a request turns unreachable. */
+  let discovered: { url: string; via: Exclude<LinkVia, "configured">; at: number } | null = null;
+  let pendingPair: { session: PairingSession; via: LinkVia } | null = null;
+  let pairPage: PairPageHandle | null = null;
+  let pairPageState: Record<string, unknown> = {};
+
+  const manualToken = (): string | undefined =>
+    config.tokenSource === "env" || config.tokenSource === "file" ? config.token : undefined;
+
+  const findCredential = (device?: string): StoredCredential | undefined => {
+    if (device === undefined) return credentials[0];
+    if (credentials.length === 0) {
+      throw new PhoneBridgeError("unknown_device", `no paired phone matches '${device}': no phones are paired yet (call phonebridge_pair)`);
     }
+    const raw = device.trim();
+    const exact = credentials.find((c) => c.phoneDeviceId === raw);
+    if (exact) return exact;
+    if (/^\d+$/.test(raw)) {
+      const idx = Number(raw);
+      if (idx >= 1 && idx <= credentials.length) return credentials[idx - 1];
+    }
+    const low = raw.toLowerCase();
+    const byName = credentials.find(
+      (c) => c.phoneDeviceId.toLowerCase().includes(low) || c.phoneName.toLowerCase().includes(low),
+    );
+    if (byName) return byName;
+    const avail = credentials.map((c, i) => `${i + 1}. ${c.phoneName} (${c.phoneDeviceId})`).join("; ");
+    throw new PhoneBridgeError("unknown_device", `no paired phone matches '${device}'. Paired phones: ${avail}`);
+  };
+
+  interface SelectedAuth {
+    token?: string;
+    source: TokenSource;
+    cred?: StoredCredential;
+  }
+
+  const selectAuth = (device?: string): SelectedAuth => {
+    if (device !== undefined) {
+      const cred = findCredential(device) as StoredCredential;
+      return { token: cred.token, source: "credential", cred };
+    }
+    const manual = manualToken();
+    if (manual) return { token: manual, source: config.tokenSource };
+    if (credentials.length > 0) return { token: credentials[0].token, source: "credential", cred: credentials[0] };
+    return { token: undefined, source: "none" };
+  };
+
+  const linkMode = (): string => (config.url ? "configured" : manualToken() || credentials.length > 0 ? "discovery" : "none");
+
+  /** Locate the phone's HTTP base URL without requiring a credential. */
+  const resolveTarget = async (cred?: StoredCredential): Promise<Target> => {
+    if (cred?.url) return { url: cred.url, via: "configured" };
+    if (config.url) return { url: config.url, via: "configured" };
     if (discovered && Date.now() - discovered.at < 60_000) {
-      return { client: discovered.client, via: discovered.via };
+      return { url: discovered.url, via: discovered.via };
     }
     // ① UDP broadcast: same L2 segment (same Wi-Fi / hotspot).
     const udp = await discoverPhones({ port: config.discoveryPort });
     if (udp.length > 0) {
-      const client = new PhoneBridgeClient(udp[0].address, config.token);
-      discovered = { client, via: "udp", at: Date.now() };
-      return { client, via: "udp" };
+      const match = cred ? udp.find((u) => u.deviceId === cred.phoneDeviceId) : undefined;
+      const picked = match ?? udp[0];
+      discovered = { url: picked.address, via: "udp", at: Date.now() };
+      return { url: discovered.url, via: "udp" };
     }
 
     // ② BLE rendezvous: scan advert → read GATT connection info → join the phone's P2P group.
@@ -92,8 +213,6 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
         if (gatt.info) gattInfo = gatt.info;
         else gattError = gatt.error ?? "GATT read failed";
       }
-      // Join P2P when GATT confirms the group is ready; if GATT info is unusable
-      // (helper failed / not available), still try when the advert says P2P is ready.
       const shouldTryP2p = config.p2pEnabled && advert.p2pReady === true && (gattInfo ? gattInfo.ready : true);
       if (shouldTryP2p) {
         const joined = await joinP2p({
@@ -101,10 +220,10 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
           deviceName: gattInfo?.p2pDeviceName?.trim() || config.p2pDevice,
         });
         if (joined.phone) {
-          const client = new PhoneBridgeClient(joined.phone.address, config.token);
-          const via: LinkVia = gattInfo?.ready ? "ble-p2p" : "p2p";
-          discovered = { client, via, at: Date.now() };
-          return { client, via };
+          const url = joined.phone.address;
+          const via: Exclude<LinkVia, "configured"> = gattInfo?.ready ? "ble-p2p" : "p2p";
+          discovered = { url, via, at: Date.now() };
+          return { url, via };
         }
         p2pError = joined.error ?? "join failed";
       } else if (!config.p2pEnabled) {
@@ -115,18 +234,17 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
         p2pError = "not attempted: phone reported P2P not ready";
       }
       // Fallback: use the address carried in the advert directly (no P2P).
-      const client = new PhoneBridgeClient(advert.address, config.token);
-      discovered = { client, via: "ble", at: Date.now() };
-      return { client, via: "ble" };
+      discovered = { url: advert.address, via: "ble", at: Date.now() };
+      return { url: advert.address, via: "ble" };
     }
 
     // ③ No BLE advert (e.g. this PC has no Bluetooth): join Wi-Fi Direct directly by name.
     if (config.p2pEnabled) {
       const joined = await joinP2p({ helper: config.p2pHelper, deviceName: config.p2pDevice });
       if (joined.phone) {
-        const client = new PhoneBridgeClient(joined.phone.address, config.token);
-        discovered = { client, via: "p2p", at: Date.now() };
-        return { client, via: "p2p" };
+        const url = joined.phone.address;
+        discovered = { url, via: "p2p", at: Date.now() };
+        return { url, via: "p2p" };
       }
       p2pError = joined.error ?? "join failed";
     }
@@ -139,63 +257,356 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     );
   };
 
+  const resolvePairTarget = async (): Promise<Target> => {
+    if (config.url) return { url: config.url, via: "configured" };
+    if (credentials.length > 0 && credentials[0].url) return { url: credentials[0].url, via: "configured" };
+    return resolveTarget();
+  };
+
+  const requireLink = async (
+    device?: string,
+  ): Promise<{ client: PhoneBridgeClient; via: LinkVia; url: string; source: TokenSource }> => {
+    const sel = selectAuth(device);
+    if (!sel.token) {
+      throw new PhoneBridgeError("pairing_required", "no paired phone credential for this PC");
+    }
+    const target = await resolveTarget(sel.cred);
+    return { client: new PhoneBridgeClient(target.url, sel.token), via: target.via, url: target.url, source: sel.source };
+  };
+
   /** Resolve the link, run fn, and drop the discovery cache when the phone is gone. */
-  const withLink = async <T>(fn: (link: PhoneBridgeClient) => Promise<T>): Promise<T> => {
+  const withLink = async <T>(fn: (link: PhoneBridgeClient) => Promise<T>, device?: string): Promise<T> => {
+    let source: TokenSource = "none";
     try {
-      const { client } = await requireLink();
-      return await fn(client);
+      const resolved = await requireLink(device);
+      source = resolved.source;
+      return await fn(resolved.client);
     } catch (err) {
-      if (err instanceof PhoneBridgeError && err.code === "unreachable") {
-        discovered = null;
-        releaseP2p();
+      if (err instanceof PhoneBridgeError) {
+        if (err.code === "unreachable") {
+          discovered = null;
+          releaseP2p();
+        }
+        if (err.code === "unauthorized" && source === "credential") {
+          throw new PhoneBridgeError("pairing_required", "the phone revoked this PC's pairing; call phonebridge_pair to pair again", 401);
+        }
       }
       throw err;
     }
   };
 
-  const linkMode = (): string => (config.url ? "configured" : config.token ? "discovery" : "none");
+  /**
+   * Submit one write request and wait for the phone's decision (202 pending →
+   * poll /v1/fs/approval until approved/denied/expired/failed).
+   */
+  const performWrite = async (link: PhoneBridgeClient, submit: () => Promise<WriteSubmitResult>): Promise<WriteOutcome> => {
+    const first = await submit();
+    if (first.httpStatus !== 202) {
+      return { ok: true, status: "approved", result: first.body as unknown as Record<string, unknown> };
+    }
+    const approvalId = typeof first.body.approvalId === "string" ? first.body.approvalId : "";
+    if (!approvalId) throw new PhoneBridgeError("bad_response", "phone returned 202 without an approvalId");
+    const deadline = Date.now() + 66_000;
+    let status: ApprovalResult = { status: "pending", approvalId };
+    for (;;) {
+      const remain = Math.max(0, deadline - Date.now());
+      const pollStarted = Date.now();
+      status = await link.approval(approvalId, Math.min(25_000, remain));
+      if (status.status !== "pending") break;
+      if (Date.now() >= deadline) break;
+      const elapsed = Date.now() - pollStarted;
+      if (elapsed < 250) await sleep(Math.min(250 - elapsed, Math.max(0, deadline - Date.now())));
+    }
+    if (status.status === "approved") {
+      return { ok: true, status: "approved", result: status.result ?? {} };
+    }
+    if (status.status === "failed") {
+      const e = status.error ?? { code: "write_failed", message: "the phone failed to execute the operation" };
+      throw new PhoneBridgeError(e.code, e.message);
+    }
+    if (status.status === "denied") {
+      return { ok: false, status: "denied", message: "手机端拒绝了本次操作（未做任何改动）。" };
+    }
+    if (status.status === "expired") {
+      return { ok: false, status: "expired", message: "手机端未在 60 秒内确认，操作已过期取消（未做任何改动）。" };
+    }
+    return {
+      ok: false,
+      status: "pending",
+      approvalId,
+      message: "手机端尚未确认；请在手机上点「允许」后重新调用（或查看手机弹窗/通知）。",
+    };
+  };
+
+  const devicesSummary = (): Record<string, unknown>[] =>
+    credentials.map((c, i) => ({
+      index: i + 1,
+      id: c.phoneDeviceId,
+      name: c.phoneName,
+      platform: c.phonePlatform ?? "unknown",
+      url: c.url ?? null,
+      pairedAt: c.pairedAt,
+      current: i === 0,
+    }));
+
+  const DEVICE_SCHEMA = z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Paired phone to target: deviceId, name substring or 1-based index (default: the current/first phone)");
+
+  // ---------------------------------------------------------------------------
+  // Pairing tool
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "phonebridge_pair",
+    {
+      title: "Pair this PC with the phone",
+      description:
+        "Pair this computer with the PhoneBridge app so no token has to be copied. The phone shows an approval dialog with a 6-digit code; the user compares it and taps Allow; the device credential is then received encrypted and stored automatically in ~/.phonebridge/config.json (together with the phone's URL so several phones can be used). Call it when phonebridge_status reports pairing_required, or to pair another phone. It waits up to waitMs (default 30000, max 55000) for approval; if still pending it returns status=pending with the code — call it again to keep waiting (the same pending request is reused, no duplicate dialog). Set openPage=true to also serve a local pairing page (http://127.0.0.1:<port>) showing the code and live status.",
+      inputSchema: {
+        waitMs: z
+          .number()
+          .int()
+          .min(0)
+          .max(55_000)
+          .optional()
+          .describe("How long to wait for the user to approve on the phone (ms, default 30000; 0 returns immediately with the code)"),
+        openPage: z
+          .boolean()
+          .optional()
+          .describe("Also start a local PC pairing page (127.0.0.1) with the 6-digit code and live status; opens the browser"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ waitMs, openPage }) => {
+      const totalWait = waitMs ?? 30_000;
+      try {
+        // Already paired? Verify the stored credential before creating a new request.
+        const sel = selectAuth(undefined);
+        if (sel.token) {
+          const target = await resolveTarget(sel.cred);
+          try {
+            const info = await new PhoneBridgeClient(target.url, sel.token).getInfo();
+            return ok({
+              paired: true,
+              already: true,
+              status: "approved",
+              phone: { id: info.deviceId, name: info.deviceName, platform: info.platform },
+              link: { url: target.url, mode: linkMode(), via: target.via },
+            });
+          } catch (err) {
+            if (err instanceof PhoneBridgeError && err.code === "unauthorized" && sel.source === "credential") {
+              // A revoked device credential is replaced by pairing again. Manual
+              // env/config tokens are reported as errors instead of silently pairing.
+              if (sel.cred) credentials = credentials.filter((c) => c !== sel.cred);
+              pendingPair = null;
+            } else {
+              throw err;
+            }
+          }
+        }
+
+        const target = await resolvePairTarget();
+        let session: PairingSession;
+        if (pendingPair && pendingPair.session.baseUrl === target.url && Date.now() < pendingPair.session.expiresAt - 1000) {
+          session = pendingPair.session;
+        } else {
+          session = await requestPairing(target.url, {
+            clientId: getClientId(),
+            clientName: os.hostname() || "PC",
+            clientPlatform: clientPlatform(),
+          });
+          pendingPair = { session, via: target.via };
+          console.error(`[phonebridge-mcp] pairing requested (code ${session.displayCode}); waiting for approval on the phone`);
+        }
+
+        pairPageState = { status: "pending", code: session.displayCode, phoneName: session.phoneName };
+        if (openPage) {
+          pairPage?.close();
+          pairPage = await startPairPage({ getState: () => pairPageState });
+          console.error(`[phonebridge-mcp] pairing page: ${pairPage.url}`);
+        }
+
+        const deadline = Date.now() + totalWait;
+        let status: PairStatusResult = { status: "pending" };
+        for (;;) {
+          const remain = Math.max(0, deadline - Date.now());
+          const pollStarted = Date.now();
+          status = await pollPairing(session, Math.min(25_000, remain));
+          if (status.status !== "pending") break;
+          if (Date.now() >= deadline) break;
+          // Some phones return pending immediately instead of holding the long poll;
+          // throttle retries so we do not spin HTTP requests against the phone.
+          const elapsed = Date.now() - pollStarted;
+          if (elapsed < 250) {
+            await sleep(Math.min(250 - elapsed, Math.max(0, deadline - Date.now())));
+          }
+        }
+
+        if (status.status === "pending") {
+          const expiresInSec = Math.max(1, Math.ceil((session.expiresAt - Date.now()) / 1000));
+          pairPageState = { ...pairPageState, status: "pending", expiresInSec };
+          return ok({
+            paired: false,
+            status: "pending",
+            code: session.displayCode,
+            expiresInSec,
+            phoneHint: session.phoneName,
+            ...(pairPage ? { pageUrl: pairPage.url } : {}),
+            message:
+              "在手机上核对相同的 6 位核对码并点「允许」，然后再次调用 phonebridge_pair 继续等待（复用同一请求，不会重复弹窗）。",
+          });
+        }
+        if (status.status === "denied") {
+          pendingPair = null;
+          pairPageState = { ...pairPageState, status: "denied" };
+          return ok({
+            paired: false,
+            status: "denied",
+            ...(pairPage ? { pageUrl: pairPage.url } : {}),
+            message: "手机端拒绝了配对请求；可再次调用 phonebridge_pair 重试。",
+          });
+        }
+        if (status.status === "expired") {
+          pendingPair = null;
+          pairPageState = { ...pairPageState, status: "expired" };
+          return ok({
+            paired: false,
+            status: "expired",
+            ...(pairPage ? { pageUrl: pairPage.url } : {}),
+            message: "配对请求已过期；请再次调用 phonebridge_pair 重新发起。",
+          });
+        }
+
+        if (!status.sealed) {
+          throw new PhoneBridgeError("pairing_failed", "phone approved but returned no sealed credential");
+        }
+        const token = decryptSealedToken(status.sealed, session.shared, session.pairId);
+        const phone = status.phone ?? {
+          deviceId: session.phoneDeviceId || "unknown",
+          name: session.phoneName,
+          platform: session.phonePlatform,
+        };
+        const cred: StoredCredential = {
+          phoneDeviceId: phone.deviceId,
+          phoneName: phone.name,
+          phonePlatform: phone.platform,
+          token,
+          pairedAt: new Date().toISOString(),
+          url: session.baseUrl,
+        };
+        saveCredential(cred);
+        credentials = [cred, ...credentials.filter((c) => c.phoneDeviceId !== cred.phoneDeviceId)];
+        pendingPair = null;
+        if (target.via !== "configured") {
+          discovered = { url: session.baseUrl, via: target.via, at: Date.now() };
+        }
+        pairPageState = { ...pairPageState, status: "approved" };
+        const info = await new PhoneBridgeClient(session.baseUrl, token).getInfo();
+        console.error(`[phonebridge-mcp] paired with ${info.deviceName} (${phone.platform})`);
+        const approvedPayload = {
+          paired: true,
+          status: "approved",
+          phone: { id: info.deviceId, name: info.deviceName, platform: info.platform },
+          link: { url: session.baseUrl, mode: linkMode(), via: target.via },
+          ...(pairPage ? { pageUrl: pairPage.url } : {}),
+        };
+        return ok(approvedPayload);
+      } catch (err) {
+        return fail(err);
+      } finally {
+        if (pairPage) {
+          const last = pairPageState.status;
+          if (last === "approved" || last === "denied" || last === "expired") {
+            const page = pairPage;
+            setTimeout(() => page.close(), 1500).unref();
+            pairPage = null;
+          }
+        }
+      }
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Status / index
+  // ---------------------------------------------------------------------------
 
   server.registerTool(
     "phonebridge_status",
     {
       title: "Phone link status",
       description:
-        "Check whether the phone is reachable and report device info, the shared roots (virtual paths accepted by the other phonebridge_* tools) and the local workspace directory where phonebridge_fetch saves files. Call this first. When PHONEBRIDGE_URL is not configured the phone is located automatically on the local network.",
+        "Check whether the phone is reachable and report device info, capabilities, the shared roots (virtual paths accepted by the other phonebridge_* tools, with status and writable flag), pairing state, paired phones list and the local workspace directory where phonebridge_fetch saves files. Call this first. When not paired yet it returns connected=false with error.code=pairing_required — call phonebridge_pair next (no token copying needed). Set details=true to also count files/bytes per root and read the phone's search index status. Pass device to inspect a specific paired phone.",
+      inputSchema: {
+        details: z.boolean().optional().describe("Include per-root entryCount/totalBytes and index status (bounded traversal, slower)"),
+        device: DEVICE_SCHEMA,
+      },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async () => {
+    async ({ details, device }) => {
       try {
-        const { client: link, via } = await requireLink();
-        const info = await link.getInfo();
+        const { client: link, via, url, source } = await requireLink(device);
+        const info = await link.getInfo({ details: !!details });
+        let index: Record<string, unknown> | undefined;
+        if (details && info.capabilities?.index) {
+          try {
+            const st = await link.indexStatus();
+            index = { enabled: st.enabled, ready: st.ready, entries: st.entries, updatedAtMs: st.updatedAtMs };
+          } catch {
+            // index status is best-effort
+          }
+        }
         return ok({
           connected: true,
           protoVersion: info.protoVersion,
           device: { id: info.deviceId, name: info.deviceName, platform: info.platform },
-          roots: info.roots.map((r) => ({ path: r.path, name: r.name })),
+          capabilities: info.capabilities ?? null,
+          roots: info.roots.map((r) => ({
+            path: r.path,
+            name: r.name,
+            status: r.status ?? "ok",
+            writable: r.writable === true,
+            ...(r.entryCount !== undefined ? { entryCount: r.entryCount } : {}),
+            ...(r.totalBytes !== undefined ? { totalBytes: r.totalBytes } : {}),
+            ...(r.truncated !== undefined ? { truncated: r.truncated } : {}),
+          })),
           limits: info.limits,
+          ...(info.sessionExpiresAtMs !== undefined ? { sessionExpiresAtMs: info.sessionExpiresAtMs } : {}),
+          ...(index ? { index } : {}),
           workspace: config.workspace,
-          link: { url: link.target, mode: linkMode(), via },
+          paired: source === "credential",
+          devices: devicesSummary(),
+          link: { url, mode: linkMode(), via },
         });
       } catch (err) {
         if (
           err instanceof PhoneBridgeError &&
-          (err.code === "unreachable" || err.code === "no_device" || err.code === "not_configured")
+          (err.code === "unreachable" || err.code === "no_device" || err.code === "pairing_required" || err.code === "unknown_device")
         ) {
           if (err.code === "unreachable") {
             discovered = null;
             releaseP2p();
           }
+          if (err.code === "unknown_device") return fail(err);
           return ok({
             connected: false,
             error: { code: err.code, message: err.message, hint: hintFor(err.code) },
+            paired: credentials.length > 0 && manualToken() === undefined,
             workspace: config.workspace,
-            link: { url: fixedClient?.target ?? null, mode: linkMode(), via: null },
+            devices: devicesSummary(),
+            link: { url: config.url ?? null, mode: linkMode(), via: null },
           });
         }
         return fail(err);
       }
     },
   );
+
+  // ---------------------------------------------------------------------------
+  // Read-only file tools
+  // ---------------------------------------------------------------------------
 
   server.registerTool(
     "phonebridge_list_dir",
@@ -207,12 +618,13 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
         path: z.string().min(1).describe("Virtual absolute path, e.g. '/' or '/files/Download'"),
         offset: z.number().int().min(0).optional().describe("Pagination offset, taken from a previous nextOffset"),
         limit: z.number().int().min(1).max(1000).optional().describe("Max entries to return (default 200)"),
+        device: DEVICE_SCHEMA,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ path, offset, limit }) => {
+    async ({ path: dirPath, offset, limit, device }) => {
       try {
-        return ok(await withLink((l) => l.listDir(path, { offset, limit })));
+        return ok(await withLink((l) => l.listDir(dirPath, { offset, limit }), device));
       } catch (err) {
         return fail(err);
       }
@@ -226,12 +638,13 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
       description: "Get metadata (kind, size, mtime, mime) for one file or directory on the phone, given a virtual absolute path.",
       inputSchema: {
         path: z.string().min(1).describe("Virtual absolute path, e.g. '/', '/files' or '/files/Download/a.pdf'"),
+        device: DEVICE_SCHEMA,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ path }) => {
+    async ({ path: targetPath, device }) => {
       try {
-        return ok(await withLink((l) => l.stat(path)));
+        return ok(await withLink((l) => l.stat(targetPath), device));
       } catch (err) {
         return fail(err);
       }
@@ -243,18 +656,176 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     {
       title: "Search phone files by name",
       description:
-        "Case-insensitive substring search over file and directory names on the phone. Optionally narrow with `root` (virtual directory path) and `kind`. Bounded on the phone side (timeout + visited-node cap); `truncated: true` means results may be incomplete.",
+        "Case-insensitive substring search over file and directory names on the phone. Optionally narrow with `root`, `kind`, `ext` (comma list like 'jpg,mp4' or categories image/video/audio/doc), `since`/`until` (epoch ms), `minSize`/`maxSize` (bytes), and choose `sort` (name | mtime | size; mtime/size are descending). Bounded on the phone side (timeout + visited-node cap, or the phone's search index); `truncated: true` means results may be incomplete. `source` tells whether the phone used its index or a live walk.",
       inputSchema: {
         query: z.string().min(1).describe("Substring of the file or directory name"),
         root: z.string().min(1).optional().describe("Virtual directory to start from (default '/')"),
         kind: z.enum(["any", "file", "dir"]).optional().describe("Restrict to files or directories (default any)"),
         limit: z.number().int().min(1).max(500).optional().describe("Max matches (default 50)"),
+        ext: z.string().min(1).optional().describe("Comma-separated extensions (jpg,mp4,pdf) or categories (image,video,audio,doc)"),
+        since: z.number().int().min(0).optional().describe("Only entries modified at/after this epoch time (ms)"),
+        until: z.number().int().min(0).optional().describe("Only entries modified at/before this epoch time (ms)"),
+        minSize: z.number().int().min(0).optional().describe("Minimum file size in bytes"),
+        maxSize: z.number().int().min(0).optional().describe("Maximum file size in bytes"),
+        sort: z.enum(["name", "mtime", "size"]).optional().describe("Sort order; mtime/size are descending"),
+        device: DEVICE_SCHEMA,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ query, root, kind, limit }) => {
+    async ({ query, root, kind, limit, ext, since, until, minSize, maxSize, sort, device }) => {
       try {
-        return ok(await withLink((l) => l.search({ query, root, kind, limit })));
+        return ok(await withLink((l) => l.search({ query, root, kind, limit, ext, since, until, minSize, maxSize, sort }), device));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_recent",
+    {
+      title: "List recently modified phone files",
+      description:
+        "List files ordered by modification time (newest first). Defaults to files only across all shared roots. Narrow with `root`, `kind`, `ext` (comma list or category image/video/audio/doc), `since` (epoch ms) and `limit` (default 50, max 200). Uses the phone's index when available (`source`); `truncated: true` means results may be incomplete.",
+      inputSchema: {
+        root: z.string().min(1).optional().describe("Virtual directory to start from (default all roots)"),
+        kind: z.enum(["any", "file", "dir"]).optional().describe("Restrict to files or directories (default file)"),
+        ext: z.string().min(1).optional().describe("Comma-separated extensions or categories (image,video,audio,doc)"),
+        since: z.number().int().min(0).optional().describe("Only entries modified at/after this epoch time (ms)"),
+        limit: z.number().int().min(1).max(200).optional().describe("Max entries (default 50)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ root, kind, ext, since, limit, device }) => {
+      try {
+        return ok(await withLink((l) => l.recent({ root, kind, ext, since, limit }), device));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_tree",
+    {
+      title: "Recursive overview of phone directories",
+      description:
+        "Return a compact recursive directory tree (depth default 2, max 4; limitPerDir default 50; maxDirs bounds expanded subdirectories) with per-directory `truncated` flags. Use this instead of calling phonebridge_list_dir repeatedly to understand a folder structure.",
+      inputSchema: {
+        path: z.string().min(1).optional().describe("Virtual directory to start from (default '/')"),
+        depth: z.number().int().min(1).max(4).optional().describe("Levels to expand below path (default 2)"),
+        limitPerDir: z.number().int().min(1).max(200).optional().describe("Max entries listed per directory (default 50)"),
+        maxDirs: z.number().int().min(1).max(200).optional().describe("Max subdirectories expanded in total (default 40)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ path: startPath, depth, limitPerDir, maxDirs, device }) => {
+      const rootPath = startPath ?? "/";
+      const levels = depth ?? 2;
+      const perDir = limitPerDir ?? 50;
+      const dirBudget = maxDirs ?? 40;
+      const budget = { dirsVisited: 0, dirsOmitted: 0 };
+      type TreeEntry = Record<string, unknown>;
+      interface TreeDir extends TreeEntry {
+        path: string;
+        name: string;
+        kind: "dir";
+        children?: TreeEntry[];
+        truncated?: boolean;
+      }
+      try {
+        const result = await withLink(async (l) => {
+          const walk = async (p: string, remaining: number): Promise<TreeDir> => {
+            const stat = await l.stat(p);
+            const list = await l.listDir(p, { limit: perDir });
+            const children: TreeEntry[] = [];
+            const truncated = list.nextOffset !== null;
+            for (const e of list.entries) {
+              if (e.kind === "file") {
+                children.push({
+                  path: e.path,
+                  name: e.name,
+                  kind: "file",
+                  size: e.size,
+                  ...(e.mtimeMs !== undefined ? { mtimeMs: e.mtimeMs } : {}),
+                  ...(e.mime ? { mime: e.mime } : {}),
+                });
+                continue;
+              }
+              if (remaining <= 1) {
+                children.push({ path: e.path, name: e.name, kind: "dir", collapsed: true });
+                continue;
+              }
+              if (budget.dirsVisited >= dirBudget) {
+                budget.dirsOmitted++;
+                children.push({ path: e.path, name: e.name, kind: "dir", omitted: true });
+                continue;
+              }
+              budget.dirsVisited++;
+              try {
+                children.push(await walk(e.path, remaining - 1));
+              } catch (err) {
+                children.push({
+                  path: e.path,
+                  name: e.name,
+                  kind: "dir",
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+            return {
+              path: p,
+              name: stat.name || (p === "/" ? "/" : p),
+              kind: "dir",
+              ...(stat.mtimeMs !== undefined ? { mtimeMs: stat.mtimeMs } : {}),
+              children,
+              truncated,
+            };
+          };
+          const tree = await walk(rootPath, levels);
+          return {
+            path: rootPath,
+            depth: levels,
+            limitPerDir: perDir,
+            maxDirs: dirBudget,
+            dirsVisited: budget.dirsVisited,
+            dirsOmitted: budget.dirsOmitted,
+            tree,
+          };
+        }, device);
+        return ok(result);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_thumbnail",
+    {
+      title: "Get an image thumbnail from the phone",
+      description:
+        "Return a downscaled JPEG thumbnail of an image file on the phone as an MCP image content block plus a small JSON metadata block. maxEdge is the longest side in pixels (default 1024, 64..2048); the phone keeps the JPEG within ~300 KB. Use it to actually see screenshots/photos without fetching the original; fetch the original with phonebridge_fetch when full resolution is needed. Non-image files return not_image.",
+      inputSchema: {
+        path: z.string().min(1).describe("Virtual absolute path of the image file"),
+        maxEdge: z.number().int().min(64).max(2048).optional().describe("Longest edge in pixels (default 1024)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ path: targetPath, maxEdge, device }) => {
+      try {
+        const thumb = await withLink((l) => l.thumbnail(targetPath, { maxEdge }), device);
+        const meta = { path: targetPath, mimeType: thumb.mimeType, bytes: thumb.data.length, maxEdge: maxEdge ?? 1024 };
+        const result: ImageToolResult = {
+          content: [
+            { type: "image", data: thumb.data.toString("base64"), mimeType: thumb.mimeType },
+            { type: "text", text: JSON.stringify(meta, null, 2) },
+          ],
+        };
+        return result as unknown as ToolResult;
       } catch (err) {
         return fail(err);
       }
@@ -266,17 +837,97 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     {
       title: "Read a short text file from the phone",
       description:
-        "Read UTF-8 text inline from a phone file. Only for short text: files above 1 MiB are rejected (too_large), and binary content is rejected (not_text). On either error, use phonebridge_fetch instead. Supports byte offset/limit for paging.",
+        "Read text inline from a phone file. Only for short text: files above 1 MiB are rejected (too_large), and binary content is rejected (not_text) unless a UTF-16 encoding is requested. Supports byte offset/limit paging, `encoding` (auto | utf-8 | gbk | utf-16 | utf-16le | utf-16be; auto detects BOM) and `lines` line ranges like '10-20', '10-' or '7' (1-based, returns lineStart/lineEnd/totalLines). On too_large/not_text use phonebridge_fetch instead.",
       inputSchema: {
         path: z.string().min(1).describe("Virtual absolute path of the file"),
-        offset: z.number().int().min(0).optional().describe("Byte offset to start from (default 0)"),
+        offset: z.number().int().min(0).optional().describe("Byte offset to start from (default 0; ignored when lines is set)"),
         limit: z.number().int().min(1).max(262144).optional().describe("Max bytes to return (default 65536)"),
+        encoding: z
+          .enum(["auto", "utf-8", "gbk", "utf-16", "utf-16le", "utf-16be"])
+          .optional()
+          .describe("Text encoding (default auto: BOM sniff, otherwise UTF-8)"),
+        lines: z
+          .string()
+          .regex(/^\d+(-\d*)?$/)
+          .optional()
+          .describe("Line range to return, 1-based inclusive: '10-20', '10-' (to end) or '7'"),
+        device: DEVICE_SCHEMA,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ path, offset, limit }) => {
+    async ({ path: targetPath, offset, limit, encoding, lines, device }) => {
       try {
-        return ok(await withLink((l) => l.readText(path, { offset, limit })));
+        return ok(await withLink((l) => l.readText(targetPath, { offset, limit, encoding, lines }), device));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Fetch tools
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "phonebridge_fetch",
+    {
+      title: "Download phone file(s) into the workspace",
+      description:
+        "Stream file(s) from the phone into phonebridge-mcp's local workspace. Use a single `path` (returns { localPath, size, sha256, source, mime, mtimeMs }) or `paths` (up to 20; returns { results, failed }). `dest` is optional for a single path and confined to the workspace; omit it to store under <workspace>/<deviceId>/<virtual path>. By default `ifChanged` skips re-downloading when the phone file's size+mtime matches a previous fetch of the same path+dest (returns unchanged:true). Work on the returned localPath with normal local file tools instead of pulling bytes into context.",
+      inputSchema: {
+        path: z.string().min(1).optional().describe("Virtual absolute path of the file on the phone"),
+        paths: z.array(z.string().min(1)).min(1).max(20).optional().describe("Batch: up to 20 virtual file paths"),
+        dest: z.string().min(1).optional().describe("Optional destination inside the workspace (single path only), e.g. 'imports/photo.jpg'"),
+        ifChanged: z.boolean().optional().describe("Skip download when size+mtime match the previous fetch of this path+dest (default true)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ path: single, paths, dest, ifChanged, device }) => {
+      try {
+        if (paths && paths.length > 0 && single) {
+          throw new PhoneBridgeError("bad_request", "provide either path or paths, not both");
+        }
+        const list = paths && paths.length > 0 ? paths : single ? [single] : [];
+        if (list.length === 0) throw new PhoneBridgeError("bad_request", "provide path or paths");
+        if (paths && paths.length > 0 && dest) {
+          throw new PhoneBridgeError("bad_request", "dest can only be used with a single path");
+        }
+        const result = await withLink(async (l) => {
+          const info = await l.getInfo();
+          if (paths && paths.length > 0) {
+            const results: Record<string, unknown>[] = [];
+            const failed: { path: string; error: { code: string; message: string } }[] = [];
+            for (const p of paths) {
+              try {
+                const one = await fetchToWorkspace(l, p, {
+                  workspace: config.workspace,
+                  deviceId: info.deviceId,
+                  maxBytes: config.maxFetchBytes,
+                  ifChanged: ifChanged ?? true,
+                });
+                results.push({ path: p, ...one });
+              } catch (err) {
+                failed.push({
+                  path: p,
+                  error: {
+                    code: err instanceof PhoneBridgeError ? err.code : "internal",
+                    message: err instanceof Error ? err.message : String(err),
+                  },
+                });
+              }
+            }
+            return { results, failed };
+          }
+          return fetchToWorkspace(l, single!, {
+            workspace: config.workspace,
+            deviceId: info.deviceId,
+            dest,
+            maxBytes: config.maxFetchBytes,
+            ifChanged: ifChanged ?? true,
+          });
+        }, device);
+        return ok(result);
       } catch (err) {
         return fail(err);
       }
@@ -284,29 +935,266 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
   );
 
   server.registerTool(
-    "phonebridge_fetch",
+    "phonebridge_fetch_many",
     {
-      title: "Download a phone file into the workspace",
+      title: "Batch-download phone files (optionally zipped on the phone)",
       description:
-        "Stream a file from the phone into phonebridge-mcp's local workspace and return { localPath, size, sha256, source }. Use this for any binary file and for large text files, then work on localPath with normal local file tools instead of pulling bytes into context. `dest` is optional and confined to the workspace; omit it to store under <workspace>/<deviceId>/<virtual path>.",
+        "Download up to 20 phone files in one call. With `zip: true` the phone packs them into one zip archive (fewer round trips) and phonebridge-mcp extracts it into `destDir` inside the workspace, returning { mode:'zip', destDir, files:[{name,localPath,size,sha256}], zipBytes }. With `zip: false` each file is fetched individually into the default workspace layout (or under destDir) and failures are reported per path. `destDir` is confined to the workspace (default fetched/<timestamp> for zip).",
       inputSchema: {
-        path: z.string().min(1).describe("Virtual absolute path of the file on the phone"),
-        dest: z.string().min(1).optional().describe("Optional destination inside the workspace, e.g. 'imports/photo.jpg'"),
+        paths: z.array(z.string().min(1)).min(1).max(20).describe("Virtual absolute file paths on the phone (1..20)"),
+        zip: z.boolean().optional().describe("Let the phone pack the files into one zip archive (default false)"),
+        destDir: z.string().min(1).optional().describe("Workspace-relative (or absolute inside workspace) directory to extract/save into"),
+        ifChanged: z.boolean().optional().describe("Non-zip only: skip files whose size+mtime are unchanged (default true)"),
+        device: DEVICE_SCHEMA,
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
-    async ({ path, dest }) => {
+    async ({ paths, zip, destDir, ifChanged, device }) => {
       try {
         const result = await withLink(async (l) => {
           const info = await l.getInfo();
-          return fetchToWorkspace(l, path, {
-            workspace: config.workspace,
-            deviceId: info.deviceId,
-            dest,
-            maxBytes: config.maxFetchBytes,
-          });
-        });
+          if (zip) {
+            const archive = await l.zip(paths);
+            const extracted = await extractZipToWorkspace(archive, config.workspace, destDir);
+            return {
+              mode: "zip" as const,
+              paths,
+              destDir: extracted.destDir,
+              zipBytes: archive.length,
+              files: extracted.files,
+            };
+          }
+          const base = destDir ? resolveWorkspaceDir(config.workspace, destDir) : null;
+          const results: Record<string, unknown>[] = [];
+          const failed: { path: string; error: { code: string; message: string } }[] = [];
+          for (const p of paths) {
+            try {
+              let dest: string | undefined;
+              if (base) {
+                const segs = p.split("/").filter((s) => s.length > 0);
+                dest = path.join(base, ...segs.map(safeLocalSegment));
+              }
+              const one = await fetchToWorkspace(l, p, {
+                workspace: config.workspace,
+                deviceId: info.deviceId,
+                dest,
+                maxBytes: config.maxFetchBytes,
+                ifChanged: ifChanged ?? true,
+              });
+              results.push({ path: p, ...one });
+            } catch (err) {
+              failed.push({
+                path: p,
+                error: {
+                  code: err instanceof PhoneBridgeError ? err.code : "internal",
+                  message: err instanceof Error ? err.message : String(err),
+                },
+              });
+            }
+          }
+          return { mode: "files" as const, results, failed };
+        }, device);
         return ok(result);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Inbox (phone → PC share target)
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "phonebridge_inbox",
+    {
+      title: "Phone inbox: list, fetch or clear shared files",
+      description:
+        "The phone app exposes an /inbox root (收件箱) for files the user shares to PhoneBridge from other apps. action='list' lists inbox entries; action='fetch' downloads one file (with `path`) or all inbox files into the workspace (returns { results, failed }); action='clear' moves all inbox files to the phone's trash and needs approval on the phone (returns { ok, status, result } — status 'denied'/'expired' means nothing changed).",
+      inputSchema: {
+        action: z.enum(["list", "fetch", "clear"]).describe("What to do with the inbox"),
+        path: z.string().min(1).optional().describe("fetch: specific inbox file (default all files)"),
+        limit: z.number().int().min(1).max(200).optional().describe("list: max entries (default 100)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    },
+    async ({ action, path: onePath, limit, device }) => {
+      try {
+        if (action === "list") {
+          return ok(await withLink((l) => l.listDir("/inbox", { limit: limit ?? 100 }), device));
+        }
+        if (action === "clear") {
+          return ok(await withLink((l) => performWrite(l, () => l.inboxClear()), device));
+        }
+        const result = await withLink(async (l) => {
+          const info = await l.getInfo();
+          const targets: string[] = onePath ? [onePath] : [];
+          if (targets.length === 0) {
+            const listing = await l.listDir("/inbox", { limit: limit ?? 50 });
+            for (const e of listing.entries) {
+              if (e.kind === "file") targets.push(e.path);
+              if (targets.length >= 20) break;
+            }
+          }
+          const results: Record<string, unknown>[] = [];
+          const failed: { path: string; error: { code: string; message: string } }[] = [];
+          for (const p of targets) {
+            try {
+              const one = await fetchToWorkspace(l, p, {
+                workspace: config.workspace,
+                deviceId: info.deviceId,
+                maxBytes: config.maxFetchBytes,
+                ifChanged: true,
+              });
+              results.push({ path: p, ...one });
+            } catch (err) {
+              failed.push({
+                path: p,
+                error: {
+                  code: err instanceof PhoneBridgeError ? err.code : "internal",
+                  message: err instanceof Error ? err.message : String(err),
+                },
+              });
+            }
+          }
+          return { results, failed };
+        }, device);
+        return ok(result);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // M3 writes: push / mkdir / move / delete (phone-side approval + trash)
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "phonebridge_push",
+    {
+      title: "Copy a local file to the phone",
+      description:
+        "Upload a local file (absolute path, or relative to the workspace) to a virtual path on the phone, e.g. path='/downloads/report.pdf'. Writes must be enabled in the phone app and allowed on that root; the phone shows an approval dialog/notification and only then writes the file (returns { ok:true, status:'approved', result:{path,size,sha256,...} }). If the user denies or does not answer, returns { ok:false, status:'denied'|'expired' } without changing anything. Existing targets need overwrite:true (otherwise error already_exists).",
+      inputSchema: {
+        localPath: z.string().min(1).describe("Local file to upload: absolute path, or relative to the workspace"),
+        path: z.string().min(1).describe("Destination virtual path on the phone including file name, e.g. '/downloads/photo.jpg'"),
+        overwrite: z.boolean().optional().describe("Replace an existing file (default false)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ localPath, path: remotePath, overwrite, device }) => {
+      try {
+        const src = await resolveLocalSource(localPath, config.workspace);
+        const outcome = await withLink(async (l) => {
+          const info = await l.getInfo();
+          const maxWrite = info.limits.maxWriteBytes ?? 64 * 1024 * 1024;
+          if (src.size > maxWrite) {
+            throw new PhoneBridgeError("too_large", `file is ${src.size} bytes, above the phone write limit of ${maxWrite} bytes`);
+          }
+          const data = await fsp.readFile(src.absPath);
+          return performWrite(l, () => l.putContent(remotePath, data, { overwrite: overwrite ?? false }));
+        }, device);
+        return ok({ ...outcome, source: src.absPath, bytes: src.size, path: remotePath });
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_mkdir",
+    {
+      title: "Create a directory on the phone",
+      description:
+        "Create a directory at a virtual path on the phone (e.g. '/downloads/Invoices'). Requires writes enabled and a writable root; the phone asks the owner for approval before creating it. parents defaults to true (create missing parents).",
+      inputSchema: {
+        path: z.string().min(1).describe("Virtual directory path to create"),
+        parents: z.boolean().optional().describe("Create missing parent directories (default true)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ path: remotePath, parents, device }) => {
+      try {
+        const outcome = await withLink((l) => performWrite(l, () => l.mkdir(remotePath, { parents: parents ?? true })), device);
+        return ok(outcome);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_move",
+    {
+      title: "Move or rename a path on the phone",
+      description:
+        "Move/rename a file or directory inside the same shared root on the phone (virtual paths, e.g. from='/downloads/a.pdf', to='/downloads/2026/a.pdf'). Requires writes enabled + writable root + phone approval. Existing destinations need overwrite:true.",
+      inputSchema: {
+        from: z.string().min(1).describe("Source virtual path"),
+        to: z.string().min(1).describe("Destination virtual path"),
+        overwrite: z.boolean().optional().describe("Replace an existing destination (default false)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ from, to, overwrite, device }) => {
+      try {
+        const outcome = await withLink((l) => performWrite(l, () => l.move(from, to, { overwrite: overwrite ?? false })), device);
+        return ok(outcome);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_delete",
+    {
+      title: "Move a phone file or directory to the trash",
+      description:
+        "Delete a file or directory on the phone by moving it into the hidden .phonebridge-trash/<timestamp>/ folder inside the same root (recoverable manually, not shown in listings). Requires writes enabled + writable root; the phone asks the owner for approval. Non-empty directories need recursive:true (otherwise error not_empty). Shared roots themselves cannot be deleted.",
+      inputSchema: {
+        path: z.string().min(1).describe("Virtual path to remove"),
+        recursive: z.boolean().optional().describe("Allow removing a non-empty directory (default false)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ path: remotePath, recursive, device }) => {
+      try {
+        const outcome = await withLink((l) => performWrite(l, () => l.delete(remotePath, { recursive: recursive ?? false })), device);
+        return ok(outcome);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  // ---------------------------------------------------------------------------
+  // Audit log (M3)
+  // ---------------------------------------------------------------------------
+
+  server.registerTool(
+    "phonebridge_audit",
+    {
+      title: "Read the phone's audit log",
+      description:
+        "Return recent security-relevant events recorded on the phone (newest first): pairing approvals/denials, file writes/mkdir/move/delete/inbox-clear outcomes (including denied/expired attempts). Filter with `action` prefix (e.g. 'write', 'pair', 'write.put'), `since` (epoch ms) and `limit` (default 50, max 500). The phone keeps a bounded in-memory ring of the last 500 entries.",
+      inputSchema: {
+        limit: z.number().int().min(1).max(500).optional().describe("Max entries to return (default 50)"),
+        since: z.number().int().min(0).optional().describe("Only entries at/after this epoch time (ms)"),
+        action: z.string().min(1).optional().describe("Only entries whose action starts with this prefix"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ limit, since, action, device }) => {
+      try {
+        return ok(await withLink((l) => l.audit({ limit, since, action }), device));
       } catch (err) {
         return fail(err);
       }
@@ -315,3 +1203,5 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
 
   return server;
 }
+
+export type { Entry, SearchResult };

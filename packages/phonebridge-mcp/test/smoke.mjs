@@ -33,20 +33,24 @@ function freeUdpPort() {
   });
 }
 
-function startMockPhone(rootDir, discoveryPort) {
+function startMockPhone(rootDir, discoveryPort, opts = {}) {
+  const args = [
+    path.join(PKG_DIR, "dist", "mock-phone.js"),
+    "--root", rootDir,
+    "--port", "0",
+    "--token", TOKEN,
+    "--name", opts.name ?? "Smoke Phone",
+    "--discovery-port", String(discoveryPort),
+  ];
+  if (opts.pairMode) args.push("--pair-mode", opts.pairMode);
+  if (opts.noDiscovery) args.push("--no-discovery");
+  if (opts.writes) args.push("--writes", opts.writes);
+  if (opts.writable) args.push("--writable");
+  if (opts.writeMode) args.push("--write-mode", opts.writeMode);
+  if (opts.index) args.push("--index", opts.index);
+  if (opts.ttlMinutes) args.push("--ttl-minutes", String(opts.ttlMinutes));
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      process.execPath,
-      [
-        path.join(PKG_DIR, "dist", "mock-phone.js"),
-        "--root", rootDir,
-        "--port", "0",
-        "--token", TOKEN,
-        "--name", "Smoke Phone",
-        "--discovery-port", String(discoveryPort),
-      ],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
     let err = "";
     const timer = setTimeout(() => reject(new Error(`mock-phone did not start in time\nstdout:\n${out}\nstderr:\n${err}`)), 15_000);
@@ -130,10 +134,11 @@ async function main() {
     const writeAttempt = await fetch(`${mock.url}/v1/fs/content?path=/docs/todo.md`, {
       method: "PUT",
       headers: { Authorization: `Bearer ${TOKEN}` },
+      body: Buffer.from("nope"),
     });
-    assert.equal(writeAttempt.status, 400);
-    assert.equal((await writeAttempt.json()).error.code, "read_only");
-    pass("write attempt -> 400 read_only");
+    assert.equal(writeAttempt.status, 403);
+    assert.equal((await writeAttempt.json()).error.code, "write_disabled");
+    pass("write attempt with writes disabled -> 403 write_disabled");
 
     const rangeRes = await fetch(`${mock.url}/v1/fs/content?path=/downloads/report.pdf`, {
       headers: { Authorization: `Bearer ${TOKEN}`, Range: "bytes=100-199" },
@@ -176,12 +181,23 @@ async function main() {
     const tools = await client.listTools();
     const toolNames = tools.tools.map((t) => t.name).sort();
     assert.deepEqual(toolNames, [
+      "phonebridge_audit",
+      "phonebridge_delete",
       "phonebridge_fetch",
+      "phonebridge_fetch_many",
+      "phonebridge_inbox",
       "phonebridge_list_dir",
+      "phonebridge_mkdir",
+      "phonebridge_move",
+      "phonebridge_pair",
+      "phonebridge_push",
       "phonebridge_read_text",
+      "phonebridge_recent",
       "phonebridge_search",
       "phonebridge_stat",
       "phonebridge_status",
+      "phonebridge_thumbnail",
+      "phonebridge_tree",
     ]);
     pass(`tools/list exposes ${toolNames.length} phonebridge_* tools`);
 
@@ -190,21 +206,33 @@ async function main() {
     assert.equal(r.isError, false, r.text);
     assert.equal(r.payload.connected, true);
     assert.equal(r.payload.device.name, "Smoke Phone");
-    assert.equal(r.payload.roots.length, 3);
+    assert.equal(r.payload.roots.length, 4);
     assert.equal(r.payload.workspace, path.resolve(workspace));
     assert.equal(r.text.includes(TOKEN), false, "token must never leak into tool output");
     const deviceId = r.payload.device.id;
     pass("phonebridge_status: connected, roots, workspace, no token in output");
+
+    // phonebridge_status with details: capabilities + per-root status/counts
+    r = await call("phonebridge_status", { details: true });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.capabilities.pairing, "ecdh-p256-sas-v1");
+    assert.equal(r.payload.capabilities.recent, true);
+    const cameraRoot = r.payload.roots.find((x) => x.path === "/camera");
+    assert.equal(cameraRoot.status, "ok");
+    assert.equal(cameraRoot.entryCount, 2);
+    assert.equal(cameraRoot.totalBytes, imgBytes.length + Buffer.byteLength(notesText));
+    assert.equal(r.payload.paired, false);
+    pass("phonebridge_status details: capabilities + root status/entryCount/totalBytes");
 
     // phonebridge_list_dir: virtual root
     r = await call("phonebridge_list_dir", { path: "/" });
     assert.equal(r.isError, false, r.text);
     assert.deepEqual(
       r.payload.entries.map((e) => e.name),
-      ["camera", "downloads", "docs"],
+      ["camera", "downloads", "docs", "inbox"],
     );
     assert.equal(r.payload.nextOffset, null);
-    pass("phonebridge_list_dir('/') -> 3 roots");
+    pass("phonebridge_list_dir('/') -> 4 roots (incl. inbox)");
 
     // phonebridge_list_dir: real directory
     r = await call("phonebridge_list_dir", { path: "/camera" });
@@ -228,7 +256,7 @@ async function main() {
     r = await call("phonebridge_list_dir", { path: "/", offset: 1, limit: 1 });
     assert.equal(r.payload.entries[0].name, "downloads");
     assert.equal(r.payload.nextOffset, 2);
-    r = await call("phonebridge_list_dir", { path: "/", offset: 3, limit: 5 });
+    r = await call("phonebridge_list_dir", { path: "/", offset: 4, limit: 5 });
     assert.deepEqual(r.payload.entries, []);
     assert.equal(r.payload.nextOffset, null);
     pass("phonebridge_list_dir pagination (limit/offset/nextOffset)");
@@ -274,6 +302,63 @@ async function main() {
       ["/downloads/archive/data.bin"],
     );
     pass("phonebridge_search across roots, root filter, kind filter");
+
+    // search filters: ext/category, size range, sort
+    r = await call("phonebridge_search", { query: "img", ext: "image" });
+    assert.equal(r.isError, false, r.text);
+    assert.deepEqual(r.payload.matches.map((m) => m.path), ["/camera/IMG_0001.jpg"]);
+    assert.equal(typeof r.payload.total, "number");
+    r = await call("phonebridge_search", { query: "p", kind: "file", minSize: 100_000, maxSize: 200_000 });
+    assert.deepEqual(r.payload.matches.map((m) => m.path), ["/downloads/report.pdf"]);
+    r = await call("phonebridge_search", { query: "img", ext: "pdf" });
+    assert.deepEqual(r.payload.matches, []);
+    r = await call("phonebridge_search", { query: "i", kind: "file", since: 0, until: 1 });
+    assert.deepEqual(r.payload.matches, []);
+    r = await call("phonebridge_search", { query: "txt", kind: "file", sort: "size", limit: 1 });
+    assert.equal(r.payload.matches.length, 1);
+    assert.equal(r.payload.matches[0].name, "big.txt");
+    assert.equal(r.payload.truncated, true);
+    pass("phonebridge_search filters: ext/category, size range, time range, sort, total");
+
+    // phonebridge_recent
+    r = await call("phonebridge_recent", {});
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.matches.length >= 5, true);
+    const mtimes = r.payload.matches.map((m) => m.mtimeMs ?? 0);
+    assert.deepEqual(mtimes, [...mtimes].sort((a, b) => b - a));
+    r = await call("phonebridge_recent", { ext: "image" });
+    assert.deepEqual(r.payload.matches.map((m) => m.path), ["/camera/IMG_0001.jpg"]);
+    r = await call("phonebridge_recent", { root: "/docs", kind: "file", limit: 1 });
+    assert.equal(r.payload.matches.length, 1);
+    assert.equal(r.payload.matches[0].path.startsWith("/docs/"), true);
+    pass("phonebridge_recent: mtime desc, ext filter, root filter, limit");
+
+    // phonebridge_tree
+    r = await call("phonebridge_tree", { path: "/", depth: 2, limitPerDir: 10 });
+    assert.equal(r.isError, false, r.text);
+    assert.deepEqual(
+      r.payload.tree.children.map((c) => c.name),
+      ["camera", "downloads", "docs", "inbox"],
+    );
+    const docsNode = r.payload.tree.children.find((c) => c.name === "docs");
+    assert.equal(docsNode.kind, "dir");
+    assert.deepEqual(docsNode.children.map((c) => c.name), ["Big", "todo.md"]);
+    assert.equal(docsNode.truncated, false);
+    assert.equal(r.payload.dirsVisited >= 2, true);
+    pass("phonebridge_tree: recursive overview, depth, counts");
+
+    // phonebridge_thumbnail
+    r = await call("phonebridge_thumbnail", { path: "/camera/IMG_0001.jpg" });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.res.content[0].type, "image");
+    assert.equal(r.res.content[0].mimeType, "image/jpeg");
+    assert.deepEqual(Buffer.from(r.res.content[0].data, "base64"), imgBytes);
+    const thumbMeta = JSON.parse(r.res.content[1].text);
+    assert.equal(thumbMeta.bytes, imgBytes.length);
+    r = await call("phonebridge_thumbnail", { path: "/camera/notes.txt" });
+    assert.equal(r.res.isError, true);
+    assert.equal(JSON.parse(r.res.content[0].text).error.code, "not_image");
+    pass("phonebridge_thumbnail: image content block for image, not_image for text");
 
     // phonebridge_read_text
     r = await call("phonebridge_read_text", { path: "/camera/notes.txt" });
@@ -327,6 +412,31 @@ async function main() {
     assert.equal(r.payload.sha256, sha256(binBytes));
     assert.deepEqual(await fsp.readFile(customDest), binBytes);
     pass("phonebridge_fetch overwrites existing file atomically");
+
+    // ifChanged: the previous fetch wrote data.bin to imports/renamed.pdf, so fetching
+    // report.pdf there again must notice the mismatch and download.
+    r = await call("phonebridge_fetch", { path: "/downloads/report.pdf", dest: "imports/renamed.pdf" });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.unchanged, undefined);
+    assert.equal(r.payload.sha256, sha256(pdfBytes));
+    assert.equal(r.payload.mime, "application/pdf");
+    assert.equal(typeof r.payload.mtimeMs, "number");
+    assert.deepEqual(await fsp.readFile(customDest), pdfBytes);
+    // Now a repeat fetch of the same path+dest is unchanged (no re-download)
+    r = await call("phonebridge_fetch", { path: "/downloads/report.pdf", dest: "imports/renamed.pdf" });
+    assert.equal(r.payload.unchanged, true);
+    assert.equal(r.payload.sha256, sha256(pdfBytes));
+    pass("phonebridge_fetch ifChanged: re-downloads when local changed, skips when unchanged");
+
+    // batch paths
+    r = await call("phonebridge_fetch", { paths: ["/camera/notes.txt", "/downloads/report.pdf", "/camera/missing.bin"] });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.results.length, 2);
+    assert.equal(r.payload.failed.length, 1);
+    assert.equal(r.payload.failed[0].error.code, "not_found");
+    const notesLocal = path.join(workspace, deviceId, "camera", "notes.txt");
+    assert.equal(await fsp.readFile(notesLocal, "utf8"), notesText);
+    pass("phonebridge_fetch batch: downloads multiple files and reports per-path failures");
 
     // error cases
     r = await call("phonebridge_fetch", { path: "/downloads/report.pdf", dest: "../escape.pdf" });
@@ -399,7 +509,7 @@ async function main() {
     const dList = JSON.parse((await discClient.callTool({ name: "phonebridge_list_dir", arguments: { path: "/" } })).content[0].text);
     assert.deepEqual(
       dList.entries.map((e) => e.name),
-      ["camera", "downloads", "docs"],
+      ["camera", "downloads", "docs", "inbox"],
     );
     pass("auto discovery: phonebridge_status + phonebridge_list_dir with no PHONEBRIDGE_URL");
 
@@ -443,7 +553,7 @@ async function main() {
     const pList = JSON.parse((await p2pClient.callTool({ name: "phonebridge_list_dir", arguments: { path: "/" } })).content[0].text);
     assert.deepEqual(
       pList.entries.map((e) => e.name),
-      ["camera", "downloads", "docs"],
+      ["camera", "downloads", "docs", "inbox"],
     );
     pass("BLE rendezvous: UDP silent -> BLE advert (p2p) -> GATT info -> P2P join -> tools work");
     await p2pClient.close();
@@ -477,7 +587,7 @@ async function main() {
     const bList = JSON.parse((await bleClient.callTool({ name: "phonebridge_list_dir", arguments: { path: "/" } })).content[0].text);
     assert.deepEqual(
       bList.entries.map((e) => e.name),
-      ["camera", "downloads", "docs"],
+      ["camera", "downloads", "docs", "inbox"],
     );
     pass("BLE address fallback: advert without P2P flag -> direct HTTP using advert IP -> tools work");
     await bleClient.close();
@@ -511,11 +621,113 @@ async function main() {
     const dpList = JSON.parse((await directP2pClient.callTool({ name: "phonebridge_list_dir", arguments: { path: "/" } })).content[0].text);
     assert.deepEqual(
       dpList.entries.map((e) => e.name),
-      ["camera", "downloads", "docs"],
+      ["camera", "downloads", "docs", "inbox"],
     );
     pass("direct Wi-Fi Direct fallback: no BLE advert -> P2P join by name -> tools work");
     await directP2pClient.close();
     directP2pClient = null;
+
+    // --- pairing (no token configured; phone approval popup simulated by mock) ----
+    const pairHome = path.join(tmpBase, "pair-home");
+    await fsp.mkdir(pairHome, { recursive: true });
+    const pairEnv = {
+      ...process.env,
+      PHONEBRIDGE_URL: "",
+      PHONEBRIDGE_TOKEN: "",
+      PHONEBRIDGE_WORKSPACE: workspace,
+      PHONEBRIDGE_DISCOVERY_PORT: String(discoveryPort),
+      HOME: pairHome,
+      USERPROFILE: pairHome,
+    };
+    const pairTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(PKG_DIR, "dist", "index.js")],
+      cwd: PKG_DIR,
+      stderr: "pipe",
+      env: pairEnv,
+    });
+    const pairClient = new Client({ name: "phonebridge-smoke-pair", version: "0.2.0" });
+    await pairClient.connect(pairTransport);
+    const pairCall = async (name, args = {}) => {
+      const res = await pairClient.callTool({ name, arguments: args });
+      const text = res.content?.[0]?.text ?? "";
+      let payload = null;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = null;
+      }
+      return { res, payload, text };
+    };
+    let pr = await pairCall("phonebridge_status");
+    assert.equal(pr.payload.connected, false, pr.text);
+    assert.equal(pr.payload.error.code, "pairing_required");
+    assert.equal(pr.payload.paired, false);
+    assert.match(pr.payload.error.hint, /phonebridge_pair/);
+    pass("unpaired status -> connected=false, pairing_required + phonebridge_pair hint");
+
+    pr = await pairCall("phonebridge_pair", { waitMs: 10_000 });
+    assert.equal(pr.payload.paired, true, pr.text);
+    assert.equal(pr.payload.status, "approved");
+    assert.equal(pr.payload.phone.name, "Smoke Phone");
+    assert.equal(pr.payload.link.url, mock.url);
+    assert.equal(pr.payload.link.via, "udp");
+    const savedCfg = JSON.parse(await fsp.readFile(path.join(pairHome, ".phonebridge", "config.json"), "utf8"));
+    assert.equal(typeof savedCfg.clientId, "string");
+    assert.equal(savedCfg.credentials.length, 1);
+    assert.equal(savedCfg.credentials[0].phoneName, "Smoke Phone");
+    assert.equal(savedCfg.credentials[0].token.length > 20, true);
+    assert.equal(savedCfg.credentials[0].url, mock.url);
+    assert.equal(pr.text.includes(savedCfg.credentials[0].token), false, "device token must never leak into tool output");
+    pass("phonebridge_pair: discovers phone, approves, decrypts + stores device credential (no token in output)");
+
+    pr = await pairCall("phonebridge_status");
+    assert.equal(pr.payload.connected, true, pr.text);
+    assert.equal(pr.payload.paired, true);
+    assert.equal(pr.payload.roots.length, 4);
+    pr = await pairCall("phonebridge_list_dir", { path: "/" });
+    assert.deepEqual(
+      pr.payload.entries.map((e) => e.name),
+      ["camera", "downloads", "docs", "inbox"],
+    );
+    pr = await pairCall("phonebridge_pair", { waitMs: 0 });
+    assert.equal(pr.payload.paired, true);
+    assert.equal(pr.payload.already, true);
+    pass("pairing persists: later status/list_dir work with the device token; re-pair reports already paired");
+    await pairClient.close();
+
+    // pairing denied on the phone
+    const denyPort = await freeUdpPort();
+    const denyMock = await startMockPhone(phoneRoot, denyPort, { pairMode: "deny", noDiscovery: true });
+    const denyHome = path.join(tmpBase, "deny-home");
+    await fsp.mkdir(denyHome, { recursive: true });
+    const denyTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(PKG_DIR, "dist", "index.js")],
+      cwd: PKG_DIR,
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        PHONEBRIDGE_URL: denyMock.url,
+        PHONEBRIDGE_TOKEN: "",
+        PHONEBRIDGE_WORKSPACE: workspace,
+        HOME: denyHome,
+        USERPROFILE: denyHome,
+      },
+    });
+    const denyClient = new Client({ name: "phonebridge-smoke-deny", version: "0.2.0" });
+    await denyClient.connect(denyTransport);
+    const denyRes = await denyClient.callTool({ name: "phonebridge_pair", arguments: { waitMs: 3000 } });
+    const denyPayload = JSON.parse(denyRes.content[0].text);
+    assert.equal(denyPayload.paired, false, JSON.stringify(denyPayload));
+    assert.equal(denyPayload.status, "denied");
+    const denySaved = fs.existsSync(path.join(denyHome, ".phonebridge", "config.json"))
+      ? await fsp.readFile(path.join(denyHome, ".phonebridge", "config.json"), "utf8")
+      : "{}";
+    assert.equal(denySaved.includes("credentials"), false);
+    await denyClient.close();
+    denyMock.child.kill();
+    pass("phonebridge_pair denied -> status=denied, nothing stored");
 
     // --- unconfigured server behaves gracefully ------------------------------
     const cleanEnv = { ...process.env };
@@ -533,10 +745,533 @@ async function main() {
     const bare = await bareClient.callTool({ name: "phonebridge_status", arguments: {} });
     const barePayload = JSON.parse(bare.content[0].text);
     assert.equal(barePayload.connected, false);
-    assert.equal(barePayload.error.code, "not_configured");
-    pass("unconfigured phonebridge-mcp: phonebridge_status reports connected=false + hint");
+    assert.equal(barePayload.error.code, "pairing_required");
+    pass("unconfigured phonebridge-mcp: phonebridge_status reports pairing_required + hint");
     await bareClient.close();
     bareClient = null;
+
+
+    // =====================================================================
+    // M2 + M3: index, encodings/lines, zip, inbox, writes, audit, multi-device
+    // =====================================================================
+    console.log("\n-- M2/M3 feature suite --");
+    const featBase = path.join(tmpBase, "features");
+    const featRoot = path.join(featBase, "phone");
+    const featWorkspace = path.join(featBase, "workspace");
+    const featHome = path.join(featBase, "home");
+    await fsp.mkdir(path.join(featRoot, "DCIM", "Camera"), { recursive: true });
+    await fsp.mkdir(path.join(featRoot, "Download"), { recursive: true });
+    await fsp.mkdir(path.join(featRoot, "Documents"), { recursive: true });
+    await fsp.mkdir(path.join(featRoot, "Inbox"), { recursive: true });
+    await fsp.mkdir(featHome, { recursive: true });
+    const linesText = "line one\nline two\nline three\nline four\nline five\n";
+    await fsp.writeFile(path.join(featRoot, "Documents", "lines.txt"), linesText, "utf8");
+    // GBK bytes for "你好\n第二行\nthird\n"
+    const gbkBytes = Buffer.from([
+      0xc4, 0xe3, 0xba, 0xc3, 0x0a,
+      0xb5, 0xda, 0xb6, 0xfe, 0xd0, 0xd0, 0x0a,
+      0x74, 0x68, 0x69, 0x72, 0x64, 0x0a,
+    ]);
+    await fsp.writeFile(path.join(featRoot, "Documents", "gbk.txt"), gbkBytes);
+    const utf16Text = "第一行\nsecond line\n第三行\n";
+    const utf16Bytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(utf16Text, "utf16le")]);
+    await fsp.writeFile(path.join(featRoot, "Documents", "utf16.txt"), utf16Bytes);
+    const featImg = randomBytes(16 * 1024);
+    await fsp.writeFile(path.join(featRoot, "DCIM", "Camera", "pic.jpg"), featImg);
+    await fsp.writeFile(path.join(featRoot, "Inbox", "shared.txt"), "shared from another app\n");
+    await fsp.writeFile(path.join(featRoot, "Inbox", "clip.jpg"), randomBytes(2048));
+    const pushedBytes = Buffer.from("pushed content 你好\n", "utf8");
+    await fsp.mkdir(path.join(featWorkspace, "push-src"), { recursive: true });
+    await fsp.writeFile(path.join(featWorkspace, "push-src", "hello.txt"), pushedBytes);
+
+    const featDiscoveryPort = await freeUdpPort();
+    const featMock = await startMockPhone(featRoot, featDiscoveryPort, {
+      name: "Feature Phone",
+      writes: "on",
+      writable: true,
+      writeMode: "approve",
+      index: "on",
+    });
+    const featTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(PKG_DIR, "dist", "index.js")],
+      cwd: PKG_DIR,
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        PHONEBRIDGE_URL: featMock.url,
+        PHONEBRIDGE_TOKEN: TOKEN,
+        PHONEBRIDGE_WORKSPACE: featWorkspace,
+        HOME: featHome,
+        USERPROFILE: featHome,
+        PHONEBRIDGE_NO_BROWSER: "1",
+      },
+    });
+    const featClient = new Client({ name: "phonebridge-smoke-m2m3", version: "0.3.0" });
+    await featClient.connect(featTransport);
+    const fcall = async (name, args = {}) => {
+      const res = await featClient.callTool({ name, arguments: args });
+      const text = res.content?.[0]?.text ?? "";
+      let payload = null;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = null;
+      }
+      return { res, payload, text, isError: res.isError === true, content: res.content };
+    };
+    try {
+      // --- status capabilities + index status
+      let fr = await fcall("phonebridge_status", { details: true });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.roots.length, 4);
+      assert.equal(fr.payload.capabilities.index, true);
+      assert.equal(fr.payload.capabilities.zip, true);
+      assert.equal(fr.payload.capabilities.inbox, true);
+      assert.equal(fr.payload.capabilities.audit, true);
+      assert.equal(fr.payload.capabilities.writes, true);
+      assert.ok(fr.payload.capabilities.textEncodings.includes("gbk"));
+      assert.equal(fr.payload.roots.find((x) => x.path === "/docs").writable, true);
+      assert.equal(fr.payload.roots.find((x) => x.path === "/inbox").writable, false);
+      assert.equal(fr.payload.index.enabled, true);
+      assert.equal(fr.payload.index.ready, true);
+      assert.equal(fr.payload.devices.length, 0);
+      pass("M2 status: new capabilities, per-root writable, index status");
+
+      // --- indexed search / recent
+      fr = await fcall("phonebridge_search", { query: "lines" });
+      assert.equal(fr.payload.source, "index");
+      assert.deepEqual(fr.payload.matches.map((m) => m.path), ["/docs/lines.txt"]);
+      assert.equal(fr.payload.truncated, false);
+      assert.equal(fr.payload.total, 1);
+      fr = await fcall("phonebridge_recent", { root: "/docs", limit: 2 });
+      assert.equal(fr.payload.source, "index");
+      assert.equal(fr.payload.matches.length, 2);
+      const recentRaw = await fetch(`${featMock.url}/v1/index/rebuild`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TOKEN}` },
+      });
+      assert.equal(recentRaw.status, 200);
+      const rebuilt = await recentRaw.json();
+      assert.equal(rebuilt.ok, true);
+      assert.equal(rebuilt.entries >= 5, true);
+      pass("M2 index: search/recent use index; POST /v1/index/rebuild refreshes it");
+
+      // --- read_text: encodings + line ranges
+      fr = await fcall("phonebridge_read_text", { path: "/docs/lines.txt", lines: "2-3" });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.text, "line two\nline three");
+      assert.equal(fr.payload.lineStart, 2);
+      assert.equal(fr.payload.lineEnd, 3);
+      assert.equal(fr.payload.totalLines, 5);
+      assert.equal(fr.payload.encoding, "utf-8");
+      fr = await fcall("phonebridge_read_text", { path: "/docs/lines.txt", lines: "4-" });
+      assert.equal(fr.payload.text, "line four\nline five");
+      assert.equal(fr.payload.lineStart, 4);
+      assert.equal(fr.payload.lineEnd, 5);
+      fr = await fcall("phonebridge_read_text", { path: "/docs/lines.txt", lines: "3" });
+      assert.equal(fr.payload.text, "line three");
+      assert.equal(fr.payload.lineStart, 3);
+      assert.equal(fr.payload.lineEnd, 3);
+      fr = await fcall("phonebridge_read_text", { path: "/docs/lines.txt", lines: "99-" });
+      assert.equal(fr.payload.text, "");
+      assert.equal(fr.payload.totalLines, 5);
+      fr = await fcall("phonebridge_read_text", { path: "/docs/gbk.txt", encoding: "gbk", lines: "1-2" });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.encoding, "gbk");
+      assert.equal(fr.payload.text, "你好\n第二行".replace(/\n/g, "\n"));
+      assert.equal(fr.payload.text.includes("你好"), true);
+      assert.equal(fr.payload.text.includes("第二行"), true);
+      fr = await fcall("phonebridge_read_text", { path: "/docs/gbk.txt", encoding: "gbk", offset: 0, limit: 4 });
+      assert.equal(fr.payload.encoding, "gbk");
+      assert.equal(fr.payload.text, "你好");
+      fr = await fcall("phonebridge_read_text", { path: "/docs/utf16.txt", lines: "1-3" });
+      assert.equal(fr.payload.encoding, "utf-16le");
+      assert.equal(fr.payload.text, "第一行\nsecond line\n第三行");
+      assert.equal(fr.payload.totalLines, 3);
+      fr = await fcall("phonebridge_read_text", { path: "/docs/utf16.txt", encoding: "utf-16be", lines: "1" });
+      assert.equal(fr.payload.encoding, "utf-16be");
+      const badLines = await fetch(`${featMock.url}/v1/fs/read_text?path=/docs/lines.txt&lines=abc`, {
+        headers: { Authorization: `Bearer ${TOKEN}` },
+      });
+      assert.equal(badLines.status, 400);
+      assert.equal((await badLines.json()).error.code, "bad_request");
+      const badEnc = await fetch(`${featMock.url}/v1/fs/read_text?path=/docs/lines.txt&encoding=latin1`, {
+        headers: { Authorization: `Bearer ${TOKEN}` },
+      });
+      assert.equal(badEnc.status, 400);
+      pass("M2 read_text: GBK / UTF-16 auto-BOM + line ranges (2-3, 4-, single, out of range)");
+
+      // --- zip via fetch_many
+      fr = await fcall("phonebridge_fetch_many", {
+        paths: ["/camera/pic.jpg", "/docs/lines.txt"],
+        zip: true,
+        destDir: "zipout",
+      });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.mode, "zip");
+      assert.equal(fr.payload.files.length, 2);
+      const byName = new Map(fr.payload.files.map((f) => [f.name, f]));
+      assert.equal(byName.get("camera/pic.jpg").sha256, sha256(featImg));
+      assert.equal(byName.get("docs/lines.txt").sha256, sha256(Buffer.from(linesText, "utf8")));
+      assert.deepEqual(await fsp.readFile(byName.get("camera/pic.jpg").localPath), featImg);
+      assert.equal(fr.payload.files.every((f) => f.localPath.startsWith(path.join(featWorkspace, "zipout"))), true);
+      assert.equal(fr.payload.zipBytes > 0, true);
+      pass("M2 fetch_many zip=true: phone packs, PC extracts with sha256 match");
+
+      fr = await fcall("phonebridge_fetch_many", {
+        paths: ["/docs/lines.txt", "/docs/missing.txt"],
+        destDir: "manyout",
+      });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.mode, "files");
+      assert.equal(fr.payload.results.length, 1);
+      assert.equal(fr.payload.failed.length, 1);
+      assert.equal(fr.payload.failed[0].error.code, "not_found");
+      assert.equal(await fsp.readFile(fr.payload.results[0].localPath, "utf8"), linesText);
+      pass("M2 fetch_many zip=false: per-file results + failure report");
+
+      fr = await fcall("phonebridge_fetch_many", { paths: ["/docs/lines.txt", "/docs/nope.txt"], zip: true });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "not_found");
+      const tooMany = await fetch(`${featMock.url}/v1/fs/zip`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ paths: Array.from({ length: 21 }, () => "/docs/lines.txt") }),
+      });
+      assert.equal(tooMany.status, 400);
+      assert.equal((await tooMany.json()).error.code, "bad_request");
+      pass("M2 zip error paths: missing file -> not_found, >20 files -> bad_request");
+
+      // --- inbox: list / fetch / clear (approval + trash)
+      fr = await fcall("phonebridge_inbox", { action: "list" });
+      assert.equal(fr.isError, false, fr.text);
+      assert.deepEqual(fr.payload.entries.map((e) => e.name).sort(), ["clip.jpg", "shared.txt"]);
+      fr = await fcall("phonebridge_inbox", { action: "fetch", path: "/inbox/shared.txt" });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.results.length, 1);
+      assert.equal(await fsp.readFile(fr.payload.results[0].localPath, "utf8"), "shared from another app\n");
+      fr = await fcall("phonebridge_inbox", { action: "fetch" });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.results.length, 2);
+      assert.equal(fr.payload.failed.length, 0);
+      fr = await fcall("phonebridge_inbox", { action: "clear" });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.ok, true);
+      assert.equal(fr.payload.status, "approved");
+      assert.equal(fr.payload.result.removed, 2);
+      assert.match(fr.payload.result.trashedTo, /^\/inbox\/\.phonebridge-trash\//);
+      fr = await fcall("phonebridge_inbox", { action: "list" });
+      assert.deepEqual(fr.payload.entries, []);
+      const inboxDisk = await fsp.readdir(path.join(featRoot, "Inbox"));
+      assert.equal(inboxDisk.includes("shared.txt"), false);
+      assert.equal(inboxDisk.includes(".phonebridge-trash"), true);
+      pass("M2 inbox: list, fetch one/all, clear -> approval + moved to hidden trash");
+
+      // --- M3 writes: push / mkdir / move / delete + index refresh
+      fr = await fcall("phonebridge_push", { localPath: "push-src/hello.txt", path: "/docs/pushed.txt" });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.ok, true, fr.text);
+      assert.equal(fr.payload.status, "approved");
+      assert.equal(fr.payload.result.path, "/docs/pushed.txt");
+      assert.equal(fr.payload.result.size, pushedBytes.length);
+      assert.equal(fr.payload.result.sha256, sha256(pushedBytes));
+      assert.deepEqual(await fsp.readFile(path.join(featRoot, "Documents", "pushed.txt")), pushedBytes);
+      fr = await fcall("phonebridge_push", { localPath: "push-src/hello.txt", path: "/docs/pushed.txt" });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "already_exists");
+      assert.match(fr.payload.error.hint, /overwrite/);
+      fr = await fcall("phonebridge_push", { localPath: "push-src/hello.txt", path: "/docs/pushed.txt", overwrite: true });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.result.overwritten, true);
+      fr = await fcall("phonebridge_push", { localPath: "push-src/hello.txt", path: "/inbox/nope.txt" });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "not_writable");
+      fr = await fcall("phonebridge_push", { localPath: "push-src/missing.txt", path: "/docs/x.txt" });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "not_found");
+      pass("M3 push: approval, sha256, overwrite guard, read-only root rejected, missing source");
+
+      fr = await fcall("phonebridge_mkdir", { path: "/downloads/NewDir/Sub" });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.result.kind, "dir");
+      assert.equal(fs.statSync(path.join(featRoot, "Download", "NewDir", "Sub")).isDirectory(), true);
+      fr = await fcall("phonebridge_mkdir", { path: "/downloads/NewDir/Sub" });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "already_exists");
+      fr = await fcall("phonebridge_mkdir", { path: "/downloads/NoParent/Child", parents: false });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "not_found");
+      pass("M3 mkdir: parents, already_exists, missing parent with parents=false");
+
+      fr = await fcall("phonebridge_move", { from: "/docs/pushed.txt", to: "/downloads/pushed.txt" });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "cross_root");
+      fr = await fcall("phonebridge_move", { from: "/docs/pushed.txt", to: "/docs/Renamed.txt" });
+      assert.equal(fr.isError, false, fr.text);
+      assert.equal(fr.payload.result.path, "/docs/Renamed.txt");
+      assert.equal(fs.existsSync(path.join(featRoot, "Documents", "pushed.txt")), false);
+      assert.deepEqual(await fsp.readFile(path.join(featRoot, "Documents", "Renamed.txt")), pushedBytes);
+      fr = await fcall("phonebridge_move", { from: "/docs/Renamed.txt", to: "/docs/lines.txt" });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "already_exists");
+      fr = await fcall("phonebridge_move", { from: "/docs/Renamed.txt", to: "/docs/lines.txt", overwrite: true });
+      assert.equal(fr.isError, false, fr.text);
+      assert.deepEqual(await fsp.readFile(path.join(featRoot, "Documents", "lines.txt")), pushedBytes);
+      pass("M3 move: cross_root rejected, rename, overwrite guard + overwrite=true");
+
+      // index reflects writes (dirty → rebuild)
+      fr = await fcall("phonebridge_search", { query: "Renamed" });
+      assert.equal(fr.payload.matches.length, 0);
+      fr = await fcall("phonebridge_search", { query: "lines" });
+      assert.equal(fr.payload.source, "index");
+      assert.equal(fr.payload.matches.length, 1);
+      pass("M3 writes invalidate the phone index (search sees new state)");
+
+      fr = await fcall("phonebridge_delete", { path: "/downloads/NewDir" });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "not_empty");
+      fr = await fcall("phonebridge_delete", { path: "/downloads/NewDir", recursive: true });
+      assert.equal(fr.isError, false, fr.text);
+      assert.match(fr.payload.result.trashedTo, /^\/downloads\/\.phonebridge-trash\/\d+\/NewDir$/);
+      assert.equal(fs.existsSync(path.join(featRoot, "Download", "NewDir")), false);
+      fr = await fcall("phonebridge_list_dir", { path: "/downloads" });
+      assert.equal(fr.payload.entries.some((e) => e.name === ".phonebridge-trash"), false);
+      fr = await fcall("phonebridge_stat", { path: "/downloads/.phonebridge-trash" });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "not_found");
+      fr = await fcall("phonebridge_delete", { path: "/docs" });
+      assert.equal(fr.isError, true);
+      assert.equal(fr.payload.error.code, "cannot_delete_root");
+      pass("M3 delete: recursive guard, recoverable trash, trash hidden from list/stat, root protected");
+
+      // --- audit log
+      fr = await fcall("phonebridge_audit", { limit: 200 });
+      assert.equal(fr.isError, false, fr.text);
+      const actions = fr.payload.entries.map((e) => e.action);
+      for (const need of ["write.put", "write.mkdir", "write.move", "write.delete", "inbox.clear"]) {
+        assert.equal(actions.includes(need), true, `missing audit action ${need}: ${actions.join(",")}`);
+      }
+      assert.equal(fr.payload.entries[0].action, "write.delete");
+      assert.equal(fr.payload.entries[0].ok, true);
+      for (let i = 1; i < fr.payload.entries.length; i++) {
+        assert.equal(fr.payload.entries[i - 1].atMs >= fr.payload.entries[i].atMs, true);
+      }
+      fr = await fcall("phonebridge_audit", { action: "write.put", limit: 5 });
+      assert.equal(fr.payload.entries.length > 0, true);
+      assert.equal(fr.payload.entries.every((e) => e.action.startsWith("write.put")), true);
+      assert.equal(fr.text.includes(TOKEN), false, "audit output must not leak tokens");
+      pass("M3 audit: write/inbox/pair events recorded newest-first, filter + limit");
+
+      // --- write denial (phone rejects) keeps the phone unchanged
+      const denyRoot = path.join(featBase, "deny-phone");
+      await fsp.mkdir(path.join(denyRoot, "Documents"), { recursive: true });
+      const denyDisc = await freeUdpPort();
+      const denyWriteMock = await startMockPhone(denyRoot, denyDisc, {
+        name: "Deny Write Phone",
+        writes: "on",
+        writable: true,
+        writeMode: "deny",
+        noDiscovery: true,
+      });
+      const denyHome2 = path.join(featBase, "deny-home");
+      await fsp.mkdir(denyHome2, { recursive: true });
+      const dwTransport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(PKG_DIR, "dist", "index.js")],
+        cwd: PKG_DIR,
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          PHONEBRIDGE_URL: denyWriteMock.url,
+          PHONEBRIDGE_TOKEN: TOKEN,
+          PHONEBRIDGE_WORKSPACE: featWorkspace,
+          HOME: denyHome2,
+          USERPROFILE: denyHome2,
+        },
+      });
+      const dwClient = new Client({ name: "phonebridge-smoke-write-deny", version: "0.3.0" });
+      await dwClient.connect(dwTransport);
+      try {
+        const dwRes = await dwClient.callTool({
+          name: "phonebridge_push",
+          arguments: { localPath: "push-src/hello.txt", path: "/docs/denied.txt" },
+        });
+        const dwPayload = JSON.parse(dwRes.content[0].text);
+        assert.equal(dwRes.isError, undefined);
+        assert.equal(dwPayload.ok, false, JSON.stringify(dwPayload));
+        assert.equal(dwPayload.status, "denied");
+        assert.equal(fs.existsSync(path.join(denyRoot, "Documents", "denied.txt")), false);
+        const dwAudit = await dwClient.callTool({ name: "phonebridge_audit", arguments: { action: "write.put.denied" } });
+        const dwAuditBody = JSON.parse(dwAudit.content[0].text);
+        assert.equal(dwAuditBody.entries.length, 1);
+        assert.equal(dwAuditBody.entries[0].ok, false);
+      } finally {
+        await dwClient.close();
+        denyWriteMock.child.kill();
+      }
+      pass("M3 write denied on phone: ok=false status=denied, no file created, audit write.put.denied");
+
+      // --- multi-device: two credentials with saved URLs, selectable by deviceId/name/index
+      const multiHome = path.join(featBase, "multi-home");
+      await fsp.mkdir(path.join(multiHome, ".phonebridge"), { recursive: true });
+      const featInfo = await (await fetch(`${featMock.url}/v1/info`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+      const mainInfo = await (await fetch(`${mock.url}/v1/info`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+      await fsp.writeFile(
+        path.join(multiHome, ".phonebridge", "config.json"),
+        JSON.stringify(
+          {
+            clientId: "multi-device-smoke",
+            credentials: [
+              { phoneDeviceId: mainInfo.deviceId, phoneName: "Smoke Phone", phonePlatform: "mock", token: TOKEN, pairedAt: "2026-01-01T00:00:00Z", url: mock.url },
+              { phoneDeviceId: featInfo.deviceId, phoneName: "Feature Phone", phonePlatform: "mock", token: TOKEN, pairedAt: "2026-01-02T00:00:00Z", url: featMock.url },
+            ],
+          },
+          null,
+          2,
+        ),
+      );
+      const multiTransport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(PKG_DIR, "dist", "index.js")],
+        cwd: PKG_DIR,
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          PHONEBRIDGE_URL: "",
+          PHONEBRIDGE_TOKEN: "",
+          PHONEBRIDGE_WORKSPACE: featWorkspace,
+          HOME: multiHome,
+          USERPROFILE: multiHome,
+        },
+      });
+      const multiClient = new Client({ name: "phonebridge-smoke-multi", version: "0.3.0" });
+      await multiClient.connect(multiTransport);
+      try {
+        const mcall = async (name, args = {}) => {
+          const res = await multiClient.callTool({ name, arguments: args });
+          return { res, payload: JSON.parse(res.content[0].text), isError: res.isError === true };
+        };
+        let mr = await mcall("phonebridge_status", {});
+        assert.equal(mr.payload.connected, true, JSON.stringify(mr.payload));
+        assert.equal(mr.payload.device.name, "Smoke Phone");
+        assert.equal(mr.payload.devices.length, 2);
+        assert.equal(mr.payload.devices[0].current, true);
+        assert.equal(mr.payload.devices[1].name, "Feature Phone");
+        assert.equal(mr.payload.paired, true);
+        mr = await mcall("phonebridge_list_dir", { path: "/downloads", device: "Feature Phone" });
+        assert.equal(mr.payload.entries.some((e) => e.name === "NewDir" || e.name === ".phonebridge-trash"), false);
+        mr = await mcall("phonebridge_status", { device: "Feature Phone" });
+        assert.equal(mr.payload.device.name, "Feature Phone");
+        mr = await mcall("phonebridge_list_dir", { path: "/", device: featInfo.deviceId });
+        assert.deepEqual(mr.payload.entries.map((e) => e.name), ["camera", "downloads", "docs", "inbox"]);
+        mr = await mcall("phonebridge_search", { query: "lines", device: "2" });
+        assert.equal(mr.isError, false);
+        assert.deepEqual(mr.payload.matches.map((m) => m.path), ["/docs/lines.txt"]);
+        mr = await mcall("phonebridge_status", { device: "no-such-phone" });
+        assert.equal(mr.isError, true);
+        assert.equal(mr.payload.error.code, "unknown_device");
+      } finally {
+        await multiClient.close();
+      }
+      pass("M3 multi-device: status lists paired phones; device param routes by name/deviceId/index");
+
+      // --- temporary share (TTL) advertises sessionExpiresAtMs and auto-stops
+      const ttlRoot = path.join(featBase, "ttl-phone");
+      await fsp.mkdir(path.join(ttlRoot, "Documents"), { recursive: true });
+      const ttlDisc = await freeUdpPort();
+      const ttlMock = await startMockPhone(ttlRoot, ttlDisc, { name: "TTL Phone", ttlMinutes: 0.03, noDiscovery: true });
+      const ttlInfo = await (await fetch(`${ttlMock.url}/v1/info`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+      assert.equal(typeof ttlInfo.sessionExpiresAtMs, "number");
+      assert.equal(ttlInfo.sessionExpiresAtMs > Date.now(), true);
+      await new Promise((resolve) => {
+        if (ttlMock.child.exitCode !== null) return resolve();
+        ttlMock.child.once("exit", resolve);
+        setTimeout(resolve, 5000);
+      });
+      assert.notEqual(ttlMock.child.exitCode, null);
+      pass("M2 temporary share: sessionExpiresAtMs exposed; server stops after TTL");
+
+      // --- pairing page (option B): local page shows code + pending status
+      const pageRoot = path.join(featBase, "page-phone");
+      await fsp.mkdir(path.join(pageRoot, "Documents"), { recursive: true });
+      const pageDisc = await freeUdpPort();
+      const pageMock = await startMockPhone(pageRoot, pageDisc, { name: "Page Phone", pairMode: "manual", noDiscovery: true });
+      const pageHome = path.join(featBase, "page-home");
+      await fsp.mkdir(pageHome, { recursive: true });
+      const pgTransport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(PKG_DIR, "dist", "index.js")],
+        cwd: PKG_DIR,
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          PHONEBRIDGE_URL: pageMock.url,
+          PHONEBRIDGE_TOKEN: "",
+          PHONEBRIDGE_WORKSPACE: featWorkspace,
+          PHONEBRIDGE_NO_BROWSER: "1",
+          HOME: pageHome,
+          USERPROFILE: pageHome,
+        },
+      });
+      const pgClient = new Client({ name: "phonebridge-smoke-page", version: "0.3.0" });
+      await pgClient.connect(pgTransport);
+      try {
+        const pgRes = await pgClient.callTool({ name: "phonebridge_pair", arguments: { waitMs: 0, openPage: true } });
+        const pgPayload = JSON.parse(pgRes.content[0].text);
+        assert.equal(pgPayload.paired, false, JSON.stringify(pgPayload));
+        assert.equal(pgPayload.status, "pending");
+        assert.equal(/^[0-9]{3} [0-9]{3}$/.test(pgPayload.code), true);
+        assert.equal(pgPayload.pageUrl.startsWith("http://127.0.0.1:"), true);
+        assert.equal(pgPayload.pageUrl.endsWith("/"), true);
+        const pageHtml = await (await fetch(pgPayload.pageUrl)).text();
+        assert.ok(pageHtml.includes("允许这台电脑访问"));
+        assert.ok(pageHtml.includes("000 000"));
+        const api = await (await fetch(pgPayload.pageUrl + "api/status")).json();
+        assert.equal(api.status, "pending");
+        assert.equal(api.code, pgPayload.code);
+      } finally {
+        await pgClient.close();
+        pageMock.child.kill();
+      }
+      pass("M2 pairing page: local page serves code + live status while pending");
+
+      // --- write disabled on the original (default) mock via MCP
+      const wdHome = path.join(featBase, "wd-home");
+      await fsp.mkdir(wdHome, { recursive: true });
+      const wdTransport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(PKG_DIR, "dist", "index.js")],
+        cwd: PKG_DIR,
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          PHONEBRIDGE_URL: mock.url,
+          PHONEBRIDGE_TOKEN: TOKEN,
+          PHONEBRIDGE_WORKSPACE: featWorkspace,
+          HOME: wdHome,
+          USERPROFILE: wdHome,
+        },
+      });
+      const wdClient = new Client({ name: "phonebridge-smoke-write-disabled", version: "0.3.0" });
+      await wdClient.connect(wdTransport);
+      try {
+        const wdRes = await wdClient.callTool({
+          name: "phonebridge_push",
+          arguments: { localPath: "push-src/hello.txt", path: "/docs/x.txt" },
+        });
+        const wdPayload = JSON.parse(wdRes.content[0].text);
+        assert.equal(wdRes.isError, true);
+        assert.equal(wdPayload.error.code, "write_disabled");
+        assert.match(wdPayload.error.hint, /允许电脑写入/);
+      } finally {
+        await wdClient.close();
+      }
+      pass("M3 push against writes-disabled phone -> write_disabled with hint");
+    } finally {
+      await featClient.close().catch(() => undefined);
+      featMock.child.kill();
+    }
 
     console.log(`\nSMOKE OK — ${checks} checks passed`);
     void serverLog;

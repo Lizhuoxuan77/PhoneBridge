@@ -14,6 +14,7 @@ data class SharedRootSpec(
     val docId: String,
     val name: String,
     val alias: String,
+    val writable: Boolean = false,
 )
 
 /**
@@ -43,7 +44,7 @@ class ShareStore(private val prefs: SharedPreferences) {
                 if (out.any { it.treeUri == tree && it.docId == doc }) continue
                 val alias = o.optString("alias").takeIf { it.isNotEmpty() && !it.contains('/') } ?: "dir"
                 val name = o.optString("name").takeIf { it.isNotEmpty() } ?: alias
-                out.add(SharedRootSpec(tree, doc, name, alias))
+                out.add(SharedRootSpec(tree, doc, name, alias, o.optBoolean("writable", false)))
             }
         } catch (_: Exception) {
             // Corrupt prefs: treat as empty so the owner can re-pick folders.
@@ -59,7 +60,8 @@ class ShareStore(private val prefs: SharedPreferences) {
                     .put("tree", r.treeUri)
                     .put("doc", r.docId)
                     .put("name", r.name)
-                    .put("alias", r.alias),
+                    .put("alias", r.alias)
+                    .put("writable", r.writable),
             )
         }
         prefs.edit().putString(KEY_ROOTS, arr.toString()).apply()

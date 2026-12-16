@@ -23,6 +23,14 @@ export default class EntryAbility extends UIAbility {
     LinkController.get().handleWant(want);
   }
 
+  onForeground(): void {
+    LinkController.get().setUiForeground(true);
+  }
+
+  onBackground(): void {
+    LinkController.get().setUiForeground(false);
+  }
+
   onWindowStageCreate(windowStage: window.WindowStage): void {
     this.ready.then(() => {
       windowStage.loadContent('pages/Index', (err) => {

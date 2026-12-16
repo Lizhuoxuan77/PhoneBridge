@@ -1,5 +1,6 @@
 package dev.phonebridge.service
 
+import dev.phonebridge.protocol.AuditLog
 import dev.phonebridge.runtime.LinkLog
 import dev.phonebridge.runtime.StatusStore
 import dev.phonebridge.storage.AppSettings
@@ -14,4 +15,7 @@ interface LinkHost {
     val linkLog: LinkLog
     val appSettings: AppSettings
     val shareStore: ShareStore
+    val pairing: PairingController
+    val writeApprovals: WriteApprovalController
+    val audit: AuditLog
 }

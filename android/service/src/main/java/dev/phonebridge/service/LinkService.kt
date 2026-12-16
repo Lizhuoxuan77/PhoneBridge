@@ -99,6 +99,7 @@ class LinkService : Service() {
     override fun onDestroy() {
         host.statusStore.removeListener(statusListener)
         orchestrator.stop()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
     }
 

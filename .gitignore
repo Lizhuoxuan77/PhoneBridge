@@ -31,3 +31,6 @@ harmony/entry/build/
 harmony/entry/.preview/
 harmony/build/
 harmony/oh-package-lock.json5
+
+# local agent workspace
+.workbuddy/

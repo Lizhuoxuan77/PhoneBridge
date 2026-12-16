@@ -1,10 +1,21 @@
 // PhoneBridge 鸿蒙端协议与纯逻辑单元测试。
 // 由 tests/run-tests.mjs 把 entry/src/main/ets 下的纯逻辑 .ets 复制成 .ts 后，用 Node 24 原生 TS 支持运行。
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, hkdfSync, randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 
 import { ProtocolError } from '../entry/src/main/ets/phonebridge/protocol/ProtocolError';
+import {
+  base64Decode,
+  base64Encode,
+  base64UrlEncodeNoPad,
+  formatSas,
+  hexEncode,
+  hkdfSha256,
+  hmacSha256,
+  sasCode,
+  sha256HexText
+} from '../entry/src/main/ets/phonebridge/protocol/PairingKdf';
 import { VirtualPath } from '../entry/src/main/ets/phonebridge/protocol/VirtualPath';
 import { RangeKind, parseRange } from '../entry/src/main/ets/phonebridge/protocol/HttpRange';
 import { encodeUtf8, decodeUtf8, containsNul, toHex } from '../entry/src/main/ets/phonebridge/protocol/Utf8';
@@ -14,7 +25,18 @@ import { entryJson, infoJson, rootInfoJson } from '../entry/src/main/ets/phonebr
 import { discoveryReplyJson, DISCOVERY_PROBE } from '../entry/src/main/ets/phonebridge/protocol/DiscoveryProtocol';
 import { encodeAdvert, gattInfoJson } from '../entry/src/main/ets/phonebridge/protocol/BleRendezvous';
 import { parseRequestHead } from '../entry/src/main/ets/phonebridge/protocol/HttpParse';
-import { ProtocolRouter, jsonErrorResponse } from '../entry/src/main/ets/phonebridge/protocol/ProtocolRouter';
+import {
+  ProtocolRouter,
+  PairingHandler,
+  RouterOptions,
+  defaultRouterOptions,
+  jsonErrorResponse
+} from '../entry/src/main/ets/phonebridge/protocol/ProtocolRouter';
+import { AuditLog } from '../entry/src/main/ets/phonebridge/protocol/AuditLog';
+import { WriteApprovalManager } from '../entry/src/main/ets/phonebridge/service/WriteApprovalManager';
+import { BuiltIndex } from '../entry/src/main/ets/phonebridge/protocol/FileIndex';
+import { buildStoreZip, crc32, ZipSource } from '../entry/src/main/ets/phonebridge/protocol/StoreZip';
+import { decodeText, parseLineSpec, selectLines, normalizeEncoding } from '../entry/src/main/ets/phonebridge/protocol/TextCodec';
 import { LinkStatus, ComponentState, P2pPhase, RootBadge } from '../entry/src/main/ets/phonebridge/service/LinkStatus';
 import { buildHomeModel, ServicePhase } from '../entry/src/main/ets/phonebridge/model/HomeModel';
 import { dedupeFileName, sanitizeFileName, splitExtension } from '../entry/src/main/ets/phonebridge/storage/FileNaming';
@@ -123,6 +145,18 @@ class FakeRootFs implements RootFs {
     return data.slice(offset, Math.min(data.length, offset + maxBytes));
   }
 
+  writeFile(relative: string[], data: Uint8Array, overwrite: boolean): FsNode {
+    throw new ProtocolError(400, 'read_only', 'read-only test root');
+  }
+
+  mkdir(relative: string[], parents: boolean): FsNode {
+    throw new ProtocolError(400, 'read_only', 'read-only test root');
+  }
+
+  move(from: string[], to: string[], overwrite: boolean): FsNode {
+    throw new ProtocolError(400, 'read_only', 'read-only test root');
+  }
+
   private join(a: string, b: string): string {
     return a + '/' + b;
   }
@@ -148,7 +182,7 @@ class FakeRootFs implements RootFs {
   }
 }
 
-function makeRouter(): ProtocolRouter {
+function makeRouter(pairing?: PairingHandler | null, validator?: ((token: string) => boolean) | null): ProtocolRouter {
   const tree = makeTree();
   const blobs = (tree as unknown as { blobContent: Map<string, Uint8Array> }).blobContent;
   const bigNode = (tree as unknown as { bigNode: FsNode }).bigNode;
@@ -158,7 +192,7 @@ function makeRouter(): ProtocolRouter {
     new ServedRoot('files', 'Download', new FakeRootFs(filesRoot, '/files', blobs, bigNode)),
     new ServedRoot('camera', 'Camera', new FakeRootFs(cameraRoot, '/camera', blobs, bigNode))
   ];
-  return new ProtocolRouter(roots, 'tok123', 'harmony-test', 'Test Phone', 'harmony');
+  return new ProtocolRouter(roots, 'tok123', 'harmony-test', 'Test Phone', 'harmony', pairing, validator);
 }
 
 const TOKEN = 'tok123';
@@ -295,13 +329,15 @@ test('entryJson shapes follow protocol and omit unknown fields', () => {
 });
 
 test('infoJson carries protoVersion, roots and limits, never token', () => {
-  const json = JSON.stringify(infoJson('0.1', 'harmony-abc', 'Pura 80', 'harmony',
+  const json = JSON.stringify(infoJson('0.3', 'harmony-abc', 'Pura 80', 'harmony',
     [rootInfoJson('files', 'Download'), rootInfoJson('camera', 'Camera')], 12345));
-  assert.ok(json.includes('"protoVersion":"0.1"'));
+  assert.ok(json.includes('"protoVersion":"0.3"'));
   assert.equal(json,
-    '{"protoVersion":"0.1","deviceId":"harmony-abc","deviceName":"Pura 80","platform":"harmony",' +
-    '"roots":[{"alias":"files","name":"Download","path":"/files"},{"alias":"camera","name":"Camera","path":"/camera"}],' +
-    '"limits":{"maxTextReadBytes":262144,"maxTextFileBytes":1048576,"maxListLimit":1000,"maxSearchLimit":500},"timeMs":12345}');
+    '{"protoVersion":"0.3","deviceId":"harmony-abc","deviceName":"Pura 80","platform":"harmony",' +
+    '"capabilities":{"pairing":"ecdh-p256-sas-v1","recent":true,"thumbnail":true,"searchFilters":true,"index":true,"zip":true,"inbox":true,"audit":true,"writes":true,"textEncodings":["utf-8","gbk","utf-16le","utf-16be"]},' +
+    '"roots":[{"alias":"files","name":"Download","path":"/files","status":"ok","writable":false},{"alias":"camera","name":"Camera","path":"/camera","status":"ok","writable":false}],' +
+    '"limits":{"maxTextReadBytes":262144,"maxTextFileBytes":1048576,"maxListLimit":1000,"maxSearchLimit":500,"maxRecentLimit":200,"maxWriteBytes":67108864,"maxZipFiles":20,"maxZipBytes":268435456},"timeMs":12345}');
+  assert.ok(!json.includes('token'));
 });
 
 test('discovery reply and advert bytes match docs/protocol.md', () => {
@@ -370,13 +406,13 @@ test('auth: missing or wrong bearer token is 401; status JSON never leaks token'
   assert.equal(parsed.roots[0].path, '/files');
 });
 
-test('methods: write ops on /v1/fs/* are read_only, other non-GET is 405', () => {
+test('methods: write ops without approval queue are write_disabled, other non-GET is 405', () => {
   const router = makeRouter();
   const put = method(router, 'PUT', '/v1/fs/content?path=/files/readme.md');
-  assert.equal(put.status, 400);
-  assert.equal(parseBody(put.body).error.code, 'read_only');
+  assert.equal(put.status, 403);
+  assert.equal(parseBody(put.body).error.code, 'write_disabled');
   const del = method(router, 'DELETE', '/v1/fs/content?path=/files/readme.md');
-  assert.equal(del.status, 400);
+  assert.equal(del.status, 405);
   const post = method(router, 'POST', '/v1/info');
   assert.equal(post.status, 405);
   assert.equal(parseBody(post.body).error.code, 'method_not_allowed');
@@ -621,4 +657,553 @@ test('FileNaming: sanitize, split extension and dedupe', () => {
   assert.equal(dedupeFileName('a.txt', new Set(['a.txt'])), 'a-2.txt');
   assert.equal(dedupeFileName('a.txt', new Set(['a.txt', 'a-2.txt'])), 'a-3.txt');
   assert.equal(dedupeFileName('photo', new Set(['photo'])), 'photo-2');
+});
+
+test('PairingKdf: HMAC, HKDF, SAS, base64 and hex match node:crypto', () => {  const key = randomBytes(40);
+  const msg = encodeUtf8('hello pair');
+  const mac = hmacSha256(new Uint8Array(key), msg);
+  assert.deepEqual(mac, new Uint8Array(createHmac('sha256', key).update(msg).digest()));
+
+  const shared = randomBytes(32);
+  const salt = encodeUtf8('pair-abc');
+  const info = encodeUtf8('phonebridge-token');
+  const derived = hkdfSha256(new Uint8Array(shared), salt, info, 32);
+  const expected = new Uint8Array(hkdfSync('sha256', shared, salt, info, 32) as ArrayBuffer);
+  assert.deepEqual(derived, expected);
+
+  const sas = sasCode(new Uint8Array(shared), 'pair-abc');
+  assert.equal(sas.length, 6);
+  // Same derivation as the Node/Android implementation used by mock-phone.
+  const sasBytes = new Uint8Array(hkdfSync('sha256', shared, encodeUtf8('pair-abc'), encodeUtf8('phonebridge-sas'), 4) as ArrayBuffer);
+  const sasView = new DataView(sasBytes.buffer, sasBytes.byteOffset, sasBytes.byteLength);
+  const expectedSas = String(sasView.getUint32(0, false) % 1000000).padStart(6, '0');
+  assert.equal(sas, expectedSas);
+  assert.equal(formatSas(sas), sas.slice(0, 3) + ' ' + sas.slice(3));
+  assert.equal(sha256HexText('abc'), createHash('sha256').update('abc').digest('hex'));
+
+  for (const len of [0, 1, 2, 3, 7, 32, 65]) {
+    const raw = randomBytes(len);
+    const b64 = base64Encode(new Uint8Array(raw));
+    assert.equal(b64, raw.toString('base64'));
+    assert.deepEqual(base64Decode(b64), new Uint8Array(raw));
+    assert.equal(base64UrlEncodeNoPad(new Uint8Array(raw)), raw.toString('base64url'));
+  }
+  assert.equal(hexEncode(new Uint8Array([0, 15, 255])), '000fff');
+});
+
+test('search filters, sort, recent endpoint and pairing routes', () => {
+  const router = makeRouter();
+  const jpg = parseBody(get(router, '/v1/fs/search?q=img&ext=image').body);
+  assert.deepEqual(jpg.matches.map((m: any) => m.path), ['/camera/Camera/IMG_0001.jpg']);
+  assert.equal(jpg.total, 1);
+  const sized = parseBody(get(router, '/v1/fs/search?q=md&kind=file&minSize=15&maxSize=25').body);
+  assert.deepEqual(sized.matches.map((m: any) => m.path), ['/files/readme.md']);
+  const sorted = parseBody(get(router, '/v1/fs/search?q=txt&kind=file&sort=size&limit=1').body);
+  assert.equal(sorted.matches[0].name, 'big.txt');
+  assert.equal(sorted.truncated, true);
+  assert.ok(sorted.total > 1);
+
+  const recent = parseBody(get(router, '/v1/fs/recent?ext=image').body);
+  assert.deepEqual(recent.matches.map((m: any) => m.path), ['/camera/Camera/IMG_0001.jpg']);
+  const recentLimited = parseBody(get(router, '/v1/fs/recent?limit=1').body);
+  assert.equal(recentLimited.matches.length, 1);
+  assert.equal(recentLimited.total > 1, true);
+
+  // Pairing routes bypass bearer auth and delegate to the handler
+  const calls: string[] = [];
+  const handler: PairingHandler = {
+    handleRequest(body: string, ip: string): string {
+      calls.push('req|' + body + '|' + ip);
+      return '{"v":1,"pairId":"p1"}';
+    },
+    handleStatus(pairId: string, waitMs: number): string {
+      calls.push('status|' + pairId + '|' + waitMs);
+      return '{"status":"pending"}';
+    }
+  };
+  const pairRouter = makeRouter(handler, (t: string): boolean => t === 'devtok');
+  const post = parseRequestHead('POST /v1/pair/request HTTP/1.1\r\ncontent-length: 12\r\n\r\n');
+  post.body = encodeUtf8('{"v":1,"x":1}');
+  post.remoteIp = '192.168.1.9';
+  const postRes = pairRouter.handle(post);
+  assert.equal(postRes.status, 200);
+  assert.equal(bodyText(postRes.body), '{"v":1,"pairId":"p1"}');
+  assert.equal(calls[0], 'req|{"v":1,"x":1}|192.168.1.9');
+
+  const st = pairRouter.handle(parseRequestHead('GET /v1/pair/status?pairId=p1&wait=25000 HTTP/1.1\r\n\r\n'));
+  assert.equal(bodyText(st.body), '{"status":"pending"}');
+  assert.equal(calls[1], 'status|p1|25000');
+  const badWait = pairRouter.handle(parseRequestHead('GET /v1/pair/status?pairId=p1&wait=99999 HTTP/1.1\r\n\r\n'));
+  assert.equal(badWait.status, 400);
+  assert.equal(parseBody(badWait.body).error.code, 'bad_request');
+  // Device token validator accepts paired device tokens while legacy token still works
+  const okDev = parseRequestHead('GET /v1/info HTTP/1.1\r\nauthorization: Bearer devtok\r\n\r\n');
+  assert.equal(pairRouter.handle(okDev).status, 200);
+  const bad = parseRequestHead('GET /v1/info HTTP/1.1\r\nauthorization: Bearer nope\r\n\r\n');
+  assert.equal(pairRouter.handle(bad).status, 401);
+  const okLegacy = parseRequestHead('GET /v1/info HTTP/1.1\r\nauthorization: Bearer tok123\r\n\r\n');
+  assert.equal(pairRouter.handle(okLegacy).status, 200);
+});
+
+
+// ---------------------------------------------------------------------------
+// M2 / M3: encodings, index, zip, inbox, writes approval, audit
+// ---------------------------------------------------------------------------
+
+interface MemEntry {
+  data: Uint8Array;
+  dir: boolean;
+  mtime: number;
+}
+
+class MemFs implements RootFs {
+  files: Map<string, MemEntry> = new Map<string, MemEntry>();
+  basePath: string;
+
+  constructor(basePath: string) {
+    this.basePath = basePath;
+    this.files.set('', { data: new Uint8Array(0), dir: true, mtime: 1000 });
+  }
+
+  put(path: string, data: Uint8Array, mtime: number = 2000): void {
+    const parts = path.split('/');
+    let cur = '';
+    for (let i = 0; i < parts.length - 1; i++) {
+      cur = cur.length === 0 ? parts[i] : cur + '/' + parts[i];
+      if (!this.files.has(cur)) {
+        this.files.set(cur, { data: new Uint8Array(0), dir: true, mtime: 1000 });
+      }
+    }
+    this.files.set(path, { data: data.slice(), dir: false, mtime: mtime });
+  }
+
+  private nodeOf(path: string): FsNode | null {
+    const e = this.files.get(path);
+    if (e === undefined) {
+      return null;
+    }
+    const name = path.length === 0 ? 'root' : path.substring(path.lastIndexOf('/') + 1);
+    const mime = e.dir ? 'inode/directory' : (name.endsWith('.jpg') ? 'image/jpeg' : 'text/plain');
+    return new FsNode(this.basePath + (path.length === 0 ? '' : '/' + path), name, e.dir,
+      e.dir ? 0 : e.data.length, e.mtime, mime);
+  }
+
+  private pathOf(node: FsNode): string {
+    const prefix = this.basePath;
+    if (node.locator === prefix) {
+      return '';
+    }
+    return node.locator.startsWith(prefix + '/') ? node.locator.substring(prefix.length + 1) : node.locator;
+  }
+
+  rootNode(): FsNode {
+    return this.nodeOf('') as FsNode;
+  }
+
+  children(dir: FsNode): FsNode[] {
+    const base = this.pathOf(dir);
+    if (!this.files.has(base) || !(this.files.get(base) as MemEntry).dir) {
+      return [];
+    }
+    const out: FsNode[] = [];
+    const prefix = base.length === 0 ? '' : base + '/';
+    this.files.forEach((_v: MemEntry, k: string) => {
+      if (k.length === 0 || !k.startsWith(prefix)) {
+        return;
+      }
+      const rest = k.substring(prefix.length);
+      if (rest.length > 0 && rest.indexOf('/') < 0) {
+        const n = this.nodeOf(k);
+        if (n !== null) {
+          out.push(n);
+        }
+      }
+    });
+    return out;
+  }
+
+  resolve(relative: string[]): FsNode | null {
+    return this.nodeOf(relative.join('/'));
+  }
+
+  readRange(node: FsNode, offset: number, maxBytes: number): Uint8Array {
+    const e = this.files.get(this.pathOf(node));
+    if (e === undefined || e.dir) {
+      return new Uint8Array(0);
+    }
+    return e.data.slice(offset, Math.min(e.data.length, offset + Math.max(0, maxBytes)));
+  }
+
+  writeFile(relative: string[], data: Uint8Array, overwrite: boolean): FsNode {
+    const key = relative.join('/');
+    const parentKey = relative.slice(0, relative.length - 1).join('/');
+    const parent = this.files.get(parentKey);
+    if (parent === undefined) {
+      throw new ProtocolError(404, 'not_found', 'parent missing');
+    }
+    if (!parent.dir) {
+      throw new ProtocolError(400, 'not_a_directory', 'parent is not a directory');
+    }
+    const existing = this.files.get(key);
+    if (existing !== undefined) {
+      if (existing.dir) {
+        throw new ProtocolError(400, 'not_a_file', 'target is a directory');
+      }
+      if (!overwrite) {
+        throw new ProtocolError(409, 'already_exists', 'already exists');
+      }
+    }
+    this.files.set(key, { data: data.slice(), dir: false, mtime: Date.now() });
+    return this.nodeOf(key) as FsNode;
+  }
+
+  mkdir(relative: string[], parents: boolean): FsNode {
+    const key = relative.join('/');
+    if (this.files.has(key)) {
+      throw new ProtocolError(409, 'already_exists', 'already exists');
+    }
+    const parentKey = relative.slice(0, relative.length - 1).join('/');
+    if (!parents && !this.files.has(parentKey)) {
+      throw new ProtocolError(404, 'not_found', 'parent missing');
+    }
+    this.put(key + '/.keep', new Uint8Array(0));
+    this.files.delete(key + '/.keep');
+    this.files.set(key, { data: new Uint8Array(0), dir: true, mtime: Date.now() });
+    return this.nodeOf(key) as FsNode;
+  }
+
+  move(from: string[], to: string[], overwrite: boolean): FsNode {
+    const fromKey = from.join('/');
+    const toKey = to.join('/');
+    const src = this.files.get(fromKey);
+    if (src === undefined) {
+      throw new ProtocolError(404, 'not_found', 'source missing');
+    }
+    const toParent = to.slice(0, to.length - 1).join('/');
+    if (!this.files.has(toParent)) {
+      throw new ProtocolError(404, 'not_found', 'destination parent missing');
+    }
+    if (this.files.has(toKey)) {
+      if (!overwrite) {
+        throw new ProtocolError(409, 'already_exists', 'destination exists');
+      }
+      const remove: string[] = [];
+      this.files.forEach((_v: MemEntry, k: string) => {
+        if (k === toKey || k.startsWith(toKey + '/')) {
+          remove.push(k);
+        }
+      });
+      for (const k of remove) {
+        this.files.delete(k);
+      }
+    }
+    const moved: [string, MemEntry][] = [];
+    this.files.forEach((v: MemEntry, k: string) => {
+      if (k === fromKey || k.startsWith(fromKey + '/')) {
+        moved.push([k, v]);
+      }
+    });
+    for (const [k, v] of moved) {
+      this.files.delete(k);
+    }
+    for (const [k, v] of moved) {
+      const nk = toKey + k.substring(fromKey.length);
+      this.files.set(nk, v);
+    }
+    return this.nodeOf(toKey) as FsNode;
+  }
+}
+
+function makeMemRouter(withWrites: boolean): { router: ProtocolRouter; fs: MemFs; approval: WriteApprovalManager; audit: AuditLog } {
+  const fs = new MemFs('/files');
+  fs.put('lines.txt', encodeUtf8('line one\nline two\nline three\nline four\nline five\n'));
+  fs.put('sub/a.txt', encodeUtf8('aaa'), 4000);
+  fs.put('pic.jpg', new Uint8Array([1, 2, 3, 4, 5, 6]), 3000);
+  const gbk = new Uint8Array([0xc4, 0xe3, 0xba, 0xc3, 0x0a, 0xb5, 0xda, 0xb6, 0xfe, 0xd0, 0xd0, 0x0a]);
+  fs.put('gbk.txt', gbk);
+  const utf16 = new Uint8Array([0xff, 0xfe]);
+  const textBytes = encodeUtf16Le('第一行\nsecond line\n第三行\n');
+  const merged = new Uint8Array(utf16.length + textBytes.length);
+  merged.set(utf16, 0);
+  merged.set(textBytes, utf16.length);
+  fs.put('utf16.txt', merged);
+
+  const inbox = new MemFs('/inbox');
+  inbox.put('shared.txt', encodeUtf8('shared!\n'));
+  inbox.put('clip.jpg', new Uint8Array([9, 8, 7]));
+
+  const audit = new AuditLog();
+  const approval = new WriteApprovalManager(audit);
+  const opts: RouterOptions = defaultRouterOptions();
+  opts.indexEnabled = true;
+  opts.audit = audit;
+  opts.gbkDecoder = (b: Uint8Array): string => new TextDecoder('gbk').decode(b);
+  if (withWrites) {
+    opts.approval = approval;
+  }
+  const roots: ServedRoot[] = [
+    new ServedRoot('files', 'Files', fs, true),
+    new ServedRoot('inbox', '收件箱', inbox, false)
+  ];
+  const router = new ProtocolRouter(roots, TOKEN, 'harmony-test', 'Test Phone', 'harmony', null, null, opts);
+  return { router, fs, approval, audit };
+}
+
+function encodeUtf16Le(text: string): Uint8Array {
+  const out = new Uint8Array(text.length * 2);
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    out[i * 2] = code & 0xff;
+    out[i * 2 + 1] = (code >> 8) & 0xff;
+  }
+  return out;
+}
+
+function send(router: ProtocolRouter, m: string, target: string, body: Uint8Array | null = null,
+  headers: Record<string, string> | null = null) {
+  const h: Record<string, string> = { authorization: 'Bearer ' + TOKEN };
+  if (headers !== null) {
+    for (const k of Object.keys(headers)) {
+      h[k] = headers[k];
+    }
+  }
+  if (body !== null) {
+    h['content-length'] = String(body.length);
+  }
+  let head = m + ' ' + target + ' HTTP/1.1\r\n';
+  for (const k of Object.keys(h)) {
+    head += k + ': ' + h[k] + '\r\n';
+  }
+  const req = parseRequestHead(head + '\r\n');
+  req.body = body === null ? new Uint8Array(0) : body;
+  req.remoteIp = '127.0.0.1';
+  return router.handle(req);
+}
+
+test('M2 TextCodec: GBK / UTF-16 BOM and line ranges', () => {
+  assert.equal(normalizeEncoding('utf8'), 'utf-8');
+  expectProtocolError(() => normalizeEncoding('latin1'), 400, 'bad_request');
+  const gbk = new Uint8Array([0xc4, 0xe3, 0xba, 0xc3, 0x0a, 0xb5, 0xda, 0xb6, 0xfe, 0xd0, 0xd0, 0x0a]);
+  const d = decodeText(gbk, 'gbk', (b: Uint8Array): string => new TextDecoder('gbk').decode(b));
+  assert.equal(d.encoding, 'gbk');
+  assert.equal(d.text, '你好\n第二行\n');
+  const auto = decodeText(new Uint8Array([0xff, 0xfe, 0x2c, 0x7b]), 'auto');
+  assert.equal(auto.encoding, 'utf-16le');
+  assert.equal(auto.text, '第');
+  const sel = selectLines('a\nb\nc\nd\n', parseLineSpec('2-3') as any);
+  assert.equal(sel.text, 'b\nc');
+  assert.equal(sel.totalLines, 4);
+  assert.equal(selectLines('a\nb\nc\nd\n', parseLineSpec('3-') as any).text, 'c\nd');
+  assert.equal(selectLines('a\nb\nc\nd\n', parseLineSpec('2') as any).text, 'b');
+  assert.equal(selectLines('a\nb\nc\nd\n', parseLineSpec('9-') as any).text, '');
+  expectProtocolError(() => parseLineSpec('x'), 400, 'bad_request');
+});
+
+test('M2 read_text endpoint: encodings + line ranges', () => {
+  const { router } = makeMemRouter(true);
+  const r1 = parseBody(get(router, '/v1/fs/read_text?path=/files/lines.txt&lines=2-3').body);
+  assert.equal(r1.text, 'line two\nline three');
+  assert.equal(r1.lineStart, 2);
+  assert.equal(r1.lineEnd, 3);
+  assert.equal(r1.totalLines, 5);
+  assert.equal(r1.encoding, 'utf-8');
+  const r2 = parseBody(get(router, '/v1/fs/read_text?path=/files/gbk.txt&encoding=gbk&lines=1-2').body);
+  assert.equal(r2.encoding, 'gbk');
+  assert.equal(r2.text, '你好\n第二行');
+  const r3 = parseBody(get(router, '/v1/fs/read_text?path=/files/utf16.txt&lines=1-3').body);
+  assert.equal(r3.encoding, 'utf-16le');
+  assert.equal(r3.text, '第一行\nsecond line\n第三行');
+  const bad = get(router, '/v1/fs/read_text?path=/files/lines.txt&lines=abc');
+  assert.equal(bad.status, 400);
+  assert.equal(parseBody(bad.body).error.code, 'bad_request');
+});
+
+test('M2 index: search/recent use index, rebuild + invalidation', () => {
+  const { router, fs, approval } = makeMemRouter(true);
+  let r = parseBody(get(router, '/v1/fs/search?q=lines').body);
+  assert.equal(r.source, 'index');
+  assert.deepEqual(r.matches.map((m: any) => m.path), ['/files/lines.txt']);
+  r = parseBody(get(router, '/v1/fs/recent?limit=1').body);
+  assert.equal(r.source, 'index');
+  assert.equal(r.matches[0].path, '/files/sub/a.txt');
+  const status = parseBody(get(router, '/v1/index/status').body);
+  assert.equal(status.enabled, true);
+  assert.equal(status.ready, true);
+  assert.equal(status.entries, 8);
+  const rebuilt = parseBody(send(router, 'POST', '/v1/index/rebuild', encodeUtf8('{}'),
+    { 'content-type': 'application/json' }).body);
+  assert.equal(rebuilt.ok, true);
+  // write via PUT+approval invalidates index
+  const put = send(router, 'PUT', '/v1/fs/content?path=/files/fresh.txt', encodeUtf8('fresh'));
+  assert.equal(put.status, 202);
+  const pending = parseBody(put.body);
+  assert.equal(pending.status, 'pending');
+  assert.equal(approval.approve(pending.approvalId), true);
+  r = parseBody(get(router, '/v1/fs/search?q=fresh').body);
+  assert.equal(r.source, 'index');
+  assert.equal(r.matches.length, 1);
+  assert.equal(r.matches[0].path, '/files/fresh.txt');
+  void fs;
+});
+
+test('M2 zip: store zip structure and validation', () => {
+  const { router } = makeMemRouter(true);
+  const body = encodeUtf8(JSON.stringify({ paths: ['/files/lines.txt', '/files/sub/a.txt'] }));
+  const res = send(router, 'POST', '/v1/fs/zip', body, { 'content-type': 'application/json' });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Content-Type'), 'application/zip');
+  const zip = res.body as Uint8Array;
+  assert.equal(zip[0], 0x50);
+  assert.equal(zip[1], 0x4b);
+  const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
+  assert.equal(view.getUint32(0, true), 0x04034b50);
+  const eocd = zip.length - 22;
+  assert.equal(view.getUint32(eocd, true), 0x06054b50);
+  assert.equal(view.getUint16(eocd + 10, true), 2);
+  assert.equal(parseBody(send(router, 'POST', '/v1/fs/zip', encodeUtf8(JSON.stringify({ paths: [] }))).body).error.code, 'bad_request');
+  assert.equal(send(router, 'POST', '/v1/fs/zip', encodeUtf8(JSON.stringify({ paths: ['/files/nope.txt'] }))).status, 404);
+  assert.equal(crc32(encodeUtf8('123456789')), 0xcbf43926);
+  // pure buildStoreZip sanity
+  const built = buildStoreZip([new ZipSource('a/b.txt', encodeUtf8('hi'), 1000)]);
+  assert.equal(built[0], 0x50);
+});
+
+test('M3 writes: approval queue, validation errors, trash, inbox clear, audit', () => {
+  const { router, fs, approval, audit } = makeMemRouter(true);
+  // PUT -> 202 pending, approve -> file written
+  let res = send(router, 'PUT', '/v1/fs/content?path=/files/new.txt', encodeUtf8('hello'));
+  assert.equal(res.status, 202);
+  let pending = parseBody(res.body);
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.action, 'write.put');
+  assert.equal(approval.pendingSnapshot().length, 1);
+  assert.equal(approval.approve(pending.approvalId), true);
+  let st = parseBody(get(router, '/v1/fs/approval?approvalId=' + pending.approvalId).body);
+  assert.equal(st.status, 'approved');
+  assert.equal(st.result.size, 5);
+  assert.equal(decodeUtf8(fs.readRange(fs.resolve(['new.txt']) as FsNode, 0, 100)), 'hello');
+  // conflict without overwrite
+  res = send(router, 'PUT', '/v1/fs/content?path=/files/new.txt', encodeUtf8('x'));
+  assert.equal(res.status, 409);
+  assert.equal(parseBody(res.body).error.code, 'already_exists');
+  // overwrite ok
+  res = send(router, 'PUT', '/v1/fs/content?path=/files/new.txt&overwrite=1', encodeUtf8('hello2'));
+  pending = parseBody(res.body);
+  assert.equal(approval.approve(pending.approvalId), true);
+  st = parseBody(get(router, '/v1/fs/approval?approvalId=' + pending.approvalId).body);
+  assert.equal(st.result.overwritten, true);
+  // deny keeps phone unchanged
+  res = send(router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/files/NewDir/Sub' })));
+  assert.equal(res.status, 202);
+  pending = parseBody(res.body);
+  assert.equal(approval.deny(pending.approvalId), true);
+  st = parseBody(get(router, '/v1/fs/approval?approvalId=' + pending.approvalId).body);
+  assert.equal(st.status, 'denied');
+  assert.equal(fs.resolve(['NewDir']), null);
+  // mkdir approve
+  res = send(router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/files/NewDir/Sub' })));
+  pending = parseBody(res.body);
+  assert.equal(approval.approve(pending.approvalId), true);
+  assert.notEqual(fs.resolve(['NewDir', 'Sub']), null);
+  // move cross root + rename + overwrite
+  res = send(router, 'POST', '/v1/fs/move', encodeUtf8(JSON.stringify({ from: '/files/new.txt', to: '/inbox/new.txt' })));
+  assert.equal(res.status, 400);
+  assert.equal(parseBody(res.body).error.code, 'cross_root');
+  res = send(router, 'POST', '/v1/fs/move', encodeUtf8(JSON.stringify({ from: '/files/new.txt', to: '/files/Renamed.txt' })));
+  pending = parseBody(res.body);
+  assert.equal(approval.approve(pending.approvalId), true);
+  assert.equal(fs.resolve(['new.txt']), null);
+  assert.notEqual(fs.resolve(['Renamed.txt']), null);
+  // delete non-empty dir needs recursive
+  res = send(router, 'POST', '/v1/fs/delete', encodeUtf8(JSON.stringify({ path: '/files/sub' })));
+  assert.equal(res.status, 409);
+  assert.equal(parseBody(res.body).error.code, 'not_empty');
+  res = send(router, 'POST', '/v1/fs/delete', encodeUtf8(JSON.stringify({ path: '/files/sub', recursive: true })));
+  pending = parseBody(res.body);
+  assert.equal(approval.approve(pending.approvalId), true);
+  st = parseBody(get(router, '/v1/fs/approval?approvalId=' + pending.approvalId).body);
+  assert.ok(st.result.trashedTo.startsWith('/files/.phonebridge-trash/'));
+  assert.equal(fs.resolve(['sub']), null);
+  // trash hidden from list/search
+  const listRes = parseBody(get(router, '/v1/fs/list?path=/files').body);
+  assert.equal(listRes.entries.some((e: any) => e.name === '.phonebridge-trash'), false);
+  assert.equal(get(router, '/v1/fs/stat?path=/files/.phonebridge-trash').status, 404);
+  // cannot delete root
+  res = send(router, 'POST', '/v1/fs/delete', encodeUtf8(JSON.stringify({ path: '/files' })));
+  assert.equal(res.status, 400);
+  assert.equal(parseBody(res.body).error.code, 'cannot_delete_root');
+  // inbox ephemeral file + clear
+  const inboxFs = (router as any).roots[1].fs as MemFs;
+  inboxFs.put('extra.txt', encodeUtf8('extra'));
+  res = send(router, 'POST', '/v1/inbox/clear', encodeUtf8('{}'), { 'content-type': 'application/json' });
+  assert.equal(res.status, 202);
+  pending = parseBody(res.body);
+  assert.equal(pending.action, 'inbox.clear');
+  assert.equal(approval.approve(pending.approvalId), true);
+  st = parseBody(get(router, '/v1/fs/approval?approvalId=' + pending.approvalId).body);
+  assert.equal(st.result.removed, 3);
+  const inboxList = parseBody(get(router, '/v1/fs/list?path=/inbox').body);
+  assert.deepEqual(inboxList.entries, []);
+  // audit
+  const auditBody = parseBody(get(router, '/v1/audit?limit=100').body);
+  assert.equal(auditBody.total >= 7, true);
+  const actions = auditBody.entries.map((e: any) => e.action);
+  for (const need of ['write.put', 'write.mkdir', 'write.move', 'write.delete', 'inbox.clear', 'write.mkdir.denied']) {
+    assert.ok(actions.includes(need), 'missing audit action ' + need + ' in ' + actions.join(','));
+  }
+  assert.equal(audit.snapshot().length, auditBody.total);
+  const filtered = parseBody(get(router, '/v1/audit?action=write.put&limit=1').body);
+  assert.equal(filtered.entries.length, 1);
+  assert.equal(filtered.entries[0].action, 'write.put');
+  // audit never contains tokens
+  assert.equal(bodyText(get(router, '/v1/audit').body).includes(TOKEN), false);
+});
+
+test('M3 writes disabled without approval / read-only root rejected', () => {
+  const { router } = makeMemRouter(false);
+  const put = send(router, 'PUT', '/v1/fs/content?path=/files/x.txt', encodeUtf8('x'));
+  assert.equal(put.status, 403);
+  assert.equal(parseBody(put.body).error.code, 'write_disabled');
+  const mk = send(router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/inbox/dir' })));
+  assert.equal(mk.status, 403);
+  // approval enabled but root read-only -> not_writable
+  const withWrites = makeMemRouter(true);
+  const mkInbox = send(withWrites.router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/inbox/dir' })));
+  assert.equal(mkInbox.status, 403);
+  assert.equal(parseBody(mkInbox.body).error.code, 'not_writable');
+});
+
+test('M3 WriteApprovalManager: expiry + service stop denies pending', () => {
+  const audit = new AuditLog();
+  const mgr = new WriteApprovalManager(audit);
+  let ran = 0;
+  const reply = JSON.parse(mgr.submit('write.put', '/files/a.txt', '', 3, { clientId: 'c1', clientName: 'PC' }, () => {
+    ran++;
+    return '{"path":"/files/a.txt"}';
+  }));
+  assert.equal(reply.status, 'pending');
+  assert.equal(mgr.pendingSnapshot().length, 1);
+  assert.equal(mgr.approve(reply.approvalId), true);
+  assert.equal(ran, 1);
+  assert.equal(mgr.approve(reply.approvalId), false);
+  const st = JSON.parse(mgr.handleStatus(reply.approvalId, 0));
+  assert.equal(st.status, 'approved');
+  // failed execution
+  const bad = JSON.parse(mgr.submit('write.mkdir', '/files/x', '', 0, { clientId: 'c1', clientName: 'PC' }, () => {
+    throw new ProtocolError(409, 'already_exists', 'exists');
+  }));
+  assert.equal(mgr.approve(bad.approvalId), true);
+  const badSt = JSON.parse(mgr.handleStatus(bad.approvalId, 0));
+  assert.equal(badSt.status, 'failed');
+  assert.equal(badSt.error.code, 'already_exists');
+  // pending denied on service stop
+  const p = JSON.parse(mgr.submit('write.delete', '/files/y', '', 0, { clientId: 'c2', clientName: 'PC2' }, () => {
+    return '{}';
+  }));
+  mgr.onServiceStopped();
+  assert.equal(mgr.pendingSnapshot().length, 0);
+  const pSt = JSON.parse(mgr.handleStatus(p.approvalId, 0));
+  assert.equal(pSt.status, 'denied');
+  // unknown id 404
+  expectProtocolError(() => mgr.handleStatus('nope', 0), 404, 'not_found');
 });

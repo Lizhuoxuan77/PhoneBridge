@@ -1,4 +1,5 @@
-import { Environment } from '@kit.CoreFileKit';
+import { Environment, fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
 import { ComponentState, LinkStatus, P2pPhase } from './LinkStatus';
 import { StatusStore } from './StatusStore';
 import { LogFn, PhoneHttpServer } from '../lan/PhoneHttpServer';
@@ -7,9 +8,12 @@ import { BleEvents, BleRendezvousNode, P2pInfo } from '../nearby/BleRendezvousNo
 import { P2pGroupOwner } from '../nearby/P2pGroupOwner';
 import { AppSettings } from '../storage/AppSettings';
 import { HarmonyRootFs } from '../storage/HarmonyFs';
-import { DEFAULT_PORT, DISCOVERY_PORT } from '../protocol/ProtocolRouter';
+import { ClientInfo, DEFAULT_PORT, DISCOVERY_PORT, RouterOptions } from '../protocol/ProtocolRouter';
+import { AuditLog } from '../protocol/AuditLog';
 import { ServedRoot } from '../protocol/Types';
 import { listLocalIPv4, preferredLanIPv4 } from './Net';
+import { PairingManager } from './PairingManager';
+import { WriteApprovalManager } from './WriteApprovalManager';
 
 function errText(e: Object): string {
   if (e instanceof Error) {
@@ -40,6 +44,10 @@ export class LinkOrchestrator {
   private deviceId: string;
   private deviceName: string;
   private sharedDir: string;
+  private inboxDir: string;
+  private pairing: PairingManager | null;
+  private writeApproval: WriteApprovalManager | null;
+  private audit: AuditLog | null;
 
   private lan: PhoneHttpServer | null = null;
   private discovery: DiscoveryResponder | null = null;
@@ -63,13 +71,20 @@ export class LinkOrchestrator {
   private keepAlive: boolean = false;
 
   constructor(settings: AppSettings, statusStore: StatusStore, log: LogFn, deviceId: string,
-    deviceName: string, sharedDir: string) {
+    deviceName: string, sharedDir: string, pairing?: PairingManager | null,
+    writeApproval?: WriteApprovalManager | null, audit?: AuditLog | null) {
     this.settings = settings;
     this.statusStore = statusStore;
     this.log = log;
     this.deviceId = deviceId;
     this.deviceName = deviceName;
     this.sharedDir = sharedDir;
+    this.pairing = pairing === undefined ? null : pairing;
+    this.writeApproval = writeApproval === undefined ? null : writeApproval;
+    this.audit = audit === undefined ? null : audit;
+    // <filesDir>/shared → <filesDir>/inbox
+    const idx = sharedDir.lastIndexOf('/');
+    this.inboxDir = (idx > 0 ? sharedDir.substring(0, idx) : sharedDir) + '/inbox';
   }
 
   setKeepAlive(active: boolean): void {
@@ -88,7 +103,16 @@ export class LinkOrchestrator {
     if (!sharedNode.isDir) {
       throw new Error('共享文件夹不是目录');
     }
-    roots.push(new ServedRoot('files', '共享文件夹', sharedFs));
+    roots.push(new ServedRoot('files', '共享文件夹', sharedFs, this.settings.writesEnabled()));
+
+    // /inbox: app-private folder for files shared to PhoneBridge from other apps
+    try {
+      fs.mkdirSync(this.inboxDir, true);
+    } catch (e) {
+      // already exists is fine
+    }
+    const inboxFs = new HarmonyRootFs(this.inboxDir);
+    roots.push(new ServedRoot('inbox', '收件箱', inboxFs, false));
 
     // 公共目录：仅当系统具备 FolderObtain 能力且接口调用成功时追加，失败静默跳过
     if (canIUse('SystemCapability.FileManagement.File.Environment.FolderObtain')) {
@@ -97,7 +121,7 @@ export class LinkOrchestrator {
         if (dl.length > 0) {
           const dlFs = new HarmonyRootFs(dl);
           if (dlFs.rootNode().isDir) {
-            roots.push(new ServedRoot('download', '下载', dlFs));
+            roots.push(new ServedRoot('download', '下载', dlFs, false));
           }
         }
       } catch (e) {
@@ -165,8 +189,28 @@ export class LinkOrchestrator {
       const port = DEFAULT_PORT;
       const lan = new PhoneHttpServer(this.log);
       this.lan = lan;
+      const pairing = this.pairing;
+      const validator = pairing === null ? null : (token: string): boolean => pairing.isValidToken(token);
+      const expiry = this.settings.tempShareUntilMs();
+      const options: RouterOptions = {
+        indexEnabled: this.settings.indexEnabled(),
+        approval: this.settings.writesEnabled() ? this.writeApproval : null,
+        audit: this.audit,
+        clientResolver: (token: string): ClientInfo | null => {
+          if (pairing === null) {
+            return null;
+          }
+          const d = pairing.identify(token);
+          return d === null ? null : { clientId: d.clientId, clientName: d.name };
+        },
+        sessionExpiresAtMs: expiry > Date.now() ? expiry : null,
+        gbkDecoder: (bytes: Uint8Array): string => {
+          const decoder = util.TextDecoder.create('gbk');
+          return decoder.decodeToString(bytes);
+        }
+      };
       try {
-        await lan.start(port, roots, this.settings.token(), this.deviceId, this.deviceName);
+        await lan.start(port, roots, this.settings.token(), this.deviceId, this.deviceName, pairing, validator, options);
       } catch (e) {
         this.failStart(errText(e as Object));
         return;
@@ -194,6 +238,9 @@ export class LinkOrchestrator {
       }
       this.rootLabels = labels;
       this.log('服务已启动：端口 ' + port + '，共享目录 ' + roots.length + ' 个：' + labels.join('，'));
+      if (this.settings.writesEnabled()) {
+        this.log('允许电脑写入已开启（每次写入/删除仍需在手机上确认）');
+      }
 
       // 3) BLE 广播 + GATT 会合（非致命）
       const endpoints = await listLocalIPv4();
@@ -255,6 +302,14 @@ export class LinkOrchestrator {
     }
     this.sessionActive = false;
     this.teardownComponents();
+    const pairing = this.pairing;
+    if (pairing !== null) {
+      pairing.onServiceStopped();
+    }
+    const approval = this.writeApproval;
+    if (approval !== null) {
+      approval.onServiceStopped();
+    }
     this.running = false;
     this.rootLabels = [];
     this.errorText = null;

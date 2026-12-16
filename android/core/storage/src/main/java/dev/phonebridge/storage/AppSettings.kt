@@ -33,11 +33,35 @@ class AppSettings(private val prefs: SharedPreferences) {
             prefs.edit().putBoolean(KEY_P2P, value).apply()
         }
 
+    /** Master switch for M3 writes from the PC (default off). */
+    var writesEnabled: Boolean
+        get() = prefs.getBoolean(KEY_WRITES, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_WRITES, value).apply()
+        }
+
+    /** Per-root search index (M2); when off search/recent fall back to a bounded walk. */
+    var indexEnabled: Boolean
+        get() = prefs.getBoolean(KEY_INDEX, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_INDEX, value).apply()
+        }
+
+    /** Epoch ms when the current temporary-share session auto-stops (0 = disabled). */
+    var tempShareUntilMs: Long
+        get() = prefs.getLong(KEY_TEMP_UNTIL, 0L)
+        set(value) {
+            prefs.edit().putLong(KEY_TEMP_UNTIL, value).apply()
+        }
+
     companion object {
         const val PREFS = "phonebridge"
         const val KEY_TOKEN = "token"
         const val KEY_PORT = "port"
         const val KEY_P2P = "p2p_enabled"
+        const val KEY_WRITES = "writes_enabled"
+        const val KEY_INDEX = "index_enabled"
+        const val KEY_TEMP_UNTIL = "temp_share_until"
 
         fun open(context: Context): AppSettings =
             AppSettings(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE))

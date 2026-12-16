@@ -2,7 +2,7 @@ package dev.phonebridge.protocol
 
 import dev.phonebridge.protocol.fs.FsNode
 
-/** DTO builders for protocol v0.1 responses (docs/protocol.md §6, §5). */
+/** DTO builders for protocol v0.3 responses (docs/protocol.md §6, §5). */
 
 fun entryJson(path: String, name: String, node: FsNode): JsonObject {
     val o = jsonObject()
@@ -18,8 +18,21 @@ fun entryJson(path: String, name: String, node: FsNode): JsonObject {
 fun errorJson(code: String, message: String): JsonObject =
     jsonObjectOf("error" to jsonObjectOf("code" to code, "message" to message))
 
-fun rootInfoJson(alias: String, name: String): JsonObject =
-    jsonObjectOf("alias" to alias, "name" to name, "path" to "/$alias")
+fun rootInfoJson(alias: String, name: String, status: String = "ok", writable: Boolean = false): JsonObject =
+    jsonObjectOf("alias" to alias, "name" to name, "path" to "/$alias", "status" to status, "writable" to writable)
+
+fun capabilitiesJson(indexEnabled: Boolean = true): JsonObject = jsonObjectOf(
+    "pairing" to PairingCrypto.CAPABILITY,
+    "recent" to true,
+    "thumbnail" to true,
+    "searchFilters" to true,
+    "index" to indexEnabled,
+    "zip" to true,
+    "inbox" to true,
+    "audit" to true,
+    "writes" to true,
+    "textEncodings" to jsonArray().also { arr -> for (e in Protocol.TEXT_ENCODINGS) arr.add(e) },
+)
 
 fun infoJson(
     deviceId: String,
@@ -27,23 +40,32 @@ fun infoJson(
     platform: String,
     roots: List<JsonObject>,
     timeMs: Long,
+    capabilities: JsonObject = capabilitiesJson(),
+    sessionExpiresAtMs: Long? = null,
 ): JsonObject {
     val rootsArr = jsonArray()
     for (r in roots) rootsArr.add(r)
-    return jsonObjectOf(
+    val o = jsonObjectOf(
         "protoVersion" to Protocol.PROTO_VERSION,
         "deviceId" to deviceId,
         "deviceName" to deviceName,
         "platform" to platform,
+        "capabilities" to capabilities,
         "roots" to rootsArr,
         "limits" to jsonObjectOf(
             "maxTextReadBytes" to Protocol.MAX_TEXT_READ.toLong(),
             "maxTextFileBytes" to Protocol.MAX_TEXT_FILE.toLong(),
             "maxListLimit" to Protocol.MAX_LIST_LIMIT.toLong(),
             "maxSearchLimit" to Protocol.MAX_SEARCH_LIMIT.toLong(),
+            "maxRecentLimit" to Protocol.MAX_RECENT_LIMIT.toLong(),
+            "maxWriteBytes" to Protocol.MAX_WRITE_BYTES.toLong(),
+            "maxZipFiles" to Protocol.MAX_ZIP_FILES.toLong(),
+            "maxZipBytes" to Protocol.MAX_ZIP_BYTES.toLong(),
         ),
         "timeMs" to timeMs,
     )
+    sessionExpiresAtMs?.let { o.put("sessionExpiresAtMs", it) }
+    return o
 }
 
 fun listJson(path: String, entries: List<JsonObject>, nextOffset: Int?): JsonObject {
@@ -52,10 +74,22 @@ fun listJson(path: String, entries: List<JsonObject>, nextOffset: Int?): JsonObj
     return jsonObjectOf("path" to path, "entries" to arr, "nextOffset" to nextOffset)
 }
 
-fun searchJson(matches: List<JsonObject>, truncated: Boolean, visited: Int): JsonObject {
+fun searchJson(
+    matches: List<JsonObject>,
+    truncated: Boolean,
+    visited: Int,
+    total: Int = matches.size,
+    source: String = "walk",
+): JsonObject {
     val arr = jsonArray()
     for (m in matches) arr.add(m)
-    return jsonObjectOf("matches" to arr, "truncated" to truncated, "visited" to visited)
+    return jsonObjectOf(
+        "matches" to arr,
+        "truncated" to truncated,
+        "visited" to visited,
+        "total" to total,
+        "source" to source,
+    )
 }
 
 fun readTextJson(
@@ -66,12 +100,21 @@ fun readTextJson(
     truncated: Boolean,
     text: String,
     encoding: String = "utf-8",
-): JsonObject = jsonObjectOf(
-    "path" to path,
-    "encoding" to encoding,
-    "offset" to offset,
-    "bytesRead" to bytesRead,
-    "totalSize" to totalSize,
-    "truncated" to truncated,
-    "text" to text,
-)
+    lineStart: Int? = null,
+    lineEnd: Int? = null,
+    totalLines: Int? = null,
+): JsonObject {
+    val o = jsonObjectOf(
+        "path" to path,
+        "encoding" to encoding,
+        "offset" to offset,
+        "bytesRead" to bytesRead,
+        "totalSize" to totalSize,
+        "truncated" to truncated,
+        "text" to text,
+    )
+    lineStart?.let { o.put("lineStart", it) }
+    lineEnd?.let { o.put("lineEnd", it) }
+    totalLines?.let { o.put("totalLines", it) }
+    return o
+}
