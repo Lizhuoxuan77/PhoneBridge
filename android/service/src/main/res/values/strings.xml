@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_label">PhoneBridge 界面与操控</string>
+    <string name="accessibility_service_description">允许已配对的电脑读取当前屏幕的界面结构并截取画面。只有在 App 中另行开启「允许电脑操控」后，电脑才可模拟点击、滑动、系统按键和向当前输入框写入文字；可随时在 App 或系统设置中关闭。</string>
+</resources>

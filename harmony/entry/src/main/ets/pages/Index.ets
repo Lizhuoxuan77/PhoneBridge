@@ -4,6 +4,9 @@ import { LinkController } from '../phonebridge/service/LinkController';
 import { LinkStatus, P2pPhase, RootBadge } from '../phonebridge/service/LinkStatus';
 import { PairedDeviceInfo, PairRequestInfo } from '../phonebridge/service/PairingManager';
 import { HomeModel, LocalEndpoint, buildHomeModel } from '../phonebridge/model/HomeModel';
+import { DeveloperModel, buildDeveloperModel, buildDiagnostics } from '../phonebridge/model/DeveloperModel';
+import { DeveloperEntry, DeveloperView } from '../phonebridge/ui/DeveloperView';
+import { PROTO_VERSION } from '../phonebridge/protocol/ProtocolRouter';
 import { SharedRootEntry, permissionLabel } from '../phonebridge/storage/SharedRoots';
 import { PermissionMode } from '../phonebridge/protocol/Types';
 import { AuditEntry } from '../phonebridge/protocol/AuditLog';
@@ -50,10 +53,11 @@ struct Index {
   @State rootBadges: RootBadge[] = [];
   @State folders: SharedRootEntry[] = [];
   @State pendingWriteIsRead: boolean = false;
-  @State p2pEnabled: boolean = true;
   @State logText: string = '';
   @State endpoints: LocalEndpoint[] = [];
   @State model: HomeModel = new HomeModel();
+  @State developerModel: DeveloperModel = new DeveloperModel();
+  @State developerVisible: boolean = false;
   @State token: string = '';
   @State busy: boolean = false;
   @State ready: boolean = false;
@@ -65,14 +69,13 @@ struct Index {
   @State revokeClientId: string = '';
   @State revokeName: string = '';
   @State activeTab: number = 0;
-  @State advancedExpanded: boolean = false;
-  @State logExpanded: boolean = false;
   @State pendingWriteId: string = '';
   @State pendingWriteTitle: string = '';
   @State pendingWriteClient: string = '';
   @State pendingWriteSummary: string = '';
   @State indexEnabled: boolean = true;
   @State tempShareActive: boolean = false;
+  @State screenCaptureGranted: boolean = false;
   @State auditText: string = '';
 
   private ctrl: LinkController = LinkController.get();
@@ -83,14 +86,25 @@ struct Index {
       this.refresh();
     });
     this.timer = setInterval(() => {
-      this.logText = this.ctrl.getLogText();
-      this.auditText = this.buildAuditText();
+      if (this.developerVisible) {
+        this.logText = this.ctrl.getLogText();
+        this.auditText = this.buildAuditText();
+      }
       this.tempShareActive = this.ctrl.getTempShareUntilMs() > Date.now();
+      this.screenCaptureGranted = this.ctrl.isScreenCaptureGranted();
       this.refreshPairing();
       this.refreshWrite();
     }, 1000);
     this.ctrl.setUiForeground(true);
     this.bootstrap();
+  }
+
+  onBackPress(): boolean {
+    if (this.developerVisible) {
+      this.developerVisible = false;
+      return true;
+    }
+    return false;
   }
 
   aboutToDisappear(): void {
@@ -183,6 +197,16 @@ struct Index {
     this.toast(this.tempShareActive ? '已开启临时共享：1 小时后自动停止' : '已关闭临时共享');
   }
 
+  private async onRequestScreenCapture(): Promise<void> {
+    if (this.screenCaptureGranted) {
+      this.toast('截屏权限已开启：电脑可查看当前界面截图');
+      return;
+    }
+    const ok = await this.ctrl.requestScreenCapturePermission();
+    this.screenCaptureGranted = this.ctrl.isScreenCaptureGranted();
+    this.toast(ok ? '已授予截屏权限' : '未授予：可在系统 设置 → 隐私 → 权限管理 中再次开启');
+  }
+
   private bootstrap(): void {
     if (this.ctrl.isReady()) {
       this.ready = true;
@@ -207,7 +231,6 @@ struct Index {
     this.status = this.ctrl.getStatus();
     this.rootBadges = this.ctrl.getRootBadges();
     this.folders = this.ctrl.getSharedRoots();
-    this.p2pEnabled = this.ctrl.getP2pEnabled();
     this.token = this.ctrl.getToken();
     this.logText = this.ctrl.getLogText();
     this.auditText = this.buildAuditText();
@@ -267,7 +290,15 @@ struct Index {
   }
 
   private rebuildModel(): void {
-    this.model = buildHomeModel(this.status, this.rootBadges, this.p2pEnabled, this.endpoints);
+    this.model = buildHomeModel(this.status, this.rootBadges, this.endpoints);
+    this.developerModel = buildDeveloperModel(this.status, this.rootBadges.length, this.endpoints);
+  }
+
+  private openDeveloper(): void {
+    this.logText = this.ctrl.getLogText();
+    this.auditText = this.buildAuditText();
+    this.developerVisible = true;
+    this.refresh();
   }
 
   private toast(message: string): void {
@@ -357,29 +388,29 @@ struct Index {
     this.refresh();
   }
 
-  private toggleP2p(isOn: boolean): void {
-    this.p2pEnabled = isOn;
-    this.ctrl.setP2pEnabled(isOn);
-    if (this.status.running) {
-      this.toast('重启服务后生效');
-    }
-    this.rebuildModel();
-  }
-
-  private copyToken(): void {
-    if (this.token.length === 0) {
-      return;
-    }
+  private copyText(text: string, message: string): void {
     try {
-      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.token);
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
       pasteboard.getSystemPasteboard().setData(data).then(() => {
-        this.toast('令牌已复制');
+        this.toast(message);
       }).catch((e: Error) => {
         this.toast('复制失败：' + e.message);
       });
     } catch (e) {
       this.toast('复制失败');
     }
+  }
+
+  private copyToken(): void {
+    if (this.token.length > 0) {
+      this.copyText(this.token, '令牌已复制');
+    }
+  }
+
+  private copyDiagnostics(): void {
+    const text = buildDiagnostics(this.developerModel, this.ctrl.getDeviceName(), this.ctrl.getDeviceId(),
+      PROTO_VERSION, this.ctrl.getLogText(), this.buildAuditText(), this.token);
+    this.copyText(text, '诊断信息已复制，令牌已隐藏');
   }
 
   // ---------------------------------------------------------------------
@@ -424,10 +455,6 @@ struct Index {
           .fontSize(26)
           .fontWeight(FontWeight.Bold)
           .fontColor(Pb.Ink)
-        Text('把手机文件安全地交给电脑上的 Agent')
-          .fontSize(13)
-          .fontColor(Pb.Muted)
-          .margin({ top: 2 })
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
@@ -454,7 +481,7 @@ struct Index {
           .fontColor(Pb.Faint)
           .layoutWeight(1)
         if (this.model.showKeepAliveChip) {
-          Text('长时任务运行中')
+          Text('后台运行中')
             .fontSize(11)
             .fontColor(Pb.Teal)
             .backgroundColor(Pb.TealSoft)
@@ -495,12 +522,6 @@ struct Index {
           this.onMainClick();
         })
 
-      Text('服务由后台长时任务保活并显示常驻通知；连接期间锁屏后继续提供文件访问')
-        .fontSize(11)
-        .fontColor(Pb.Faint)
-        .textAlign(TextAlign.Center)
-        .width('100%')
-        .margin({ top: 10 })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
@@ -515,7 +536,7 @@ struct Index {
   PairedDevicesCard() {
     Column() {
       if (this.pairedDevices.length === 0) {
-        Text('还没有配对电脑\n电脑上的 Agent 调用 phonebridge_pair 时，这里会弹出确认框，点「允许」即可，无需复制令牌')
+        Text('还没有配对电脑\n电脑发起配对后，在这里确认即可')
           .fontSize(13)
           .lineHeight(20)
           .fontColor(Pb.Muted)
@@ -563,6 +584,58 @@ struct Index {
   }
 
   @Builder
+  ScreenCard() {
+    Row() {
+      Text('界面快照')
+        .fontSize(12)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Pb.Muted)
+        .layoutWeight(1)
+    }
+    .width('100%')
+    .alignItems(VerticalAlign.Center)
+    .padding({ left: 2, right: 2, top: 20, bottom: 8 })
+
+    Column() {
+      Row() {
+        Column() {
+          Text('屏幕截图')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Pb.Ink)
+          Text('电脑可查看当前屏幕截图，不会点击或输入')
+            .fontSize(12)
+            .lineHeight(17)
+            .fontColor(Pb.Faint)
+            .margin({ top: 2 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Text(this.screenCaptureGranted ? '已开启' : '去开启')
+          .fontSize(12)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.screenCaptureGranted ? Pb.Teal : Pb.Ink)
+          .backgroundColor(this.screenCaptureGranted ? Pb.TealSoft : Pb.StopBg)
+          .padding({ left: 14, right: 14, top: 6, bottom: 6 })
+          .borderRadius(100)
+          .onClick(() => {
+            this.onRequestScreenCapture();
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding(16)
+    .backgroundColor(Pb.Card)
+    .borderRadius(18)
+    .border({ width: 1, color: Pb.CardBorder })
+  }
+
+  @Builder
   AccessCard() {
     Row() {
       Text('索引与临时共享')
@@ -578,11 +651,11 @@ struct Index {
     Column() {
       Row() {
         Column() {
-          Text('搜索索引')
+          Text('文件搜索加速')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .fontColor(Pb.Ink)
-          Text('加速搜索/最近文件；关闭后每次限时遍历并如实标记截断')
+          Text('加快文件搜索和最近文件查询')
             .fontSize(12)
             .lineHeight(17)
             .fontColor(Pb.Faint)
@@ -607,7 +680,7 @@ struct Index {
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .fontColor(Pb.Ink)
-          Text(this.tempShareActive ? '已开启：1 小时后自动停止服务' : '开启后 1 小时自动停止服务，适合临时传文件')
+          Text('共享 1 小时，到期自动停止')
             .fontSize(12)
             .lineHeight(17)
             .fontColor(this.tempShareActive ? Pb.Teal : Pb.Faint)
@@ -661,8 +734,8 @@ struct Index {
           .margin({ top: 10 })
 
         Text(this.pendingWriteIsRead
-          ? '点「允许」后电脑可读取该文件夹（2 分钟内有效）；拒绝或 60 秒不处理将无法访问。'
-          : '点「允许」后才会执行；拒绝或 60 秒不处理不会改动任何文件。')
+          ? '允许后 2 分钟内可读取；拒绝或超时将无法访问。'
+          : '拒绝或超时将不会执行。')
           .fontSize(12)
           .lineHeight(18)
           .fontColor(Pb.Body)
@@ -703,105 +776,6 @@ struct Index {
     .height('100%')
     .justifyContent(FlexAlign.Center)
     .backgroundColor('rgba(15,23,42,0.45)')
-  }
-
-  @Builder
-  AdvancedCard() {
-    Row() {
-      Text('高级（手动连接）')
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(Pb.Muted)
-        .layoutWeight(1)
-      Text(this.advancedExpanded ? '收起' : '展开')
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(Pb.StopText)
-        .backgroundColor(Pb.StopBg)
-        .padding({ left: 14, right: 14, top: 6, bottom: 6 })
-        .borderRadius(100)
-        .onClick(() => {
-          this.advancedExpanded = !this.advancedExpanded;
-        })
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Center)
-    .padding({ left: 2, right: 2, top: 20, bottom: 8 })
-
-    Column() {
-      Text('一般不需要手动配置：电脑端调用 phonebridge_pair，手机弹出确认框点「允许」即可。以下仅用于旧版、mock 或排障。')
-        .fontSize(12)
-        .lineHeight(18)
-        .fontColor(Pb.Muted)
-
-      if (this.advancedExpanded) {
-        Row() {
-          Text('访问令牌（旧版 PHONEBRIDGE_TOKEN）')
-            .fontSize(12)
-            .fontColor(Pb.Muted)
-            .layoutWeight(1)
-          Text('复制')
-            .fontSize(12)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Pb.Teal)
-            .backgroundColor(Pb.TealSoft)
-            .padding({ left: 14, right: 14, top: 6, bottom: 6 })
-            .borderRadius(100)
-            .onClick(() => {
-              this.copyToken();
-            })
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
-        .margin({ top: 16 })
-
-        Column() {
-          Text(this.token)
-            .fontSize(14)
-            .letterSpacing(0.56)
-            .fontFamily('monospace')
-            .fontColor(Pb.CodeText)
-            .copyOption(CopyOptions.LocalDevice)
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-        .padding(14)
-        .margin({ top: 8 })
-        .backgroundColor(Pb.CodeBg)
-        .borderRadius(12)
-
-        Text('设备：' + this.ctrl.getDeviceName() + ' · ' + this.ctrl.getDeviceId())
-          .fontSize(11)
-          .fontColor(Pb.Faint)
-          .margin({ top: 10 })
-
-        Text('最近审计事件（配对 / 写入）')
-          .fontSize(12)
-          .fontColor(Pb.Muted)
-          .margin({ top: 16 })
-
-        Column() {
-          Text(this.auditText)
-            .fontSize(11)
-            .lineHeight(17)
-            .fontFamily('monospace')
-            .fontColor(Pb.Body)
-            .copyOption(CopyOptions.LocalDevice)
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-        .padding(14)
-        .margin({ top: 8 })
-        .backgroundColor(Pb.CodeBg)
-        .borderRadius(12)
-      }
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    .padding(16)
-    .backgroundColor(Pb.Card)
-    .borderRadius(18)
-    .border({ width: 1, color: Pb.CardBorder })
   }
 
   @Builder
@@ -850,7 +824,7 @@ struct Index {
           .textAlign(TextAlign.Center)
           .margin({ top: 4 })
 
-        Text('允许后，对方可按各文件夹的读写权限访问你添加的可访问文件夹；可随时在「电脑」标签里解除。')
+        Text('允许后，对方可按权限访问共享文件夹；可随时解除配对。')
           .fontSize(12)
           .lineHeight(18)
           .fontColor(Pb.Body)
@@ -901,7 +875,7 @@ struct Index {
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
           .fontColor(Pb.Ink)
-        Text('「' + this.revokeName + '」之后将无法访问这台手机，需要重新配对确认。')
+        Text('解除后，「' + this.revokeName + '」将无法访问这台手机。')
           .fontSize(14)
           .lineHeight(21)
           .fontColor(Pb.Body)
@@ -1056,7 +1030,7 @@ struct Index {
   FoldersCard() {
     if (this.folders.length === 0) {
       Column() {
-        Text('还没有可访问的文件夹\n点右上角「＋ 添加文件夹」选择手机里的文件夹\n电脑只能访问你添加的文件夹，不会复制或改动里面的文件')
+        Text('还没有可访问的文件夹\n点「＋ 添加文件夹」开始')
           .fontSize(13)
           .lineHeight(20)
           .fontColor(Pb.Muted)
@@ -1075,7 +1049,7 @@ struct Index {
       }, (item: SharedRootEntry) => item.alias + '|' + item.readMode + '|' + item.writeMode + '|' + item.itemCount)
     }
 
-    Text('读取「询问」：电脑访问前需你在手机上点允许，允许后 2 分钟内可读取该文件夹；写入「询问」：每次写入、移动、删除都要点允许；「禁止」直接拒绝。全局搜索与最近文件只覆盖读取为「允许」的文件夹。')
+    Text('「询问」需手机确认；「禁止」拒绝访问。')
       .fontSize(12)
       .lineHeight(18)
       .fontColor(Pb.Faint)
@@ -1083,106 +1057,11 @@ struct Index {
   }
 
   @Builder
-  TransportCard() {
-    Text('传输设置')
-      .fontSize(12)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(Pb.Muted)
-      .margin({ left: 2, top: 20, bottom: 8 })
-
-    Column() {
-      Row() {
-        Column() {
-          Text('Wi-Fi P2P 直连')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Pb.Ink)
-          Text('电脑无需连同一 Wi-Fi（重启服务后生效）')
-            .fontSize(12)
-            .fontColor(Pb.Faint)
-            .margin({ top: 2 })
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        Toggle({ type: ToggleType.Switch, isOn: this.p2pEnabled })
-          .selectedColor(Pb.Teal)
-          .onChange((isOn: boolean) => {
-            this.toggleP2p(isOn);
-          })
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      Text(this.model.p2pText)
-        .fontSize(12)
-        .fontColor(Pb.Muted)
-        .margin({ top: 6 })
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    .padding({ left: 18, right: 12, top: 12, bottom: 14 })
-    .backgroundColor(Pb.Card)
-    .borderRadius(18)
-    .border({ width: 1, color: Pb.CardBorder })
-  }
-
-  @Builder
-  LogCard() {
-    Row() {
-      Text('运行日志')
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(Pb.Muted)
-        .layoutWeight(1)
-      Text(this.logExpanded ? '收起' : '展开')
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(Pb.StopText)
-        .backgroundColor(Pb.StopBg)
-        .padding({ left: 14, right: 14, top: 6, bottom: 6 })
-        .borderRadius(100)
-        .onClick(() => {
-          this.logExpanded = !this.logExpanded;
-        })
-    }
-    .width('100%')
-    .alignItems(VerticalAlign.Center)
-    .padding({ left: 2, right: 2, top: 20, bottom: 8 })
-
-    if (this.logExpanded) {
-      Column() {
-        Text(this.logText.length > 0 ? this.logText : '（暂无日志）')
-          .fontSize(11)
-          .lineHeight(17)
-          .fontFamily('monospace')
-          .fontColor(Pb.Body)
-          .copyOption(CopyOptions.LocalDevice)
-      }
-      .width('100%')
-      .constraintSize({ minHeight: 120 })
-      .alignItems(HorizontalAlign.Start)
-      .padding(14)
-      .backgroundColor(Pb.Card)
-      .borderRadius(18)
-      .border({ width: 1, color: Pb.CardBorder })
-    }
-  }
-
-  @Builder
-  TabTitle(title: string, subtitle: string) {
-    Column() {
-      Text(title)
-        .fontSize(24)
-        .fontWeight(FontWeight.Bold)
-        .fontColor(Pb.Ink)
-      Text(subtitle)
-        .fontSize(13)
-        .lineHeight(19)
-        .fontColor(Pb.Muted)
-        .margin({ top: 4 })
-    }
-    .alignItems(HorizontalAlign.Start)
+  TabTitle(title: string) {
+    Text(title)
+      .fontSize(24)
+      .fontWeight(FontWeight.Bold)
+      .fontColor(Pb.Ink)
   }
 
   @Builder
@@ -1214,51 +1093,11 @@ struct Index {
   }
 
   @Builder
-  ConnectionCard() {
-    Text('电脑连接地址')
-      .fontSize(12)
-      .fontWeight(FontWeight.Medium)
-      .fontColor(Pb.Muted)
-      .margin({ left: 2, top: 20, bottom: 8 })
-
-    Column() {
-      Column() {
-        Text(this.model.endpointsText)
-          .fontSize(14)
-          .lineHeight(20)
-          .fontFamily('monospace')
-          .fontColor(this.model.endpointsActive ? Pb.CodeText : Pb.CodeFaint)
-          .copyOption(CopyOptions.LocalDevice)
-      }
-      .width('100%')
-      .alignItems(HorizontalAlign.Start)
-      .padding(14)
-      .backgroundColor(Pb.CodeBg)
-      .borderRadius(12)
-
-      Text('电脑端自动发现失败时，把上面的地址填入 PHONEBRIDGE_URL 或电脑配置的 url')
-        .fontSize(11)
-        .lineHeight(17)
-        .fontColor(Pb.Faint)
-        .margin({ top: 10 })
-    }
-    .width('100%')
-    .alignItems(HorizontalAlign.Start)
-    .padding(16)
-    .backgroundColor(Pb.Card)
-    .borderRadius(18)
-    .border({ width: 1, color: Pb.CardBorder })
-  }
-
-  @Builder
   OverviewTab() {
     Scroll() {
       Column() {
         this.Header()
         this.StatusCard()
-        if (this.status.running) {
-          this.ConnectionCard()
-        }
         Row({ space: 10 }) {
           this.QuickTile('可访问文件夹', this.rootBadges.length + '', '管理 ›', 1)
           this.QuickTile('已配对电脑', this.pairedDevices.length + '', '查看 ›', 2)
@@ -1284,7 +1123,7 @@ struct Index {
       Column() {
         Row() {
           Column() {
-            this.TabTitle('可访问的文件夹', '电脑只能访问这里列出的文件夹；读取与写入权限可分别设为允许、询问或禁止')
+            this.TabTitle('可访问的文件夹')
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -1323,7 +1162,7 @@ struct Index {
       Column() {
         Row() {
           Column() {
-            this.TabTitle('已配对电脑', '已验证身份、可按文件夹权限访问手机的电脑')
+            this.TabTitle('已配对电脑')
           }
           .alignItems(HorizontalAlign.Start)
           .layoutWeight(1)
@@ -1356,11 +1195,14 @@ struct Index {
   SettingsTab() {
     Scroll() {
       Column() {
-        this.TabTitle('设置', '搜索索引、临时共享、传输方式与排障')
+        this.TabTitle('设置')
+        this.ScreenCard()
         this.AccessCard()
-        this.TransportCard()
-        this.AdvancedCard()
-        this.LogCard()
+        DeveloperEntry({
+          onOpen: () => {
+            this.openDeveloper();
+          }
+        })
       }
       .width('100%')
       .constraintSize({ minHeight: '100%' })
@@ -1411,7 +1253,32 @@ struct Index {
   build() {
     Stack() {
       Column() {
-        if (this.activeTab === 0) {
+        if (this.developerVisible) {
+          DeveloperView({
+            model: this.developerModel,
+            token: this.token,
+            deviceName: this.ctrl.getDeviceName(),
+            deviceId: this.ctrl.getDeviceId(),
+            protoVersion: PROTO_VERSION,
+            logText: this.logText,
+            auditText: this.auditText,
+            onBack: () => {
+              this.developerVisible = false;
+            },
+            onCopyToken: () => {
+              this.copyToken();
+            },
+            onCopyEndpoints: () => {
+              this.copyText(this.developerModel.endpointsText, '连接地址已复制');
+            },
+            onCopyLog: (text: string) => {
+              this.copyText(text, '日志已复制');
+            },
+            onCopyDiagnostics: () => {
+              this.copyDiagnostics();
+            }
+          })
+        } else if (this.activeTab === 0) {
           this.OverviewTab()
         } else if (this.activeTab === 1) {
           this.ShareTab()
@@ -1420,7 +1287,9 @@ struct Index {
         } else {
           this.SettingsTab()
         }
-        this.BottomNav()
+        if (!this.developerVisible) {
+          this.BottomNav()
+        }
       }
       .width('100%')
       .height('100%')

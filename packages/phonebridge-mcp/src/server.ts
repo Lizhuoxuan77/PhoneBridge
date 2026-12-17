@@ -59,9 +59,9 @@ function hintFor(code: string): string | undefined {
     case "pairing_failed":
       return "Pairing failed its code/token check. Call phonebridge_pair again and make sure the PC and phone show the same 6-digit code before tapping Allow.";
     case "no_device":
-      return "No phone answered discovery. Make sure the PhoneBridge app service is running and the app is allowed to run in the background. On the same Wi-Fi or hotspot UDP broadcast finds it; on different networks the PC reads the phone's BLE advert + GATT connection info (phone: Bluetooth on, Wi-Fi P2P enabled in the app; PC: Bluetooth adapter) and joins its Wi-Fi Direct group, or joins Wi-Fi Direct directly when the PC has no Bluetooth (Windows + Wi-Fi Direct capable adapter). You can also set PHONEBRIDGE_URL explicitly.";
+      return "No phone answered discovery. Make sure the PhoneBridge app service is running and the app is allowed to run in the background. The app prepares Wi-Fi P2P automatically: on the same Wi-Fi or hotspot UDP broadcast finds it; on different networks the PC reads the phone's BLE advert + GATT connection info (phone: Bluetooth and Wi-Fi on, nearby-device permission granted; PC: Bluetooth adapter) and joins its Wi-Fi Direct group, or joins Wi-Fi Direct directly when the PC has no Bluetooth (Windows + Wi-Fi Direct capable adapter). You can also set PHONEBRIDGE_URL explicitly.";
     case "unreachable":
-      return "Check that the PhoneBridge app is running on the phone and the credential is current; when discovery picked an address you cannot reach (cross-subnet Wi-Fi, AP isolation), enable Wi-Fi P2P in the app so the PC can join the phone's Wi-Fi Direct group instead. Call phonebridge_status to inspect.";
+      return "Check that the PhoneBridge app is running, Wi-Fi is on and nearby-device permission is granted. Wi-Fi P2P is prepared automatically; after an old LAN address becomes unreachable, retry so the PC can rediscover the phone and join its Wi-Fi Direct group. Call phonebridge_status to inspect.";
     case "unauthorized":
       return "The phone rejected this credential. If this PC was unpaired on the phone, call phonebridge_pair to pair again. If you configured PHONEBRIDGE_TOKEN manually, copy the current token from the app's Advanced section.";
     case "unknown_device":
@@ -88,6 +88,17 @@ function hintFor(code: string): string | undefined {
       return "move only works inside one shared root. Fetch the file and push it to the other root instead.";
     case "cannot_delete_root":
       return "A shared root itself cannot be deleted from the PC; remove it in the phone app's 共享目录 section.";
+    case "control_disabled":
+      return "Remote control is off. On an Android phone enable the PhoneBridge accessibility service, then open PhoneBridge → 设置 → 电脑访问权限 → 允许电脑操控, and retry phonebridge_control.";
+    case "control_unsupported":
+      return "This phone does not support remote gesture injection. phonebridge_control is available on Android only; HarmonyOS can still use phonebridge_screen for screenshots.";
+    case "no_focused_input":
+      return "No editable input is focused. Use phonebridge_screen to locate the input, call phonebridge_control action=tap on its bounds center, then retry set_text.";
+    case "control_failed":
+    case "control_timeout":
+      return "Android could not complete the control action. Take a fresh phonebridge_screen snapshot, verify the coordinates and foreground app, then retry once.";
+    case "screen_disabled":
+      return "The phone's accessibility service is not enabled/connected. On the phone open PhoneBridge → 设置 → 界面快照（无障碍）→ 开启无障碍服务，然后重试 phonebridge_screen. Pass includeImage:false if you only need the UI structure (no screenshot).";
     case "write_pending":
       return "The phone has not decided yet. Make sure the PhoneBridge app is open (or notifications allowed) and the user approves the request, then retry the same tool call.";
     default:
@@ -135,8 +146,8 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     via: LinkVia;
   }
 
-  /** Discovery cache (URL + how it was found). Cleared when a request turns unreachable. */
-  let discovered: { url: string; via: Exclude<LinkVia, "configured">; at: number } | null = null;
+  /** Resolved endpoint cache (URL + how it was found). Cleared when a request turns unreachable. */
+  let discovered: { url: string; via: LinkVia; deviceId?: string; at: number } | null = null;
   let pendingPair: { session: PairingSession; via: LinkVia } | null = null;
   let pairPage: PairPageHandle | null = null;
   let pairPageState: Record<string, unknown> = {};
@@ -186,17 +197,38 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
 
   /** Locate the phone's HTTP base URL without requiring a credential. */
   const resolveTarget = async (cred?: StoredCredential): Promise<Target> => {
-    if (cred?.url) return { url: cred.url, via: "configured" };
+    // An explicit URL is a manual override. A URL saved during pairing is only a hint:
+    // probe it cheaply, then rediscover when the phone has moved to another network.
     if (config.url) return { url: config.url, via: "configured" };
-    if (discovered && Date.now() - discovered.at < 60_000) {
+    if (
+      discovered &&
+      Date.now() - discovered.at < 60_000 &&
+      (!cred || discovered.deviceId === cred.phoneDeviceId)
+    ) {
       return { url: discovered.url, via: discovered.via };
+    }
+    const savedTarget = cred?.url ? { url: cred.url, via: "configured" as const } : undefined;
+    if (cred?.url) {
+      try {
+        const info = await new PhoneBridgeClient(cred.url, cred.token).getInfo({ timeoutMs: 1_200 });
+        if (info.deviceId === cred.phoneDeviceId) {
+          discovered = { url: cred.url, via: "configured", deviceId: cred.phoneDeviceId, at: Date.now() };
+          return { url: cred.url, via: "configured" };
+        }
+      } catch (err) {
+        // Preserve authentication/protocol errors for the normal error path. Only an
+        // unreachable saved address triggers UDP -> BLE/P2P rediscovery.
+        if (!(err instanceof PhoneBridgeError && err.code === "unreachable")) {
+          return { url: cred.url, via: "configured" };
+        }
+      }
     }
     // ① UDP broadcast: same L2 segment (same Wi-Fi / hotspot).
     const udp = await discoverPhones({ port: config.discoveryPort });
     if (udp.length > 0) {
       const match = cred ? udp.find((u) => u.deviceId === cred.phoneDeviceId) : undefined;
       const picked = match ?? udp[0];
-      discovered = { url: picked.address, via: "udp", at: Date.now() };
+      discovered = { url: picked.address, via: "udp", deviceId: picked.deviceId || cred?.phoneDeviceId, at: Date.now() };
       return { url: discovered.url, via: "udp" };
     }
 
@@ -222,7 +254,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
         if (joined.phone) {
           const url = joined.phone.address;
           const via: Exclude<LinkVia, "configured"> = gattInfo?.ready ? "ble-p2p" : "p2p";
-          discovered = { url, via, at: Date.now() };
+          discovered = { url, via, deviceId: cred?.phoneDeviceId, at: Date.now() };
           return { url, via };
         }
         p2pError = joined.error ?? "join failed";
@@ -234,7 +266,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
         p2pError = "not attempted: phone reported P2P not ready";
       }
       // Fallback: use the address carried in the advert directly (no P2P).
-      discovered = { url: advert.address, via: "ble", at: Date.now() };
+      discovered = { url: advert.address, via: "ble", deviceId: cred?.phoneDeviceId, at: Date.now() };
       return { url: advert.address, via: "ble" };
     }
 
@@ -243,11 +275,15 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
       const joined = await joinP2p({ helper: config.p2pHelper, deviceName: config.p2pDevice });
       if (joined.phone) {
         const url = joined.phone.address;
-        discovered = { url, via: "p2p", at: Date.now() };
+        discovered = { url, via: "p2p", deviceId: cred?.phoneDeviceId, at: Date.now() };
         return { url, via: "p2p" };
       }
       p2pError = joined.error ?? "join failed";
     }
+
+    // Keep the old unicast address as a last resort for networks where broadcast,
+    // Bluetooth and Wi-Fi Direct are unavailable but the saved route still works.
+    if (savedTarget) return savedTarget;
 
     throw new PhoneBridgeError(
       "no_device",
@@ -259,8 +295,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
 
   const resolvePairTarget = async (): Promise<Target> => {
     if (config.url) return { url: config.url, via: "configured" };
-    if (credentials.length > 0 && credentials[0].url) return { url: credentials[0].url, via: "configured" };
-    return resolveTarget();
+    return resolveTarget(credentials[0]);
   };
 
   const requireLink = async (
@@ -501,7 +536,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
         credentials = [cred, ...credentials.filter((c) => c.phoneDeviceId !== cred.phoneDeviceId)];
         pendingPair = null;
         if (target.via !== "configured") {
-          discovered = { url: session.baseUrl, via: target.via, at: Date.now() };
+          discovered = { url: session.baseUrl, via: target.via, deviceId: phone.deviceId, at: Date.now() };
         }
         pairPageState = { ...pairPageState, status: "approved" };
         const info = await new PhoneBridgeClient(session.baseUrl, token).getInfo();
@@ -826,6 +861,92 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
           ],
         };
         return result as unknown as ToolResult;
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_screen",
+    {
+      title: "See what is currently on the phone screen",
+      description:
+        "Capture the phone's CURRENT screen so you can understand what the user is looking at: returns an MCP image content block (screenshot, JPEG/PNG) plus a JSON accessibility snapshot — foreground app package/activity/title, screen size, window list, and a flat list of visible UI nodes with text/contentDescription/hint, viewId, class, bounds [left,top,right,bottom], and clickable/editable/scrollable/checked/selected/enabled flags. Requires the phone's accessibility service to be enabled (PhoneBridge → 设置 → 界面快照（无障碍））; if it is off the call fails with screen_disabled. Use includeImage:false for a fast text-only tree (smaller payload), maxEdge (320..2048, default 1080) to control screenshot size, maxNodes (1..1000, default 300) to cap the tree (nodesTruncated tells whether nodes were cut). This captures a snapshot only — it does not tap, type or modify anything on the phone.",
+      inputSchema: {
+        includeImage: z.boolean().optional().describe("Include the screenshot image block (default true); false returns only the accessibility UI tree"),
+        maxEdge: z.number().int().min(320).max(2048).optional().describe("Longest side of the screenshot in pixels (default 1080)"),
+        maxNodes: z.number().int().min(1).max(1000).optional().describe("Max accessibility nodes to return (default 300)"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ includeImage, maxEdge, maxNodes, device }) => {
+      try {
+        const snap = await withLink((l) => l.screen({ includeImage, maxEdge, maxNodes }), device);
+        const shot = snap.screenshot;
+        const imageData = shot?.data;
+        const meta = {
+          ...snap,
+          screenshot: shot
+            ? { mime: shot.mime, width: shot.width, height: shot.height, bytes: shot.bytes }
+            : null,
+        };
+        const textBlock = { type: "text" as const, text: JSON.stringify(meta, null, 2) };
+        if (imageData && shot) {
+          const result: ImageToolResult = {
+            content: [
+              { type: "image", data: imageData, mimeType: shot.mime },
+              textBlock,
+            ],
+          };
+          return result as unknown as ToolResult;
+        }
+        return { content: [textBlock] };
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_control",
+    {
+      title: "Control the Android phone with accessibility gestures",
+      description:
+        "Perform one remote-control action on the phone through Android accessibility: tap, long_press, swipe, key (back/home/recents/notifications/quick_settings), or set_text. Use phonebridge_screen first and derive coordinates from nodes[].bounds=[left,top,right,bottom] (center=(left+right)/2,(top+bottom)/2); take another screenshot afterwards to verify the result. set_text replaces the currently focused editable field, so tap the input first. Requires both the PhoneBridge accessibility service and the separate App setting 设置 → 电脑访问权限 → 允许电脑操控 (default off). Android only; HarmonyOS returns control_unsupported.",
+      inputSchema: {
+        action: z.enum(["tap", "long_press", "swipe", "key", "set_text"]).describe("Control action to execute"),
+        x: z.number().min(0).max(20_000).optional().describe("Start X in physical screen pixels; required for tap/long_press/swipe"),
+        y: z.number().min(0).max(20_000).optional().describe("Start Y in physical screen pixels; required for tap/long_press/swipe"),
+        x2: z.number().min(0).max(20_000).optional().describe("End X in physical screen pixels; required for swipe"),
+        y2: z.number().min(0).max(20_000).optional().describe("End Y in physical screen pixels; required for swipe"),
+        durationMs: z.number().int().min(50).max(10_000).optional().describe("Gesture duration: long_press 100..10000 (default 700), swipe 50..5000 (default 300)"),
+        key: z.enum(["back", "home", "recents", "notifications", "quick_settings"]).optional().describe("System key; required when action=key"),
+        text: z.string().max(4096).optional().describe("Replacement text for the focused editable input; required when action=set_text"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async ({ action, x, y, x2, y2, durationMs, key, text, device }) => {
+      try {
+        if ((action === "tap" || action === "long_press" || action === "swipe") && (x === undefined || y === undefined)) {
+          throw new PhoneBridgeError("bad_request", `action=${action} requires x and y`);
+        }
+        if (action === "swipe" && (x2 === undefined || y2 === undefined)) {
+          throw new PhoneBridgeError("bad_request", "action=swipe requires x2 and y2");
+        }
+        if (action === "key" && key === undefined) {
+          throw new PhoneBridgeError("bad_request", "action=key requires key");
+        }
+        if (action === "set_text" && text === undefined) {
+          throw new PhoneBridgeError("bad_request", "action=set_text requires text (an empty string is allowed)");
+        }
+        const result = await withLink(
+          (link) => link.control({ action, x, y, x2, y2, durationMs, key, text }),
+          device,
+        );
+        return ok(result);
       } catch (err) {
         return fail(err);
       }

@@ -6,7 +6,7 @@
 > 与 Android 端（`android/`）是同一份协议的两个实现：同样的 `/v1` 接口、同样的 Bearer 凭据（全局令牌或配对设备令牌）、
 > 同样的 UDP 发现（8788）与 BLE 广播/GATT 会合报文（字节级兼容）、同样的 Wi-Fi P2P Group Owner 角色。
 > 配对：`PairingKdf`（纯逻辑 HMAC/HKDF/SAS/Base64）+ `PairingCrypto`（cryptoFramework ECC256/AES256-GCM）+ `PairingManager`；
-> 前台应用内弹窗、后台高优先级通知（允许/拒绝动作），首页含「已配对电脑」与「高级（手动连接）」折叠。
+> 前台应用内弹窗、后台高优先级通知（允许/拒绝动作），首页含「已配对电脑」；设置中的「开发者选项」集中提供手动连接、链路状态、日志与脱敏诊断复制。
 > 尚未实现：`/v1/fs/thumbnail`（返回 404，电脑端会提示改用 `phonebridge_fetch`）、扫码配对（已有电脑本地配对页）。
 
 ## 能访问什么（先看这段）
@@ -27,7 +27,7 @@
 - 新添加的文件夹默认 **读取：允许 / 写入：禁止**；在文件夹卡片上点分段控件即可随时修改，服务运行中立即生效。
 - 全局「搜索索引」「最近文件」只覆盖读取为「允许」的文件夹；「询问」的文件夹需电脑显式指定该文件夹并获批后走现场遍历。
 - 未知/授权失效的文件夹会在卡片上显示「无法访问（授权失效或文件夹已移走）」，启动服务时跳过并记日志。
-- `/inbox`（应用私有收件箱）：系统分享面板「分享到 PhoneBridge」的文件落入此根（只读暴露给电脑），可在 App 高级区/审批里清空（入回收站）。
+- `/inbox`（应用私有收件箱）：系统分享面板「分享到 PhoneBridge」的文件落入此根（只读暴露给电脑），可在 App 开发者选项/审批里清空（入回收站）。
 - 电脑端实际看到哪些根，以 `/v1/info`（含每个根的 `readMode`/`writeMode`）与首页日志为准。
 
 > 系统要求：`DocumentSelectMode.FOLDER` 在 Phone 上从 API 26（HarmonyOS 6.1）起支持；旧设备/旧模拟器（如 API 24 的 Pura 90 模拟器）
@@ -43,7 +43,9 @@ harmony/
 │  ├─ module.json5                   # 权限 + backgroundModes: ["dataTransfer"]
 │  ├─ ets/
 │  │  ├─ entryability/EntryAbility.ets        # 启动初始化、处理通知「断开连接」Want
-│  │  ├─ pages/Index.ets                      # 四标签首页（概览/共享/电脑/设置）：可访问文件夹、读写权限分段控件、审批弹窗
+│  │  ├─ pages/Index.ets                      # 四标签首页 + 设置 → 开发者选项：权限、审批与诊断导航
+│  │  │  ├─ model/DeveloperModel.ets           # 纯状态模型、地址分类与诊断脱敏（Node 可测）
+│  │  │  ├─ ui/DeveloperView.ets               # 开发者入口、链路状态、手动配置、日志/审计
 │  │  └─ phonebridge/
 │  │     ├─ protocol/                # 纯逻辑协议内核（不依赖平台 API，可在 Node 单测）
 │  │     │  ├─ ProtocolError.ets  VirtualPath.ets  HttpRange.ets  Dtos.ets
@@ -54,7 +56,7 @@ harmony/
 │  │     │  └─ ProtocolRouter.ets    # 认证、路由与全部 v0.3 端点（读/索引/zip/inbox/写入审批/审计）
 │  │     ├─ model/HomeModel.ets      # 首页展示模型（纯函数）
 │  │     ├─ storage/
-│  │     │  ├─ AppSettings.ets       # preferences：令牌、P2P 开关、设备 ID
+│  │     │  ├─ AppSettings.ets       # preferences：令牌、访问设置、设备 ID
 │  │     │  ├─ FileNaming.ets        # 文件名清洗与去重（纯逻辑）
 │  │     │  ├─ SharedRoots.ets       # 可访问文件夹模型：权限档位、别名分配、JSON 存取（纯逻辑）
 │  │     │  ├─ SharedFolder.ets      # 收件箱/迁移：导入副本、列表、删除
@@ -74,7 +76,7 @@ harmony/
 │  │        ├─ LinkStatus.ets  StatusStore.ets  LinkLog.ets  Net.ets
 │  │        └─ ui/Theme.ets
 └─ tests/
-   ├─ protocol.test.ts               # 35 项 Node 单测（配对/过滤/recent/编码/索引/zip/inbox/写入审批/审计）
+   ├─ protocol.test.ts               # 36 项 Node 单测（配对/过滤/recent/编码/索引/zip/inbox/写入审批/审计）
    └─ run-tests.mjs                  # 复制纯逻辑 .ets → .ts，用 DevEco 自带 tsc 编译后 node --test
 ```
 
@@ -103,7 +105,7 @@ node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
 
 ```bash
 cd harmony
-node tests/run-tests.mjs      # 35 项协议/模型/权限/配对/编码/索引/写入/审计单测，全通过
+node tests/run-tests.mjs      # 36 项协议/模型/权限/配对/编码/索引/写入/审计单测，全通过
 
 # PC MCP ↔ 运行中的手机/模拟器 端到端（先启动 App 服务，并把手机 8787 映射到本机）
 #   hdc fport tcp:18787 tcp:8787
@@ -182,5 +184,5 @@ read_text / fetch` 并核对 sha256 与只读错误。
   是否出现 `/download`、`/documents` 取决于设备是否支持 `FolderObtain`。
 - 从多任务界面划掉应用可能触发系统取消长时任务（平台行为），请在后台保留应用；把 PhoneBridge 设为电池「无限制」更稳。
 - BLE 广播里的 IPv4 是启动/重启广播时的地址，手机切网（Wi-Fi ↔ 热点）后需重启服务刷新（与 Android 端相同）。
-- 「Wi-Fi P2P 直连」开关改动后需重启服务才生效（与 Android 端相同）。
+- Wi-Fi P2P 不提供应用内开关：服务启动时自动准备，电脑在同网段优先 LAN、跨网段自动尝试 P2P（与 Android 端相同）。
 - 仅手机/平板设备形态；未做 2in1 专属的文件夹选择交互。

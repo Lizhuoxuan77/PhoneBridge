@@ -1,6 +1,6 @@
 # PhoneBridge 协议 v0.3
 
-状态：P0 + M1 + M2 + M3（弹窗配对 / 最近 / 缩略图 / 过滤 / 索引 / 文本编码与行范围 / 批量 zip / 收件箱 / 临时共享 / 审计 / 写入与回收站）。手机端是服务端，电脑端 `phonebridge-mcp` 主动连接。
+状态：P0 + M1 + M2 + M3（弹窗配对 / 最近 / 缩略图 / 过滤 / 索引 / 文本编码与行范围 / 批量 zip / 收件箱 / 临时共享 / 审计 / 写入与回收站）+ `screen` 扩展（`GET /v1/screen` 当前界面快照：截图 + UI 树；Android 与 mock 提供无障碍 UI 树，HarmonyOS 仅截图）。手机端是服务端，电脑端 `phonebridge-mcp` 主动连接。
 传输仍是同一局域网 + HTTP + Bearer 凭据（全局令牌或配对得到的设备令牌）；TLS / 证书固定见文末「保留与演进」。
 
 ## 1. 角色
@@ -73,6 +73,7 @@
 | 403 | `write_disabled` | 未配置审批队列（无法执行需要手机确认的写入） |
 | 403 | `write_denied` | 该根写入权限为「禁止」（`writeMode=deny`） |
 | 403 | `read_denied` | 该根读取权限为「禁止」（`readMode=deny`） |
+| 403 | `screen_disabled` | 手机无法提供界面快照：Android 无障碍服务未启用/未连接；鸿蒙端未授予截屏权限 |
 | 403 | `read_needs_approval` | 该根读取权限为「询问」但审批通道不可用（正常不会出现） |
 | 404 | `not_found` | 路径/路由不存在 |
 | 405 | `method_not_allowed` | 方法不支持 |
@@ -107,6 +108,8 @@
     "inbox": true,
     "audit": true,
     "writes": true,
+    "screen": true,
+    "control": true,
     "textEncodings": ["utf-8", "gbk", "utf-16le", "utf-16be"]
   },
   "roots": [
@@ -133,6 +136,8 @@
 - `roots[].writable`：兼容字段，等价于 `writeMode != "deny"`（`writeMode="ask"` 时仍为 `true`，但每次写入需手机确认）。
 - `roots[].readMode` / `roots[].writeMode`：文件夹权限档位 `allow` | `ask` | `deny`（§6.14）。inbox 恒为 `allow` / `deny`。
 - `capabilities.index` 反映搜索索引是否开启。
+- `capabilities.screen`：当前能否提供 `/v1/screen` 界面快照（Android 端无障碍服务已启用且已连接时为 `true`；mock 由 `--screen on|off` 控制；HarmonyOS 端已授予截屏权限时为 `true`）。
+- `capabilities.control`：当前能否执行 `/v1/control`。Android 需同时开启系统无障碍服务与 App「允许电脑操控」（默认关闭）；HarmonyOS 恒为 `false`；mock 由 `--control on|off` 控制。
 - `sessionExpiresAtMs`：仅在临时共享（1 小时后自动停）启用时出现，Unix 毫秒。
 
 ### 6.2 `GET /v1/fs/list`
@@ -342,6 +347,121 @@ HTTP/1.1 202 Accepted
 - 事件：`pair.approve` / `pair.deny` / `pair.revoke` / `pair.revoke_all`；`write.put` / `write.mkdir` / `write.move` / `write.delete` / `inbox.clear`（成功 `ok:true`）；对应的 `.denied` / `.expired`（`ok:false`）；批准后失败记录为原 action + `ok:false` + `detail`。
 - 手机端内存环形缓冲保留最近 500 条；**永不记录令牌**。Android/HarmonyOS 的 App 界面也可查看最近事件。
 
+### 6.16 当前界面快照 `GET /v1/screen`（screen 扩展）
+
+查询参数：
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `includeImage` | `1` | `1/true` 附带截图 base64；`0/false` 只返回 UI 树（更小更快） |
+| `maxEdge` | `1080` | 截图最长边（像素，320..2048）；等比缩放后 JPEG 压到约 ≤300 KB |
+| `maxNodes` | `300` | 返回的 UI 节点上限（1..1000）；超出时 `nodesTruncated=true` |
+
+鉴权：Bearer 令牌（设备令牌或旧全局令牌）；不按文件夹权限审批（快照由机主在系统设置/权限弹窗单独授权）。
+不可用时：Android 无障碍服务未启用/未连接、鸿蒙端未授予截屏权限 → `403 screen_disabled`。
+
+成功 `200`（`Content-Type: application/json`）：
+
+```json
+{
+  "capturedAtMs": 1765780000000,
+  "platform": "android",
+  "width": 1080,
+  "height": 2400,
+  "orientation": "portrait",
+  "density": 2.75,
+  "packageName": "com.example.notes",
+  "activity": "com.example.notes.MainActivity",
+  "title": "备忘录",
+  "windows": [
+    {
+      "id": 194,
+      "type": "application",
+      "packageName": "com.example.notes",
+      "title": "备忘录",
+      "bounds": [0, 0, 1080, 2400],
+      "focused": true,
+      "active": true
+    }
+  ],
+  "nodes": [
+    {
+      "id": 3,
+      "parent": 2,
+      "depth": 2,
+      "text": "会议纪要",
+      "desc": "返回",
+      "hint": "搜索备忘录",
+      "viewId": "com.example.notes:id/item_title",
+      "cls": "android.widget.TextView",
+      "pkg": "com.example.notes",
+      "bounds": [96, 552, 500, 608],
+      "clickable": true,
+      "longClickable": true,
+      "editable": false,
+      "checkable": true,
+      "checked": true,
+      "selected": true,
+      "enabled": true,
+      "focused": true,
+      "scrollable": true,
+      "visible": true
+    }
+  ],
+  "nodeCount": 23,
+  "nodesTruncated": false,
+  "accessibility": { "enabled": true, "windowsIncluded": true },
+  "screenshot": {
+    "mime": "image/jpeg",
+    "width": 540,
+    "height": 1200,
+    "bytes": 48213,
+    "data": "<base64>"
+  },
+  "errors": ["screenshot_requires_android_11"]
+}
+```
+
+- `nodes`：按遍历顺序扁平列出可见且「有意义」的节点（有 text/desc/hint，或可点击/长按/可编辑/可勾选/可滚动/聚焦/选中）；`id` 为返回数组内的 0 起始序号，`parent` 指向最近的已返回祖先（无则 `null`）；`bounds` 为屏幕像素 `[left, top, right, bottom]`；布尔标记为 true 时出现（`enabled` 为 false 时出现）；`text`/`desc`/`hint` 单条截断到 500 字符。
+- `nodeCount`：遍历到的有意义节点总数；`nodes.length` 受 `maxNodes` 限制，`nodesTruncated=true` 表示有节点被截断（或遍历达到保护上限/超时）。
+- `windows`：当前交互窗口列表（`type`: `application` | `input_method` | `system` | `accessibility_overlay` | …），`focused`/`active` 为 true 时出现；`bounds` 同节点坐标。
+- `activity` / `title`：前台窗口的 Activity 类名（若收到事件）与应用标题/窗口标题，可能省略。
+- `screenshot`：`includeImage` 且截图成功时为 `{mime, width, height, bytes, data(base64)}`；否则 `null`。Android 端输出 JPEG（`maxEdge` 限制长边、≤ ~300 KB）；mock 输出 PNG。截图失败（如 Android 11 以下、系统拒绝、超时）仍返回 `200` + UI 树，并把原因放进 `errors[]`（如 `screenshot_requires_android_11`、`screenshot_failed_<code>`、`screenshot_timeout`）；树采集失败同样记入 `errors[]`。
+- 快照本身只读；点击/输入/手势注入走独立的 `POST /v1/control`（§6.17），且需另行开启「允许电脑操控」。
+- **Android 端**通过 `AccessibilityService` 实现（`canRetrieveWindowContent` + `flagRetrieveInteractiveWindows` + `canTakeScreenshot`），机主在系统无障碍设置启用「PhoneBridge 界面与操控」后才生效，关闭后立即返回 `403 screen_disabled`；UI 树（节点/窗口/前台包名）与截图均来自无障碍服务。
+- **HarmonyOS 端**仅提供屏幕截图：主进程 `screenshot.capture()`（`ohos.permission.CUSTOM_SCREEN_CAPTURE`，normal 级用户授权，授权一次长期生效），应用在后台同样可用。说明：鸿蒙商用版已对三方应用关闭无障碍节点树查询（`AccessibilityExtensionAbility` 自 API 12 起废弃，新接口为系统接口，需 system_basic 级 `ohos.permission.ACCESSIBILITY_EXTENSION_ABILITY` 权限），因此鸿蒙端不实现 UI 树 —— `accessibility.enabled` 恒为 `false`、`nodes`/`windows` 为空数组；未授予截屏权限时 `403 screen_disabled`，截图失败原因记入 `errors[]`（如 `screenshot_failed_screenshot_permission_not_granted`）。
+
+### 6.17 电脑直连操控 `POST /v1/control`（control 扩展）
+
+供 `phonebridge_control` MCP 工具操控 Android 手机；该 HTTP 路由是 MCP 服务器与手机之间的内部协议。Bearer 鉴权与 `/v1/screen` 相同，不按文件夹权限审批；机主必须先启用「PhoneBridge 界面与操控」无障碍服务，再在 App「设置 → 电脑访问权限」单独打开「允许电脑操控」（默认关闭）。两个条件任一不满足时 `capabilities.control=false`，请求返回 `403 control_disabled`。
+
+请求体为 JSON，坐标使用手机物理像素（可直接取 `/v1/screen` 的 `nodes[].bounds` 计算中心点）：
+
+| action | 字段 | 行为 |
+|---|---|---|
+| `tap` | `x`, `y` | 单击坐标 |
+| `long_press` | `x`, `y`, `durationMs?` | 长按，默认 700 ms（100..10000） |
+| `swipe` | `x`, `y`, `x2`, `y2`, `durationMs?` | 从起点滑到终点，默认 300 ms（50..5000） |
+| `key` | `key` | 系统按键：`back` / `home` / `recents` / `notifications` / `quick_settings` |
+| `set_text` | `text` | 用 `ACTION_SET_TEXT` **替换**当前焦点可编辑输入框的内容，最长 4096 字符；需先点击输入框获得焦点 |
+
+示例：
+
+```http
+POST /v1/control
+Authorization: Bearer <device-token>
+Content-Type: application/json
+
+{"action":"tap","x":540,"y":1200}
+```
+
+成功 `200`：`{"ok":true,"action":"tap","performedAtMs":1765780000000}`。参数错误为 `400 bad_request`；手势被系统拒绝/取消或输入框拒绝写入为 `409 control_failed`；无焦点输入框为 `409 no_focused_input`；系统回调超时为 `504 control_timeout`。执行结果按 `control.<action>` 写入审计日志，不记录输入文字或令牌。
+
+- **Android**：通过 `AccessibilityService.dispatchGesture`、`performGlobalAction` 与 `AccessibilityNodeInfo.ACTION_SET_TEXT` 实现；同一时刻只执行一个操控命令。该能力可操作前台任意应用，只应在可信局域网内对可信电脑开启。
+- **HarmonyOS**：三方应用没有无障碍手势注入 API，`capabilities.control` 恒为 `false`，路由明确返回 `403 control_unsupported`，不静默忽略。
+
+电脑端通过 `phonebridge_control` MCP 工具使用本路由；典型流程为 `phonebridge_screen` 获取节点坐标 → `phonebridge_control` 执行 → 再次 `phonebridge_screen` 验证。
+
 ## 7. 设备自动发现（UDP 广播，已实现）
 
 - 端口 UDP `8788`（`PHONEBRIDGE_DISCOVERY_PORT` 可覆盖）。探测包：`PHONEBRIDGE_DISCOVER 1`。
@@ -389,6 +509,8 @@ mDNS（`_phonebridge._tcp`）规划在后续版本。
 | `phonebridge_recent` | `root?`, `kind?`, `ext?`, `since?`, `limit?`, `device?` | 按修改时间倒序列文件 |
 | `phonebridge_tree` | `path?`, `depth?`, `limitPerDir?`, `maxDirs?`, `device?` | 递归目录概览（电脑端多次 `list_dir` 组装） |
 | `phonebridge_thumbnail` | `path`, `maxEdge?`, `device?` | 返回 MCP image 内容块（JPEG ≤300 KB）+ 元数据 |
+| `phonebridge_screen` | `includeImage?`, `maxEdge?`, `maxNodes?`, `device?` | 当前界面快照：MCP image 内容块（截图，独立 image 块）+ JSON 无障碍快照（前台包名/标题/窗口/节点）；`includeImage:false` 仅文本树；无截图权限或无障碍未开启见 `screen_disabled`/`errors` |
+| `phonebridge_control` | `action`, `x?`, `y?`, `x2?`, `y2?`, `durationMs?`, `key?`, `text?`, `device?` | 通过 MCP 执行 Android 点击/长按/滑动/系统按键/焦点输入框填字；条件参数同 §6.17；需 `capabilities.control=true`，否则返回 `control_disabled`/`control_unsupported` |
 | `phonebridge_read_text` | `path`, `offset?`, `limit?`, `encoding?`, `lines?`, `device?` | 小文本内联返回，支持 GBK/UTF-16 与行范围；二进制或超大文件报错并提示 `phonebridge_fetch` |
 | `phonebridge_fetch` | `path?` 或 `paths[]`, `dest?`, `ifChanged?`, `device?` | 单文件或批量（≤20）流式下载到工作区；`ifChanged` 默认 true |
 | `phonebridge_fetch_many` | `paths[]`(1..20), `zip?`, `destDir?`, `ifChanged?`, `device?` | 批量下载；`zip:true` 时手机打包 zip 并解包到 `destDir`，返回逐文件 `{name,localPath,size,sha256}`；`zip:false` 时逐项结果 + 失败清单 |

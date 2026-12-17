@@ -46,6 +46,10 @@ export interface PhoneCapabilities {
   inbox?: boolean;
   audit?: boolean;
   writes?: boolean;
+  /** 界面快照能力：无障碍服务已启用且连接时为 true（`/v1/screen`） */
+  screen?: boolean;
+  /** Android 无障碍远程操控能力（POST /v1/control）。 */
+  control?: boolean;
   textEncodings?: string[];
 }
 
@@ -132,6 +136,93 @@ export interface ReadTextResult {
   lineStart?: number;
   lineEnd?: number;
   totalLines?: number;
+}
+
+export interface ScreenNode {
+  id: number;
+  parent: number | null;
+  depth: number;
+  text?: string;
+  desc?: string;
+  hint?: string;
+  viewId?: string;
+  cls?: string;
+  pkg?: string;
+  /** [left, top, right, bottom] in screen pixels */
+  bounds: [number, number, number, number];
+  clickable?: boolean;
+  longClickable?: boolean;
+  editable?: boolean;
+  checkable?: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  enabled?: boolean;
+  focusable?: boolean;
+  focused?: boolean;
+  scrollable?: boolean;
+  visible?: boolean;
+}
+
+export interface ScreenWindow {
+  id: number;
+  type: string;
+  packageName?: string;
+  title?: string;
+  bounds?: [number, number, number, number];
+  focused?: boolean;
+  active?: boolean;
+}
+
+export interface ScreenScreenshot {
+  mime: string;
+  width: number;
+  height: number;
+  bytes: number;
+  data?: string;
+}
+
+export interface ScreenSnapshot {
+  capturedAtMs: number;
+  platform: string;
+  width: number;
+  height: number;
+  orientation: "portrait" | "landscape";
+  density?: number;
+  packageName?: string;
+  activity?: string;
+  title?: string;
+  windows: ScreenWindow[];
+  nodes: ScreenNode[];
+  nodeCount: number;
+  nodesTruncated: boolean;
+  accessibility?: { enabled: boolean; windowsIncluded?: boolean };
+  screenshot: ScreenScreenshot | null;
+  errors?: string[];
+}
+
+export interface ScreenOptions {
+  includeImage?: boolean;
+  maxEdge?: number;
+  maxNodes?: number;
+}
+
+export type ControlAction = "tap" | "long_press" | "swipe" | "key" | "set_text";
+
+export interface ControlCommand {
+  action: ControlAction;
+  x?: number;
+  y?: number;
+  x2?: number;
+  y2?: number;
+  durationMs?: number;
+  key?: "back" | "home" | "recents" | "notifications" | "quick_settings";
+  text?: string;
+}
+
+export interface ControlResult {
+  ok: boolean;
+  action: ControlAction;
+  performedAtMs: number;
 }
 
 export interface ReadTextOptions {
@@ -326,8 +417,11 @@ export class PhoneBridgeClient {
     }
   }
 
-  getInfo(opts: { details?: boolean } = {}): Promise<PhoneInfo> {
-    return this.requestJson<PhoneInfo>("/v1/info", { query: { details: opts.details ? 1 : undefined } });
+  getInfo(opts: { details?: boolean; timeoutMs?: number } = {}): Promise<PhoneInfo> {
+    return this.requestJson<PhoneInfo>("/v1/info", {
+      query: { details: opts.details ? 1 : undefined },
+      timeoutMs: opts.timeoutMs,
+    });
   }
 
   listDir(path: string, opts: { offset?: number; limit?: number } = {}): Promise<ListResult> {
@@ -399,6 +493,23 @@ export class PhoneBridgeClient {
       return { data: buf, mimeType };
     }
     throw new PhoneBridgeError("approval_pending", "手机端多次询问读取权限仍未放行；请在手机上点「允许」后重试。");
+  }
+
+  /** Capture the phone's current screen: accessibility UI tree + optional screenshot (base64). */
+  screen(opts: ScreenOptions = {}): Promise<ScreenSnapshot> {
+    return this.requestJson<ScreenSnapshot>("/v1/screen", {
+      query: {
+        includeImage: opts.includeImage === false ? 0 : undefined,
+        maxEdge: opts.maxEdge,
+        maxNodes: opts.maxNodes,
+      },
+      timeoutMs: 20_000,
+    });
+  }
+
+  /** Execute an accessibility control command on the phone (internal transport for phonebridge_control). */
+  control(command: ControlCommand): Promise<ControlResult> {
+    return this.postJson<ControlResult>("/v1/control", command, 20_000);
   }
 
   readText(path: string, opts: ReadTextOptions = {}): Promise<ReadTextResult> {

@@ -2,7 +2,7 @@
 
 把手机变成电脑上 Agent 的「文件外设」：手机装一个伴侣 App，电脑上的 MCP 服务器 `phonebridge-mcp` 通过同一 Wi-Fi 连到手机，把手机文件夹包装成 `phonebridge_*` 工具。协议见 [`docs/protocol.md`](docs/protocol.md)。
 
-> **当前范围（协议 v0.3，M1+M2+M3 已实现）**：同 LAN + HTTP + Bearer 凭据；**弹窗配对**（电脑发起、手机弹窗/通知确认 6 位核对码，自动下发设备令牌，无需复制令牌）+ 最近文件 / 目录树概览 / 图片缩略图 / 搜索过滤 / 批量与增量下载 + **M2**（手机端搜索索引、`read_text` 编码/行范围、`fetch_many` 与 zip、`/inbox` 系统分享、临时共享 1 小时自动停、电脑本地配对页）+ **M3**（写入工具 `push/mkdir/move/delete` 默认关闭、按根授权、手机弹窗审批、回收站；审计日志；多设备凭据切换）。TLS 证书固定、mDNS、扫码配对（HarmonyOS）、Wi-Fi Direct 等见文末路线图；代码按「传输层可替换、守护进程边界独立」组织。
+> **当前范围（协议 v0.3 + screen/control 扩展，M1+M2+M3 已实现）**：同 LAN + HTTP + Bearer 凭据；**弹窗配对**（电脑发起、手机弹窗/通知确认 6 位核对码，自动下发设备令牌，无需复制令牌）+ 最近文件 / 目录树概览 / 图片缩略图 / 搜索过滤 / 批量与增量下载 + **M2**（手机端搜索索引、`read_text` 编码/行范围、`fetch_many` 与 zip、`/inbox` 系统分享、临时共享 1 小时自动停、电脑本地配对页）+ **M3**（写入工具 `push/mkdir/move/delete` 默认关闭、按根授权、手机弹窗审批、回收站；审计日志；多设备凭据切换）。**Android MCP 手机操控**（`phonebridge_control` → `/v1/control`：点击/长按/滑动/系统按键/输入框填字）+ **界面快照**（`phonebridge_screen`：截图 + UI 树；Android 提供无障碍 UI 树 + 截图，鸿蒙仅截图——三方应用已拿不到无障碍节点树，两端均在各自模拟器实测）；TLS 证书固定、mDNS、扫码配对（HarmonyOS）、Wi-Fi Direct 等见文末路线图；代码按「传输层可替换、守护进程边界独立」组织。
 
 ## 目录
 
@@ -15,7 +15,7 @@ phonebridge/
 ├─ docs/plan-v2.md               # 功能规划 v2（弹窗配对 / MCP 工具 / 手机端体验，含实现状态）
 ├─ packages/phonebridge-mcp/           # 电脑端：MCP 服务器（TypeScript）+ 模拟手机
 │  ├─ src/index.ts               # stdio 入口（MCP 宿主拉起）
-│  ├─ src/server.ts              # 17 个 phonebridge_* 工具（读/写/索引/收件箱/审计/配对）
+│  ├─ src/server.ts              # 19 个 phonebridge_* 工具（读/写/索引/收件箱/审计/配对/界面快照/手机操控）
 │  ├─ src/link/link.ts           # 链路层（P1 拆成 phonebridged 的部分）
 │  ├─ src/link/pairing.ts        # 配对客户端（P-256 ECDH + HKDF + AES-GCM）
 │  ├─ src/config.ts              # ~/.phonebridge/config.json（clientId + 设备令牌[含各手机 url]）
@@ -23,11 +23,11 @@ phonebridge/
 │  ├─ src/zip.ts                 # 解压手机端打包的 zip（store/deflate）
 │  ├─ src/workspace.ts           # 落盘、sha256、工作区边界、ifChanged 清单、zip 解包落盘
 │  ├─ src/mock-phone.ts          # 模拟手机（同协议：配对/索引/zip/inbox/写入审批/审计；--writes、--writable 等）
-│  └─ test/smoke.mjs             # 端到端 smoke 测试（56 项断言）
+│  └─ test/smoke.mjs             # 端到端 smoke 测试（66 项断言）
 └─ android/                      # 手机端伴侣 App（Kotlin + Jetpack Compose，7 个 Gradle 模块）
    ├─ app/                       # :app          Application/AppGraph 手工装配 · 权限/主题/图标 · Manifest 合并
    ├─ feature/link/              # :feature:link Compose UI：Home(MainActivity + HomeRoute + HomeScreen 四标签页[概览/共享/电脑/设置] + HomeModel + 配对/写入审批弹窗) + Picker(DirectoryPickerActivity + Route/Screen + DirectoryPickerState) + kit(Theme/EdgeToEdge)
-   ├─ service/                   # :service      LinkService(薄壳) · LinkOrchestrator · PairingController · PairingActionReceiver · LinkNotification · WakeLockHolder · DeviceIdentity · LinkHost
+   ├─ service/                   # :service      LinkService(薄壳) · LinkOrchestrator · PairingController · PairingActionReceiver · LinkNotification · WakeLockHolder · DeviceIdentity · LinkHost · ScreenAccessibilityService(界面快照) + AndroidControlProvider(无障碍点击/滑动/输入) + res/xml/accessibility_service_config.xml
    ├─ transport/                 # :transport    lan/(PhoneHttpServer 含配对路由/recent/thumbnail) · nearby/(BLE 广播/GATT + P2P GO)
    ├─ core/runtime/              # :core:runtime LinkStatus/StatusStore · LinkLog · LinkCommand/LinkActions · 传输接口(LanNode/BleNode/P2pNode) · Net · PermissionGate
    ├─ core/storage/              # :core:storage SafFs(实现 RootFs) · ShareStore · AppSettings · PairedDevicesStore · DirectoryBrowser · ServedRoots
@@ -55,10 +55,35 @@ npm run mock-phone -- --root ./mock-root --port 8787 --token devtoken
 #   配对行为可用 --pair-mode approve|deny|manual 控制（manual 时手机端一直 pending，不会自动批准）
 #   M2/M3 选项：--writes on|off（默认 off） --writable camera,downloads（根级可写） --write-mode approve|deny|manual
 #             --index on|off --ttl-minutes N（到时自动停止服务）
+#   界面快照：--screen on|off（默认 on；off 时 capabilities.screen=false，/v1/screen 返回 403 screen_disabled）
+#   电脑操控：--control on|off（默认 on；off 时 capabilities.control=false，/v1/control 返回 403 control_disabled）
 
-# 2) 自动化验收：会自己起 mock 手机 + 真实 MCP stdio 客户端，跑 56 项断言
+# 2) 自动化验收：会自己起 mock 手机 + 真实 MCP stdio 客户端，跑 66 项断言
 npm run smoke
 ```
+
+### 通过 MCP 操控 Android
+
+1. 手机上打开「设置 → 界面快照（无障碍）→ 去开启」，启用 **PhoneBridge 界面与操控**。
+2. 返回 PhoneBridge，打开「设置 → 电脑访问权限 → **允许电脑操控**」（默认关闭），并启动连接服务。若尚未授予无障碍权限，点击开关会弹出提示并跳转系统无障碍设置；授权返回后再次点击即可。
+3. 按下一节配置 MCP 宿主并完成配对，然后让 Agent 按「快照 → 操作 → 再快照」流程调用工具：
+
+```json
+// 1. phonebridge_screen：读取 nodes[].bounds，计算目标中心坐标
+{"includeImage":true,"maxNodes":300}
+
+// 2. phonebridge_control：点击
+{"action":"tap","x":540,"y":1200}
+
+// 滑动 / 返回
+{"action":"swipe","x":540,"y":1800,"x2":540,"y2":600,"durationMs":300}
+{"action":"key","key":"back"}
+
+// 先 tap 输入框，再替换其文字
+{"action":"set_text","text":"你好，来自电脑"}
+```
+
+`phonebridge_control` 由 MCP 服务器内部调用手机 `/v1/control`，不需要也不应绕过 MCP 直连。协议细节见 `docs/protocol.md` §6.17。此功能仅 Android 可用；HarmonyOS 返回 `control_unsupported`。
 
 ### 配置到 MCP 宿主
 
@@ -82,9 +107,9 @@ npm run smoke
 3. Agent 把相同的核对码（如 `482 913`）告诉你，核对一致后在手机点「允许并记住」；
 4. 电脑自动解密设备令牌并写入 `~/.phonebridge/config.json` 的 `credentials[]`，无需手工复制。
 
-手机「已配对电脑」可单独解除某台电脑（不影响其他电脑）。同样配置也适用于模拟手机：首次 `phonebridge_pair` 会等到 mock 自动批准。仍支持手动方式（旧版/CI）：在 App「高级（手动连接）」复制全局令牌，写入环境变量 `PHONEBRIDGE_TOKEN` 或 `~/.phonebridge/config.json` 的 `"token"`。
+手机「已配对电脑」可单独解除某台电脑（不影响其他电脑）。同样配置也适用于模拟手机：首次 `phonebridge_pair` 会等到 mock 自动批准。仍支持手动方式（旧版/CI）：在 App「设置 → 开发者选项 → 手动连接与设备」复制全局令牌，写入环境变量 `PHONEBRIDGE_TOKEN` 或 `~/.phonebridge/config.json` 的 `"token"`。
 
-**手机定位顺序**（未填 `PHONEBRIDGE_URL` 时，phonebridge-mcp 自动发现）：
+**手机定位顺序**（未填 `PHONEBRIDGE_URL` 时，phonebridge-mcp 自动发现）：配对时保存的 URL 只作为地址提示，电脑会先快速检查；旧地址不可达时自动进入以下发现流程，不会把后续连接固定在旧局域网 IP。显式填写的 `PHONEBRIDGE_URL` 仍是手动覆盖。
 
 1. **UDP 广播**（约 1.2 s）：向 `255.255.255.255:8788` 和各网卡定向广播地址发探测，手机单播回 `{phonebridge:1, deviceId, deviceName, platform, port}`；适合同一 Wi-Fi 或手机热点，拿到 IP 直接连。
 2. **BLE 会合**：UDP 没有应答且电脑有蓝牙时，用 `tools/ble-scan.ps1` 扫描手机广播（Manufacturer Data `0xFFFF`，含端口 + IPv4 + idHash + P2P 就绪标志，格式见协议 §7.1）。
@@ -108,13 +133,15 @@ npm run smoke
 | 工具 | 说明 |
 |---|---|
 | `phonebridge_pair` | 发起配对并等待手机弹窗确认；返回 `paired/status/code`，批准后自动保存设备令牌；`openPage:true` 时开电脑本地配对页显示大号核对码 |
-| `phonebridge_status` | 连通性、设备、能力（`index/zip/inbox/audit/writes`）、共享根（含 `status`/`writable`，`details=true` 时含文件数/大小）、配对状态、多设备列表、临时共享到期时间、工作区路径（永远先调它；不返回令牌） |
+| `phonebridge_status` | 连通性、设备、能力（`index/zip/inbox/audit/writes/screen/control`）、共享根（含 `status`/`writable`，`details=true` 时含文件数/大小）、配对状态、多设备列表、临时共享到期时间、工作区路径（永远先调它；不返回令牌） |
 | `phonebridge_list_dir` | 列目录，支持 `offset/limit` 分页 |
 | `phonebridge_stat` | 单个条目元数据 |
 | `phonebridge_search` | 按名称子串搜索（优先走手机端索引，返回 `source: index\|walk`）；可限 `root`/`kind`/`limit`/`ext`/`since`/`until`/`minSize`/`maxSize`，可 `sort=name\|mtime\|size` |
 | `phonebridge_recent` | 按修改时间倒序列文件：`root`/`kind`/`ext`/`since`/`limit`；优先走索引 |
 | `phonebridge_tree` | 递归目录概览：`path`/`depth`/`limitPerDir`/`maxDirs`，替代多次 `list_dir` |
 | `phonebridge_thumbnail` | 返回图片缩略图（MCP image 内容块，JPEG ≤300KB）；非图片报 `not_image` |
+| `phonebridge_screen` | 当前界面快照：返回截图（MCP image 内容块）+ 无障碍 UI 树（前台包名/标题、节点文字/描述/提示/viewId/bounds/可点击/可编辑/滚动/选中/聚焦等）；`includeImage?`（默认 true）、`maxEdge?`（320..2048，默认 1080）、`maxNodes?`（1..1000，默认 300）；只读快照，不点击不输入；无障碍未开启报 `screen_disabled` |
+| `phonebridge_control` | 通过 MCP 操控 Android：`tap`/`long_press`/`swipe`/`key`/`set_text`，支持 `device?`；坐标取 `phonebridge_screen` 的物理像素 `bounds`；需无障碍与「允许电脑操控」同时开启；`set_text` 替换当前焦点输入框；HarmonyOS 报 `control_unsupported` |
 | `phonebridge_read_text` | 小文本内联返回（≤1 MiB，可分段）；`encoding: auto\|utf-8\|gbk\|utf-16\|utf-16le\|utf-16be`、`lines`（1 起始行范围，如 `"1-40"`、`"10-"`）；二进制/更大文件报错并提示用 `phonebridge_fetch` |
 | `phonebridge_fetch` | 单文件或 `paths[]`（≤20）流式下载到电脑工作区；默认 `ifChanged` 跳过未变文件；返回 `localPath/size/sha256/source/mime/mtimeMs` |
 | `phonebridge_fetch_many` | 批量下载（≤20）到本地目录；`zip:true` 时手机端打包成 zip 再在电脑解包；返回逐项结果与失败清单 |
@@ -142,9 +169,10 @@ cd android
 使用步骤：
 
 1. 把 APK 传到手机安装（或 `adb install app/build/outputs/apk/debug/app-debug.apk`）。
+   - **界面快照与电脑操控（Android，可选）**：App「设置 → 电脑访问权限 → 界面快照（无障碍）→ 去开启」跳到系统无障碍设置，启用「PhoneBridge 界面与操控」；返回后 `capabilities.screen=true` 即可用 `phonebridge_screen`。快照只读；若需电脑直接点击/滑动/输入，再单独打开「允许电脑操控」（默认关闭），通过 MCP 调用 `phonebridge_control`（内部走 `/v1/control`）。关闭任一项后 `capabilities.control=false`。鸿蒙端走「屏幕截图」权限（无 UI 树、无手势注入）。
 2. 打开 PhoneBridge → 点「＋ 添加目录」：首次会让你授权一个存储位置（系统文件选择器，如内部存储或 SD 卡），之后在应用内的目录选择页里**勾选一个或多个目录**（点目录进入下一级，点右侧圆圈多选；「当前目录」也可直接勾选），右上角「完成」保存。可反复「＋ 添加目录」增减或换位置，已共享的目录在列表里可直接「移除」→ **启动服务**。
-3. 手机与电脑连同一个 Wi-Fi（或电脑连手机热点）时可直接用。App 底部为四个标签：**概览**（服务状态与主按钮、运行中显示电脑连接地址、两个汇总入口）/ **共享**（Android 管理共享目录与按根切换可写；HarmonyOS 管理「可访问的文件夹」——系统文件夹选择器添加，每个文件夹独立设置读取/写入权限：允许/询问/禁止）/ **电脑**（已配对电脑与解除配对）/ **设置**（搜索索引、临时共享 1 小时、Wi-Fi P2P、高级手动连接与运行日志，后两者默认折叠）。电脑写入按文件夹的写入权限决定：允许直接写入、询问每次手机弹窗确认、禁止直接拒绝。系统分享面板可「分享到 PhoneBridge」→ 落 `/inbox` 根。概览卡片会显示局域网地址、Wi-Fi P2P 地址（`http://192.168.49.1:8787 ← P2P 直连`）；**无需再复制令牌**：电脑端首次调用 `phonebridge_pair` 时手机前台弹出「允许这台电脑访问？」（后台/锁屏为高优先级通知，带允许/拒绝按钮），核对 6 位码后点「允许并记住」即可。旧全局令牌收在「设置 → 高级（手动连接）」折叠区，仅用于旧版/mock/排障。日志里出现 `UDP 自动发现已开启：端口 8788` 表示发现服务正常。
-   - **不想连同一 Wi-Fi**：保持 App 里「Wi-Fi P2P 直连」开关打开（默认开启），启动后状态行显示 `Wi-Fi P2P：已开启 · … · 192.168.49.1`。UDP 发现不到时：电脑有蓝牙 → 手机 BLE 广播 + GATT 提供连接信息（日志 `BLE GATT 会合服务已开启`、`BLE GATT 已写入 P2P 连接信息`），电脑据此加入 P2P，`link.via = ble-p2p`；电脑没蓝牙 → 直接扫 P2P 加入，`link.via = p2p`。无需改 MCP 配置。
+3. 手机与电脑连同一个 Wi-Fi（或电脑连手机热点）时可直接用。App 底部为四个标签：**概览**（服务状态、主按钮与两个汇总入口）/ **共享**（Android 管理共享目录与按根切换可写；HarmonyOS 管理「可访问的文件夹」——系统文件夹选择器添加，每个文件夹独立设置读取/写入权限：允许/询问/禁止）/ **电脑**（已配对电脑与解除配对）/ **设置**（常用访问权限、文件搜索加速、临时共享 1 小时，以及开发者选项入口）。电脑写入按文件夹的写入权限决定：允许直接写入、询问每次手机弹窗确认、禁止直接拒绝。系统分享面板可「分享到 PhoneBridge」→ 落 `/inbox` 根。可用连接地址、LAN/UDP/BLE/P2P 状态、设备信息、运行日志与审计集中在「设置 → 开发者选项」；可复制地址、当前日志或脱敏诊断信息；**无需再复制令牌**：电脑端首次调用 `phonebridge_pair` 时手机前台弹出「允许这台电脑访问？」（后台/锁屏为高优先级通知，带允许/拒绝按钮），核对 6 位码后点「允许并记住」即可。旧全局令牌收在「设置 → 开发者选项 → 手动连接与设备」，默认遮罩，仅用于旧版/mock/排障。日志里出现 `UDP 自动发现已开启：端口 8788` 表示发现服务正常。
+   - **不想连同一 Wi-Fi**：无需打开任何应用内开关。Android 与 HarmonyOS 都会在服务启动时自动准备 P2P（旧版保存的关闭状态不再生效），设置页不展示传输方式开关或专用卡片。电脑优先走同一局域网的 UDP/HTTP；UDP 发现不到时自动尝试 P2P：电脑有蓝牙 → 手机 BLE 广播 + GATT 提供连接信息（日志 `BLE GATT 会合服务已开启`、`BLE GATT 已写入 P2P 连接信息`），电脑据此加入 P2P，`link.via = ble-p2p`；电脑没蓝牙 → 直接扫 P2P 加入，`link.via = p2p`。系统 Wi-Fi/蓝牙与附近设备权限仍是平台必需条件，失败会在运行日志中记录具体原因，不影响局域网连接。
 4. 启动后通知栏有**常驻通知**，带「**断开连接**」按钮（通知里点一下或 App 内点「断开连接」都会停止服务、释放 WakeLock 并移除通知）；切到后台或从多任务划掉界面，服务仍继续运行。每个共享目录各是一个虚拟根：旧版单目录升级后别名仍是 `/files`，新添加的目录按文件夹名生成小写 ASCII 别名（如 `Download` → `/download`，冲突加 `-2`），App 的共享目录列表和 `phonebridge_status` 的 `roots` 会列出实际别名；范围外目录一律不可达。
 5. 服务运行期间持有 `PARTIAL_WAKE_LOCK`（`PhoneBridge:link`），锁屏后 CPU 不休眠、HTTP 服务可持续响应；停止服务 / 断开连接 / 服务销毁时释放。
 
@@ -159,7 +187,7 @@ cd harmony
 export DEVECO_SDK_HOME="D:/deveco/DevEco Studio/sdk"
 node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
   --mode module -p product=default -p module=entry@default -p buildMode=debug --no-daemon
-node tests/run-tests.mjs                    # 35 项协议/模型/权限单测
+node tests/run-tests.mjs                    # 36 项协议/模型/权限单测
 ```
 
 要点（细节、差异表与验证记录见 `harmony/README.md`）：
@@ -178,9 +206,9 @@ node tests/run-tests.mjs                    # 35 项协议/模型/权限单测
 
 ## 当前限制（P0，诚实清单）
 
-- **Android 端**已编译通过并跑通 30 项单测（ProtocolTest 17 + M2M3Test 7 + HomeModel 6），但尚未在真机/模拟器上跑过运行时验证（本机没有可用的真机与 AVD）；电脑侧 + 协议已用 mock 手机端到端验证，Android 端 M2/M3 代码按同一协议实现并通过编译与单测。
-  **HarmonyOS 端**已在 6.1.1 模拟器完成运行时验证：M1 弹窗配对全链路；**M2/M3 全链路实测**（配对 → 首页开启「允许电脑写入」→ 写入 UTF-8/GBK/UTF-16 文件并 `read_text` 校验编码/行范围 → 索引 `search/recent` source=index → `fetch_many zip` 解包 sha256 匹配 → `mkdir/move/delete` 与回收站隐藏 → 拒绝写入不落盘 → 收件箱清空 → 审计事件齐全 → 临时共享返回 `sessionExpiresAtMs`）；BLE 广播/GATT 与 Wi-Fi P2P 只经过编译与降级路径验证，未在真机跑通。
-- **HarmonyOS 端未实现 `phonebridge_thumbnail`**（`/v1/fs/thumbnail` 返回 404），该端调用缩略图会提示改用 `phonebridge_fetch`；Android 端与 mock 已实现。
+- **Android 端**已编译通过并跑通 33 项单测（ProtocolTest 17 + M2M3Test 7 + ControlCommandTest 3 + HomeModel 6）。**界面快照已在 Android 16（API 36）模拟器实测**：无障碍启用后 `capabilities.screen=true`、`/v1/screen` 返回 UI 树 + JPEG 截图（`maxEdge` 缩放、`includeImage=0` 仅树、`maxNodes` 截断），关闭无障碍后 `screen=false` 且返回 `403 screen_disabled`，经 MCP `phonebridge_screen` 拿到 image+text 内容块；其余 M2/M3 功能在 Android 上的运行时行为仍未经真机验证；`phonebridge_control`/`/v1/control` 已通过 JVM 参数校验测试、Android 编译与 MCP+mock 端到端测试，真实手势仍需在设备上确认，电脑侧 + 协议已用 mock 手机端到端验证。
+  **HarmonyOS 端**已在 6.1.1 模拟器完成运行时验证：M1 弹窗配对全链路；**M2/M3 全链路实测**（配对 → 首页开启「允许电脑写入」→ 写入 UTF-8/GBK/UTF-16 文件并 `read_text` 校验编码/行范围 → 索引 `search/recent` source=index → `fetch_many zip` 解包 sha256 匹配 → `mkdir/move/delete` 与回收站隐藏 → 拒绝写入不落盘 → 收件箱清空 → 审计事件齐全 → 临时共享返回 `sessionExpiresAtMs`）；BLE 广播/GATT 与 Wi-Fi P2P 只经过编译与降级路径验证，未在真机跑通。**界面快照与缩略图已在模拟器实测**：截屏授权弹窗 → `capabilities.screen=true` → `/v1/screen` 返回 JPEG（前台/后台均成功）、`/v1/fs/thumbnail` 返回 JPEG（非图片 415 `not_image`、缺参 400、缺失文件 404），经 MCP `phonebridge_screen`/`phonebridge_thumbnail` 拿到 image 内容块。
+- **HarmonyOS 端已实现 `phonebridge_thumbnail` 与 `phonebridge_screen`**（缩略图走 `@ohos.image` 解码压缩 JPEG ≤300KB；界面快照截图走 `screenshot.capture()` + `CUSTOM_SCREEN_CAPTURE` 用户授权），并在 6.x 模拟器实测通过。**鸿蒙端不提供 UI 树**：鸿蒙商用版已对三方应用关闭无障碍节点树查询（AccessibilityExtensionAbility 自 API 12 起废弃，新接口为系统接口，需 system_basic 级权限），故鸿蒙端 `/v1/screen` 仅返回截图，`accessibility.enabled` 恒为 `false`、`nodes` 为空；UI 树仅在 Android 端可用。**电脑操控同样仅 Android 可用**：HarmonyOS 不向三方应用开放无障碍手势注入，故 `capabilities.control=false`、`POST /v1/control` 明确返回 `403 control_unsupported`。
 - **配对界面差异**：两端弹窗均提供「拒绝 / 允许并记住」，暂未提供「仅本次」；电脑本地配对页已实现（`phonebridge_pair` 的 `openPage`）；二维码/扫码配对仍未实现（HarmonyOS 扫码作为备选未做）。配对端点免鉴权，依赖单弹窗/队列上限/冷却/60 秒过期限流。
 - 链路是明文 HTTP + Bearer 令牌，仅适合同一可信局域网。不要在公共 Wi-Fi 用。
 - **写入按文件夹权限决定**（协议 §6.14）：`允许` 直接执行；`询问` 每次写入都要手机弹窗/通知批准（60 s 过期）；`禁止` 403。Android 端仍为「按根可写开关 + 逐次审批」；只写 App 已暴露的根，删除进 `.phonebridge-trash/` 不直接擦除。

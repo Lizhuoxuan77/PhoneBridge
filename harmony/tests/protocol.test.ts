@@ -49,6 +49,7 @@ import { buildStoreZip, crc32, ZipSource } from '../entry/src/main/ets/phonebrid
 import { decodeText, parseLineSpec, selectLines, normalizeEncoding } from '../entry/src/main/ets/phonebridge/protocol/TextCodec';
 import { LinkStatus, ComponentState, P2pPhase, RootBadge } from '../entry/src/main/ets/phonebridge/service/LinkStatus';
 import { buildHomeModel, ServicePhase } from '../entry/src/main/ets/phonebridge/model/HomeModel';
+import { buildDeveloperModel, buildDiagnostics, DeveloperTone } from '../entry/src/main/ets/phonebridge/model/DeveloperModel';
 import { dedupeFileName, sanitizeFileName, splitExtension } from '../entry/src/main/ets/phonebridge/storage/FileNaming';
 
 // ---------------------------------------------------------------------------
@@ -221,6 +222,10 @@ function get(router: ProtocolRouter, target: string, headers: Record<string, str
   return router.handle(parseRequestHead(head));
 }
 
+function parsedControlCapability(router: ProtocolRouter): boolean {
+  return parseBody(get(router, '/v1/info').body).capabilities.control;
+}
+
 function method(router: ProtocolRouter, m: string, target: string) {
   return router.handle(parseRequestHead(m + ' ' + target + ' HTTP/1.1\r\nauthorization: Bearer ' + TOKEN + '\r\n'));
 }
@@ -344,7 +349,7 @@ test('infoJson carries protoVersion, roots and limits, never token', () => {
   assert.ok(json.includes('"protoVersion":"0.3"'));
   assert.equal(json,
     '{"protoVersion":"0.3","deviceId":"harmony-abc","deviceName":"Pura 80","platform":"harmony",' +
-    '"capabilities":{"pairing":"ecdh-p256-sas-v1","recent":true,"thumbnail":true,"searchFilters":true,"index":true,"zip":true,"inbox":true,"audit":true,"writes":true,"textEncodings":["utf-8","gbk","utf-16le","utf-16be"]},' +
+    '"capabilities":{"pairing":"ecdh-p256-sas-v1","recent":true,"thumbnail":true,"searchFilters":true,"index":true,"zip":true,"inbox":true,"audit":true,"writes":true,"screen":false,"control":false,"textEncodings":["utf-8","gbk","utf-16le","utf-16be"]},' +
     '"roots":[{"alias":"files","name":"Download","path":"/files","status":"ok","writable":false,"readMode":"allow","writeMode":"deny"},{"alias":"camera","name":"Camera","path":"/camera","status":"ok","writable":false,"readMode":"allow","writeMode":"deny"}],' +
     '"limits":{"maxTextReadBytes":262144,"maxTextFileBytes":1048576,"maxListLimit":1000,"maxSearchLimit":500,"maxRecentLimit":200,"maxWriteBytes":67108864,"maxZipFiles":20,"maxZipBytes":268435456},"timeMs":12345}');
   assert.ok(!json.includes('token'));
@@ -432,6 +437,10 @@ test('methods: write ops without approval queue are write_disabled/denied, other
   assert.equal(parseBody(unknownGet.body).error.code, 'not_found');
   const unknownPost = method(router, 'POST', '/v2/nope');
   assert.equal(unknownPost.status, 405);
+  const control = method(router, 'POST', '/v1/control');
+  assert.equal(control.status, 403);
+  assert.equal(parseBody(control.body).error.code, 'control_unsupported');
+  assert.equal(parsedControlCapability(router), false);
   const unknownV1 = get(router, '/v1/nope');
   assert.equal(unknownV1.status, 404);
   assert.equal(parseBody(unknownV1.body).error.code, 'not_found');
@@ -606,7 +615,7 @@ test('jsonErrorResponse builds protocol-shaped errors with extra headers', () =>
 test('HomeModel: stopped, running, failed phases and endpoint lines', () => {
   const roots = [new RootBadge('files', '共享文件夹', 1)];
 
-  const stopped = buildHomeModel(new LinkStatus(), roots, true, []);
+  const stopped = buildHomeModel(new LinkStatus(), roots, []);
   assert.equal(stopped.phase, ServicePhase.Stopped);
   assert.equal(stopped.stateText, '未运行');
   assert.equal(stopped.chipText, '● 未运行');
@@ -615,7 +624,7 @@ test('HomeModel: stopped, running, failed phases and endpoint lines', () => {
   assert.equal(stopped.endpointsText, '启动后在此显示');
   assert.equal(stopped.detail, '已添加 1 个可访问文件夹，点击下方按钮启动服务');
 
-  const emptyRoots = buildHomeModel(new LinkStatus(), [], true, []);
+  const emptyRoots = buildHomeModel(new LinkStatus(), [], []);
   assert.equal(emptyRoots.mainEnabled, false);
   assert.equal(emptyRoots.detail, '先添加可访问的文件夹，再启动服务');
 
@@ -623,10 +632,9 @@ test('HomeModel: stopped, running, failed phases and endpoint lines', () => {
   running.running = true;
   running.port = 8787;
   running.keepAlive = true;
-  running.p2p = P2pPhase.On;
   running.p2pIp = '192.168.49.1';
   running.p2pNetwork = 'DIRECT-xy';
-  const m = buildHomeModel(running, roots, true, [
+  const m = buildHomeModel(running, roots, [
     { iface: 'wlan0', ip: '192.168.1.101' },
     { iface: 'p2p-wlan0-0', ip: '192.168.49.1' }
   ]);
@@ -634,24 +642,67 @@ test('HomeModel: stopped, running, failed phases and endpoint lines', () => {
   assert.equal(m.chipText, '● 运行中');
   assert.equal(m.mainText, '断开连接');
   assert.equal(m.showKeepAliveChip, true);
-  assert.equal(m.detail, '端口 8787 · 1 个可访问文件夹 · 后台长时任务运行中，锁屏不掉线 · P2P 192.168.49.1');
+  assert.equal(m.detail, '端口 8787 · 1 个可访问文件夹 · 后台长时任务运行中，锁屏不掉线');
   assert.equal(m.endpointsText, 'http://192.168.1.101:8787\nhttp://192.168.49.1:8787   ← P2P 直连');
-  assert.equal(m.p2pText, 'Wi-Fi P2P：已开启 · DIRECT-xy · 192.168.49.1');
   assert.equal(m.endpointsActive, true);
 
   const failed = new LinkStatus();
   failed.error = 'HTTP 端口 8787 绑定失败';
-  const fm = buildHomeModel(failed, roots, true, []);
+  const fm = buildHomeModel(failed, roots, []);
   assert.equal(fm.phase, ServicePhase.Failed);
   assert.equal(fm.chipText, '● 启动失败');
   assert.equal(fm.detail, '启动失败：HTTP 端口 8787 绑定失败');
 
-  const p2pOff = new LinkStatus();
-  const off = buildHomeModel(p2pOff, roots, false, []);
-  assert.equal(off.p2pText, 'Wi-Fi P2P：已关闭（仅同一 Wi-Fi / 热点可用）');
-  const noEndpoints = buildHomeModel(running, roots, true, []);
+  const noEndpoints = buildHomeModel(running, roots, []);
   assert.ok(noEndpoints.endpointsText.startsWith('未发现可用的 IPv4 地址'));
   assert.equal(ComponentState.On, 2);
+});
+
+
+test('DeveloperModel: component roles, typed endpoints and failure states', () => {
+  const status = new LinkStatus();
+  status.running = true;
+  status.port = 8787;
+  status.keepAlive = true;
+  status.lan = ComponentState.On;
+  status.discovery = ComponentState.Degraded;
+  status.ble = ComponentState.Off;
+  status.p2p = P2pPhase.On;
+  status.p2pIp = '192.168.49.1';
+  const model = buildDeveloperModel(status, 2, [
+    { iface: 'wlan0', ip: '192.168.1.8' },
+    { iface: 'p2p-wlan0-0', ip: '192.168.49.1' }
+  ]);
+  assert.equal(model.serviceText, '运行中');
+  assert.equal(model.serviceDetail, '端口 8787 · 2 个共享目录');
+  assert.equal(model.keepAliveText, '后台保活已生效');
+  assert.equal(model.components.length, 4);
+  assert.equal(model.components[0].state, '正常');
+  assert.equal(model.components[1].tone, DeveloperTone.Problem);
+  assert.equal(model.components[2].role, '发现与配对');
+  assert.equal(model.components[3].state, '已就绪 · 192.168.49.1');
+  assert.equal(model.endpointsText,
+    '局域网 · wlan0\nhttp://192.168.1.8:8787\nWi-Fi 直连 · p2p-wlan0-0\nhttp://192.168.49.1:8787');
+
+  const failed = new LinkStatus();
+  failed.error = '端口被占用';
+  const stopped = buildDeveloperModel(failed, 0, []);
+  assert.equal(stopped.serviceText, '启动失败');
+  assert.equal(stopped.serviceDetail, '错误：端口被占用');
+  assert.equal(stopped.endpointsText, '启动后在此显示');
+});
+
+test('DeveloperModel: diagnostics redact token and Bearer credentials', () => {
+  const model = buildDeveloperModel(new LinkStatus(), 0, []);
+  const token = 'secret-token';
+  const text = buildDiagnostics(model, 'Harmony Phone', 'harmony-test', '0.3',
+    'Authorization: Bearer abcdef\nmanual=' + token, '', token);
+  assert.ok(text.includes('PhoneBridge 诊断信息'));
+  assert.ok(text.includes('Bearer [已隐藏]'));
+  assert.ok(text.includes('manual=[已隐藏]'));
+  assert.ok(text.includes('（暂无事件）'));
+  assert.equal(text.includes(token), false);
+  assert.equal(text.includes('Bearer abcdef'), false);
 });
 
 test('FileNaming: sanitize, split extension and dedupe', () => {
@@ -1306,6 +1357,34 @@ test('permissions: read ask gates zip per root and thumbnail/content streams', (
   const z2 = send(router, 'POST', '/v1/fs/zip', zipBody);
   assert.equal(z2.status, 200);
   assert.equal(new TextDecoder().decode(z2.body.slice(0, 2)), 'PK');
+});
+
+test('thumbnail: injected decoder serves jpeg; undecodable -> 415; no decoder -> 404', async () => {
+  const { router } = makeMemRouter(true, 'deny');
+  const mk = (target: string) => {
+    const req = parseRequestHead('GET ' + target + ' HTTP/1.1\r\nauthorization: Bearer ' + TOKEN + '\r\n\r\n');
+    req.body = new Uint8Array(0);
+    req.remoteIp = '127.0.0.1';
+    return req;
+  };
+  const r404 = await router.handleAsync(mk('/v1/fs/thumbnail?path=/files/pic.jpg'));
+  assert.equal(r404.status, 404);
+  const opts = (router as unknown as { options: RouterOptions }).options;
+  opts.makeThumbnail = async (bytes: Uint8Array, maxEdge: number) => {
+    if (bytes.length === 6 && maxEdge === 1024) {
+      return encodeUtf8('JPEG');
+    }
+    return null;
+  };
+  const ok = await router.handleAsync(mk('/v1/fs/thumbnail?path=/files/pic.jpg'));
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get('Content-Type'), 'image/jpeg');
+  assert.equal(new TextDecoder().decode(ok.body as Uint8Array), 'JPEG');
+  const r415 = await router.handleAsync(mk('/v1/fs/thumbnail?path=/files/pic.jpg&maxEdge=512'));
+  assert.equal(r415.status, 415);
+  assert.equal(JSON.parse(new TextDecoder().decode(r415.body as Uint8Array)).error.code, 'not_image');
+  const r404p = await router.handleAsync(mk('/v1/fs/thumbnail?path=/files/missing.jpg'));
+  assert.equal(r404p.status, 404);
 });
 
 test('SharedRoots: permissions, alias allocation, folder names, JSON round trip', () => {

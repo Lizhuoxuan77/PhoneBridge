@@ -23,6 +23,7 @@ import { StatusStore } from './StatusStore';
 import { PairedDeviceInfo, PairRequestInfo, PairingManager } from './PairingManager';
 import { WriteApprovalInfo, WriteApprovalManager } from './WriteApprovalManager';
 import { AuditEntry, AuditLog } from '../protocol/AuditLog';
+import { isScreenCaptureGranted, requestScreenCapture } from '../media/HarmonyScreenShot';
 
 const NOTIF_ID: number = 1001;
 const PAIR_NOTIF_ID: number = 1003;
@@ -152,6 +153,22 @@ export class LinkController {
 
   getToken(): string {
     return this.settings !== null ? this.settings.token() : '';
+  }
+
+  /** 截屏权限（CUSTOM_SCREEN_CAPTURE）是否已授予（供设置页显示状态） */
+  isScreenCaptureGranted(): boolean {
+    return isScreenCaptureGranted();
+  }
+
+  /** 弹出系统授权对话框申请截屏权限；返回是否已授予 */
+  async requestScreenCapturePermission(): Promise<boolean> {
+    const ctx = this.context;
+    if (ctx === null) {
+      return isScreenCaptureGranted();
+    }
+    const ok = await requestScreenCapture(ctx);
+    this.log.log(ok ? '已授予截屏权限：电脑可查看当前界面截图' : '未授予截屏权限');
+    return ok;
   }
 
   // ---------------------------------------------------------------------
@@ -461,10 +478,6 @@ export class LinkController {
     } catch (e) {
       // 通知不存在时忽略
     }
-  }
-
-  getP2pEnabled(): boolean {
-    return this.settings !== null ? this.settings.p2pEnabled() : true;
   }
 
   getLogText(): string {
@@ -1045,12 +1058,4 @@ export class LinkController {
     }
   }
 
-  setP2pEnabled(enabled: boolean): void {
-    const settings = this.settings;
-    if (settings === null) {
-      return;
-    }
-    settings.setP2pEnabled(enabled);
-    this.notifyUi();
-  }
 }

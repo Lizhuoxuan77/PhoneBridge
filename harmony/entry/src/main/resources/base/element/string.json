@@ -15,6 +15,10 @@
     {
       "name": "bluetooth_permission_reason",
       "value": "用于在附近没有同一 Wi-Fi 时通过低功耗蓝牙广播与 GATT 会合信息，帮助电脑找到本机"
+    },
+    {
+      "name": "screen_capture_permission_reason",
+      "value": "电脑请求查看手机当前界面时截取屏幕画面（只读，不会修改任何内容）"
     }
   ]
 }

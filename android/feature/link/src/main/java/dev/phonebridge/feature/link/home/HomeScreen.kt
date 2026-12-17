@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,7 +23,6 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -32,7 +32,6 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -65,19 +64,21 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import dev.phonebridge.feature.link.kit.Pb
 import dev.phonebridge.feature.link.kit.PbCard
-import dev.phonebridge.feature.link.kit.PbCodeSurface
 import dev.phonebridge.feature.link.kit.PbPill
 import dev.phonebridge.feature.link.kit.PbSectionTitle
 import dev.phonebridge.feature.link.kit.PillShape
 import dev.phonebridge.feature.link.kit.FolderIcon
 import dev.phonebridge.feature.link.picker.DirectoryPickerActivity
 import dev.phonebridge.protocol.PairRequestInfo
+import dev.phonebridge.protocol.Protocol
 import dev.phonebridge.runtime.LinkCommand
 import dev.phonebridge.runtime.LinkStatus
 import dev.phonebridge.runtime.Net
 import dev.phonebridge.runtime.PermissionGate
+import dev.phonebridge.service.DeviceIdentityProvider
 import dev.phonebridge.service.LinkHost
 import dev.phonebridge.service.LinkService
+import dev.phonebridge.service.ScreenAccessibilityService
 import dev.phonebridge.protocol.WriteApprovalInfo
 import dev.phonebridge.service.PairingUiState
 import dev.phonebridge.service.WriteUiState
@@ -97,20 +98,23 @@ import kotlinx.coroutines.delay
 fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val resolver = context.contentResolver
+    val identity = remember { DeviceIdentityProvider.read(resolver) }
+    var diagnosticsActive by remember { mutableStateOf(false) }
 
     // Ensures a token exists before the UI shows it.
     val token = remember { host.appSettings.token }
     var status by remember { mutableStateOf(host.statusStore.snapshot()) }
     var roots by remember { mutableStateOf<List<SharedRootSpec>>(host.shareStore.loadRoots(resolver)) }
-    var p2pEnabled by remember { mutableStateOf(host.appSettings.p2pEnabled) }
     var logText by remember { mutableStateOf(host.linkLog.text()) }
     var started by remember { mutableStateOf(false) }
     var pairingState by remember { mutableStateOf(host.pairing.state()) }
     var writeState by remember { mutableStateOf(host.writeApprovals.state()) }
     var auditText by remember { mutableStateOf(auditLines(host)) }
     var writesEnabled by remember { mutableStateOf(host.appSettings.writesEnabled) }
+    var controlEnabled by remember { mutableStateOf(host.appSettings.controlEnabled) }
     var indexEnabled by remember { mutableStateOf(host.appSettings.indexEnabled) }
     var tempShareActive by remember { mutableStateOf(host.appSettings.tempShareUntilMs > System.currentTimeMillis()) }
+    var screenAccessibilityEnabled by remember { mutableStateOf(ScreenAccessibilityService.isEnabled(context)) }
 
     DisposableEffect(lifecycleOwner) {
         val listener: (LinkStatus) -> Unit = { status = it }
@@ -125,12 +129,12 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
                     host.writeApprovals.addListener(writeListener)
                     status = host.statusStore.snapshot()
                     roots = host.shareStore.loadRoots(resolver)
-                    p2pEnabled = host.appSettings.p2pEnabled
                     logText = host.linkLog.text()
                     auditText = auditLines(host)
                     writesEnabled = host.appSettings.writesEnabled
                     indexEnabled = host.appSettings.indexEnabled
                     tempShareActive = host.appSettings.tempShareUntilMs > System.currentTimeMillis()
+                    screenAccessibilityEnabled = ScreenAccessibilityService.isEnabled(context)
                     pairingState = host.pairing.state()
                     writeState = host.writeApprovals.state()
                     host.pairing.uiVisible = true
@@ -158,12 +162,15 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
         }
     }
 
-    // Only the log/audit boxes need a light periodic refresh (transports log without publishing status).
-    LaunchedEffect(started) {
+    // Logs refresh only while the developer page is visible; normal settings stay lightweight.
+    LaunchedEffect(started, diagnosticsActive) {
         while (started) {
-            logText = host.linkLog.text()
-            auditText = auditLines(host)
+            if (diagnosticsActive) {
+                logText = host.linkLog.text()
+                auditText = auditLines(host)
+            }
             tempShareActive = host.appSettings.tempShareUntilMs > System.currentTimeMillis()
+            screenAccessibilityEnabled = ScreenAccessibilityService.isEnabled(context)
             delay(1000)
         }
     }
@@ -196,15 +203,17 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
     val endpoints = remember(status, roots) {
         if (status.running) Net.localIPv4Entries() else emptyList()
     }
-    val model = remember(status, roots, p2pEnabled, endpoints) {
-        buildHomeModel(status, roots, p2pEnabled, endpoints)
+    val model = remember(status, roots, endpoints) {
+        buildHomeModel(status, roots, endpoints)
+    }
+    val developerModel = remember(status, roots, endpoints) {
+        buildDeveloperModel(status, roots.size, endpoints)
     }
 
     val activePair = pairingState.pending.firstOrNull()
     if (activePair != null) {
         PairingDialog(
             request = activePair,
-            rootCount = roots.size,
             onApprove = { host.pairing.approve(activePair.pairId) },
             onDeny = { host.pairing.deny(activePair.pairId) },
         )
@@ -220,15 +229,19 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
 
     HomeScreen(
         model = model,
+        developerModel = developerModel,
         roots = roots,
+        deviceName = identity.deviceName,
+        deviceId = identity.deviceId,
         token = token,
-        p2pEnabled = p2pEnabled,
         logText = logText,
         auditText = auditText,
         pairing = pairingState,
         writesEnabled = writesEnabled,
+        controlEnabled = controlEnabled,
         indexEnabled = indexEnabled,
         tempShareActive = tempShareActive,
+        screenAccessibilityEnabled = screenAccessibilityEnabled,
         onMainClick = {
             if (host.statusStore.snapshot().running) stopLinkService(context) else startLinkService(context)
         },
@@ -236,6 +249,20 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
             pickerLauncher.launch(Intent(context, DirectoryPickerActivity::class.java))
         },
         onCopyToken = { copyToken(context, token) },
+        onCopyEndpoints = { copyText(context, developerModel.endpointsText, "连接地址已复制") },
+        onCopyLog = { text -> copyText(context, text, "日志已复制") },
+        onCopyDiagnostics = {
+            val text = buildDiagnostics(developerModel, identity.deviceName, identity.deviceId,
+                Protocol.PROTO_VERSION, host.linkLog.text(), auditLines(host), token)
+            copyText(context, text, "诊断信息已复制，令牌已隐藏")
+        },
+        onDiagnosticsActiveChange = { active ->
+            diagnosticsActive = active
+            if (active) {
+                logText = host.linkLog.text()
+                auditText = auditLines(host)
+            }
+        },
         onRemoveRoot = { spec ->
             removeRoot(
                 host = host,
@@ -249,17 +276,23 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
                 onReload = { reloadRoots(context) },
             )
         },
-        onP2pChange = { checked ->
-            host.appSettings.p2pEnabled = checked
-            p2pEnabled = checked
-            if (host.statusStore.snapshot().running) {
-                Toast.makeText(context, "重启服务后生效", Toast.LENGTH_SHORT).show()
-            }
-        },
         onRevokeDevice = { clientId ->
             host.pairing.revoke(clientId)
             logText = host.linkLog.text()
             auditText = auditLines(host)
+        },
+        onControlChange = { checked ->
+            if (checked && !ScreenAccessibilityService.isEnabled(context)) {
+                // Do not disable the Switch: a disabled Compose Switch silently ignores clicks,
+                // which looks broken. Guide the owner through the required system grant instead.
+                Toast.makeText(context, "请先在系统设置中启用「PhoneBridge 界面与操控」", Toast.LENGTH_LONG).show()
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            } else {
+                host.appSettings.controlEnabled = checked
+                controlEnabled = checked
+                host.linkLog.log(if (checked) "已开启「允许电脑操控」：已配对电脑可模拟触摸和输入" else "已关闭「允许电脑操控」")
+                logText = host.linkLog.text()
+            }
         },
         onWritesChange = { checked ->
             host.appSettings.writesEnabled = checked
@@ -322,28 +355,49 @@ private enum class HomeTab(val label: String) {
 @Composable
 fun HomeScreen(
     model: HomeModel,
+    developerModel: DeveloperModel,
     roots: List<SharedRootSpec>,
+    deviceName: String,
+    deviceId: String,
     token: String,
-    p2pEnabled: Boolean,
     logText: String,
     auditText: String,
     pairing: PairingUiState,
     writesEnabled: Boolean,
+    controlEnabled: Boolean,
     indexEnabled: Boolean,
     tempShareActive: Boolean,
+    screenAccessibilityEnabled: Boolean,
     onMainClick: () -> Unit,
     onManageRoots: () -> Unit,
     onCopyToken: () -> Unit,
+    onCopyEndpoints: () -> Unit,
+    onCopyLog: (String) -> Unit,
+    onCopyDiagnostics: () -> Unit,
+    onDiagnosticsActiveChange: (Boolean) -> Unit,
     onRemoveRoot: (SharedRootSpec) -> Unit,
-    onP2pChange: (Boolean) -> Unit,
     onRevokeDevice: (String) -> Unit,
+    onControlChange: (Boolean) -> Unit,
     onWritesChange: (Boolean) -> Unit,
     onIndexChange: (Boolean) -> Unit,
     onToggleWritable: (SharedRootSpec) -> Unit,
     onTempShare: () -> Unit,
 ) {
     var tab by remember { mutableStateOf(HomeTab.Overview) }
+    var developerVisible by remember { mutableStateOf(false) }
+    fun closeDeveloper() {
+        developerVisible = false
+        onDiagnosticsActiveChange(false)
+    }
     Column(modifier = Modifier.fillMaxSize().background(Pb.Bg)) {
+        if (developerVisible) {
+            DeveloperScreen(
+                model = developerModel, token = token, deviceName = deviceName, deviceId = deviceId,
+                protoVersion = Protocol.PROTO_VERSION, logText = logText, auditText = auditText,
+                onBack = ::closeDeveloper, onCopyToken = onCopyToken, onCopyEndpoints = onCopyEndpoints,
+                onCopyLog = onCopyLog, onCopyDiagnostics = onCopyDiagnostics,
+            )
+        } else {
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (tab) {
                 HomeTab.Overview -> OverviewTab(
@@ -362,23 +416,16 @@ fun HomeScreen(
                 )
                 HomeTab.Devices -> DevicesTab(pairing.devices, onRevokeDevice)
                 HomeTab.Settings -> SettingsTab(
-                    model = model,
-                    token = token,
-                    logText = logText,
-                    auditText = auditText,
-                    p2pEnabled = p2pEnabled,
-                    writesEnabled = writesEnabled,
-                    indexEnabled = indexEnabled,
-                    tempShareActive = tempShareActive,
-                    onCopyToken = onCopyToken,
-                    onP2pChange = onP2pChange,
-                    onWritesChange = onWritesChange,
-                    onIndexChange = onIndexChange,
+                    writesEnabled = writesEnabled, controlEnabled = controlEnabled, indexEnabled = indexEnabled,
+                    tempShareActive = tempShareActive, screenAccessibilityEnabled = screenAccessibilityEnabled,
+                    onControlChange = onControlChange, onWritesChange = onWritesChange, onIndexChange = onIndexChange,
                     onTempShare = onTempShare,
+                    onOpenDeveloper = { developerVisible = true; onDiagnosticsActiveChange(true) },
                 )
             }
         }
         PbBottomBar(current = tab, onSelect = { tab = it })
+        }
     }
 }
 
@@ -397,17 +444,14 @@ private fun TabColumn(content: @Composable ColumnScope.() -> Unit) {
 
 /** Large title used at the top of secondary tabs. */
 @Composable
-private fun TabTitle(title: String, subtitle: String, modifier: Modifier = Modifier) {
-    Column(modifier = modifier) {
-        Text(text = title, color = Pb.Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Text(
-            text = subtitle,
-            modifier = Modifier.padding(top = 4.dp),
-            color = Pb.Muted,
-            fontSize = 13.sp,
-            lineHeight = 19.sp,
-        )
-    }
+private fun TabTitle(title: String, modifier: Modifier = Modifier) {
+    Text(
+        text = title,
+        modifier = modifier,
+        color = Pb.Ink,
+        fontSize = 24.sp,
+        fontWeight = FontWeight.Bold,
+    )
 }
 
 @Composable
@@ -458,9 +502,6 @@ private fun OverviewTab(
     TabColumn {
         Header(model)
         StatusCard(model, onMainClick)
-        if (model.endpointsActive) {
-            ConnectionCard(model)
-        }
         Row(
             modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -516,35 +557,6 @@ private fun QuickTile(
 }
 
 @Composable
-private fun ConnectionCard(model: HomeModel) {
-    PbSectionTitle(
-        text = "电脑连接地址",
-        modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 8.dp),
-    )
-    PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
-        PbCodeSurface(modifier = Modifier.fillMaxWidth()) {
-            SelectionContainer {
-                Text(
-                    text = model.endpointsText,
-                    modifier = Modifier.padding(14.dp),
-                    color = if (model.endpointsActive) Pb.CodeText else Pb.CodeFaint,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                )
-            }
-        }
-        Text(
-            text = "电脑端自动发现失败时，把上面的地址填入 PHONEBRIDGE_URL 或电脑配置的 url",
-            modifier = Modifier.padding(top = 10.dp),
-            color = Pb.Faint,
-            fontSize = 12.sp,
-            lineHeight = 18.sp,
-        )
-    }
-}
-
-@Composable
 private fun ShareTab(
     roots: List<SharedRootSpec>,
     onManageRoots: () -> Unit,
@@ -553,11 +565,7 @@ private fun ShareTab(
 ) {
     TabColumn {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TabTitle(
-                title = "共享目录",
-                subtitle = "电脑只能访问这里列出的文件夹",
-                modifier = Modifier.weight(1f),
-            )
+            TabTitle(title = "共享目录", modifier = Modifier.weight(1f))
             PbPill(
                 text = "＋ 添加目录",
                 background = Pb.TealSoft,
@@ -572,7 +580,7 @@ private fun ShareTab(
         ) {
             if (roots.isEmpty()) {
                 Text(
-                    text = "还没有共享目录\n点右上角「＋ 添加目录」选择一个或多个文件夹",
+                    text = "还没有共享目录\n点「＋ 添加目录」开始",
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 18.dp),
                     color = Pb.Muted,
                     fontSize = 13.sp,
@@ -590,7 +598,7 @@ private fun ShareTab(
             }
         }
         Text(
-            text = "「可写」只对该目录生效；电脑每次写入、移动或删除仍需你在手机上点允许",
+            text = "可写操作仍需手机确认",
             modifier = Modifier.padding(start = 2.dp, top = 10.dp),
             color = Pb.Faint,
             fontSize = 12.sp,
@@ -603,11 +611,7 @@ private fun ShareTab(
 private fun DevicesTab(devices: List<PairedDevice>, onRevokeDevice: (String) -> Unit) {
     TabColumn {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TabTitle(
-                title = "已配对电脑",
-                subtitle = "已验证身份、可访问共享目录的电脑",
-                modifier = Modifier.weight(1f),
-            )
+            TabTitle(title = "已配对电脑", modifier = Modifier.weight(1f))
             PbPill(
                 text = "${devices.size} 台",
                 background = if (devices.isEmpty()) Pb.StopBg else Pb.TealSoft,
@@ -623,30 +627,21 @@ private fun DevicesTab(devices: List<PairedDevice>, onRevokeDevice: (String) -> 
 
 @Composable
 private fun SettingsTab(
-    model: HomeModel,
-    token: String,
-    logText: String,
-    auditText: String,
-    p2pEnabled: Boolean,
     writesEnabled: Boolean,
+    controlEnabled: Boolean,
     indexEnabled: Boolean,
     tempShareActive: Boolean,
-    onCopyToken: () -> Unit,
-    onP2pChange: (Boolean) -> Unit,
+    screenAccessibilityEnabled: Boolean,
+    onControlChange: (Boolean) -> Unit,
     onWritesChange: (Boolean) -> Unit,
     onIndexChange: (Boolean) -> Unit,
     onTempShare: () -> Unit,
+    onOpenDeveloper: () -> Unit,
 ) {
     TabColumn {
-        TabTitle(
-            title = "设置",
-            subtitle = "访问权限、传输方式与排障",
-            modifier = Modifier.padding(bottom = 2.dp),
-        )
-        AccessSection(writesEnabled, indexEnabled, tempShareActive, onWritesChange, onIndexChange, onTempShare)
-        TransportSection(model, p2pEnabled, onP2pChange)
-        AdvancedSection(token, auditText, onCopyToken)
-        LogSection(logText)
+        TabTitle(title = "设置", modifier = Modifier.padding(bottom = 2.dp))
+        AccessSection(writesEnabled, controlEnabled, indexEnabled, tempShareActive, screenAccessibilityEnabled, onControlChange, onWritesChange, onIndexChange, onTempShare)
+        DeveloperEntry(onOpenDeveloper)
     }
 }
 
@@ -664,12 +659,6 @@ private fun Header(model: HomeModel) {
                 color = Pb.Ink,
                 fontSize = 26.sp,
                 fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = "把手机文件夹安全地交给电脑上的 Agent",
-                modifier = Modifier.padding(top = 2.dp),
-                color = Pb.Muted,
-                fontSize = 13.sp,
             )
         }
         PbPill(
@@ -701,7 +690,7 @@ private fun StatusCard(model: HomeModel, onMainClick: () -> Unit) {
             )
             if (model.showWakeChip) {
                 PbPill(
-                    text = "CPU 保持唤醒",
+                    text = "后台运行中",
                     background = Pb.TealSoft,
                     textColor = Pb.Teal,
                     fontSize = 11.sp,
@@ -729,13 +718,6 @@ private fun StatusCard(model: HomeModel, onMainClick: () -> Unit) {
             text = model.mainText,
             enabled = model.mainEnabled,
             onClick = onMainClick,
-        )
-        Text(
-            text = "服务在后台常驻并显示通知；连接期间持有 WakeLock，锁屏也不会休眠断连",
-            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-            color = Pb.Faint,
-            fontSize = 11.sp,
-            textAlign = TextAlign.Center,
         )
     }
 }
@@ -767,7 +749,6 @@ private fun MainActionButton(running: Boolean, text: String, enabled: Boolean, o
 @Composable
 private fun PairingDialog(
     request: PairRequestInfo,
-    rootCount: Int,
     onApprove: () -> Unit,
     onDeny: () -> Unit,
 ) {
@@ -823,7 +804,7 @@ private fun PairingDialog(
                     textAlign = TextAlign.Center,
                 )
                 Text(
-                    text = "允许后，对方可访问你共享的 $rootCount 个目录（只读）；可随时在首页「已配对电脑」中解除。",
+                    text = "允许后，对方可按权限访问共享目录；可随时解除配对。",
                     modifier = Modifier.padding(top = 16.dp),
                     color = Pb.Body,
                     fontSize = 12.sp,
@@ -877,7 +858,7 @@ private fun WriteApprovalDialog(
                     lineHeight = 20.sp,
                 )
                 Text(
-                    text = "点「允许」后才会执行；拒绝或 60 秒不处理不会改动任何文件。",
+                    text = "拒绝或超时将不会执行。",
                     modifier = Modifier.padding(top = 12.dp),
                     color = Pb.Muted,
                     fontSize = 12.sp,
@@ -897,12 +878,16 @@ private fun WriteApprovalDialog(
 @Composable
 private fun AccessSection(
     writesEnabled: Boolean,
+    controlEnabled: Boolean,
     indexEnabled: Boolean,
     tempShareActive: Boolean,
+    screenAccessibilityEnabled: Boolean,
+    onControlChange: (Boolean) -> Unit,
     onWritesChange: (Boolean) -> Unit,
     onIndexChange: (Boolean) -> Unit,
     onTempShare: () -> Unit,
 ) {
+    val context = LocalContext.current
     PbSectionTitle(
         text = "电脑访问权限",
         modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 8.dp),
@@ -910,9 +895,28 @@ private fun AccessSection(
     PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
+                Text(text = "允许电脑操控", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = if (screenAccessibilityEnabled) {
+                        "电脑可点击、滑动和输入"
+                    } else {
+                        "开启无障碍服务后，电脑可点击、滑动和输入"
+                    },
+                    modifier = Modifier.padding(top = 2.dp),
+                    color = Pb.Faint,
+                    fontSize = 12.sp,
+                )
+            }
+            Switch(checked = controlEnabled, onCheckedChange = onControlChange)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(text = "允许电脑写入", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 Text(
-                    text = "默认关闭；写入/移动/删除每次都要在手机上点允许，删除进回收站",
+                    text = "电脑可新建、修改和删除文件；操作前需确认",
                     modifier = Modifier.padding(top = 2.dp),
                     color = Pb.Faint,
                     fontSize = 12.sp,
@@ -925,9 +929,9 @@ private fun AccessSection(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = "搜索索引", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(text = "文件搜索加速", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 Text(
-                    text = "加速搜索/最近文件；关闭后改为每次限时遍历并如实标记截断",
+                    text = "加快文件搜索和最近文件查询",
                     modifier = Modifier.padding(top = 2.dp),
                     color = Pb.Faint,
                     fontSize = 12.sp,
@@ -942,7 +946,7 @@ private fun AccessSection(
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = "临时共享", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 Text(
-                    text = if (tempShareActive) "已开启：1 小时后自动停止服务" else "开启后 1 小时自动停止服务，适合临时传文件",
+                    text = "共享 1 小时，到期自动停止",
                     modifier = Modifier.padding(top = 2.dp),
                     color = if (tempShareActive) Pb.Teal else Pb.Faint,
                     fontSize = 12.sp,
@@ -954,6 +958,33 @@ private fun AccessSection(
                 textColor = if (tempShareActive) Pb.StopText else Pb.Teal,
                 onClickLabel = if (tempShareActive) "关闭临时共享" else "开启 1 小时临时共享",
                 onClick = onTempShare,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = "界面快照", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = if (screenAccessibilityEnabled) {
+                        "电脑可查看屏幕截图和界面内容"
+                    } else {
+                        "开启无障碍服务后，电脑可查看屏幕截图和界面内容"
+                    },
+                    modifier = Modifier.padding(top = 2.dp),
+                    color = Pb.Faint,
+                    fontSize = 12.sp,
+                )
+            }
+            PbPill(
+                text = if (screenAccessibilityEnabled) "已开启" else "去开启",
+                background = if (screenAccessibilityEnabled) Pb.TealSoft else Pb.StopBg,
+                textColor = if (screenAccessibilityEnabled) Pb.Teal else Pb.Ink,
+                onClickLabel = "打开系统无障碍设置",
+                onClick = {
+                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                },
             )
         }
     }
@@ -969,7 +1000,7 @@ private fun PairedDevicesCard(devices: List<PairedDevice>, onRevoke: (String) ->
             title = { Text(text = "解除配对？", color = Pb.Ink, fontWeight = FontWeight.Bold) },
             text = {
                 Text(
-                    text = "「${target.name}」之后将无法访问这台手机，需要重新配对确认。",
+                    text = "解除后，「${target.name}」将无法访问这台手机。",
                     color = Pb.Body,
                     fontSize = 14.sp,
                 )
@@ -996,7 +1027,7 @@ private fun PairedDevicesCard(devices: List<PairedDevice>, onRevoke: (String) ->
     ) {
         if (devices.isEmpty()) {
             Text(
-                text = "还没有配对电脑\n电脑上的 Agent 调用 phonebridge_pair 时，这里会弹出确认框，点「允许」即可，无需复制令牌",
+                text = "还没有配对电脑\n电脑发起配对后，在这里确认即可",
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 16.dp),
                 color = Pb.Muted,
                 fontSize = 13.sp,
@@ -1048,82 +1079,6 @@ private fun formatPairedDate(ms: Long): String {
 }
 
 @Composable
-private fun AdvancedSection(token: String, auditText: String, onCopyToken: () -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 2.dp, top = 20.dp, end = 2.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PbSectionTitle(text = "高级（手动连接）", modifier = Modifier.weight(1f))
-        PbPill(
-            text = if (expanded) "收起" else "展开",
-            background = Pb.StopBg,
-            textColor = Pb.StopText,
-            onClickLabel = if (expanded) "收起高级设置" else "展开高级设置",
-            onClick = { expanded = !expanded },
-        )
-    }
-    PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
-        Text(
-            text = "一般不需要手动配置：电脑端调用 phonebridge_pair，手机弹出确认框点「允许」即可。以下仅用于旧版、mock 或排障。",
-            color = Pb.Muted,
-            fontSize = 12.sp,
-            lineHeight = 18.sp,
-        )
-        if (expanded) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "访问令牌（旧版 PHONEBRIDGE_TOKEN）",
-                    modifier = Modifier.weight(1f),
-                    color = Pb.Muted,
-                    fontSize = 12.sp,
-                )
-                PbPill(
-                    text = "复制",
-                    background = Pb.TealSoft,
-                    textColor = Pb.Teal,
-                    onClickLabel = "复制访问令牌",
-                    onClick = onCopyToken,
-                )
-            }
-            PbCodeSurface(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                SelectionContainer {
-                    Text(
-                        text = token,
-                        modifier = Modifier.padding(14.dp),
-                        color = Pb.CodeText,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 14.sp,
-                        letterSpacing = 0.56.sp,
-                    )
-                }
-            }
-            Text(
-                text = "最近审计事件（配对 / 写入）",
-                modifier = Modifier.padding(top = 16.dp),
-                color = Pb.Muted,
-                fontSize = 12.sp,
-            )
-            PbCodeSurface(modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-                SelectionContainer {
-                    Text(
-                        text = auditText.ifEmpty { "（暂无事件）" },
-                        modifier = Modifier.padding(14.dp),
-                        color = Pb.Body,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun SharedRootRow(spec: SharedRootSpec, onRemove: () -> Unit, onToggleWritable: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(start = 6.dp, top = 6.dp, bottom = 6.dp),
@@ -1171,78 +1126,6 @@ private fun SharedRootRow(spec: SharedRootSpec, onRemove: () -> Unit, onToggleWr
     }
 }
 
-@Composable
-private fun TransportSection(model: HomeModel, p2pEnabled: Boolean, onP2pChange: (Boolean) -> Unit) {
-    PbSectionTitle(
-        text = "传输设置",
-        modifier = Modifier.padding(start = 2.dp, top = 20.dp, bottom = 8.dp),
-    )
-    PbCard(
-        modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(start = 18.dp, top = 12.dp, end = 12.dp, bottom = 14.dp),
-    ) {
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Wi-Fi P2P 直连",
-                    color = Pb.Ink,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Text(
-                    text = "电脑无需连同一 Wi-Fi（重启服务后生效）",
-                    modifier = Modifier.padding(top = 2.dp),
-                    color = Pb.Faint,
-                    fontSize = 12.sp,
-                )
-            }
-            Switch(checked = p2pEnabled, onCheckedChange = onP2pChange)
-        }
-        Text(
-            text = model.p2pText,
-            modifier = Modifier.padding(top = 6.dp),
-            color = Pb.Muted,
-            fontSize = 12.sp,
-        )
-    }
-}
-
-@Composable
-private fun LogSection(logText: String) {
-    var expanded by remember { mutableStateOf(false) }
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 2.dp, top = 20.dp, end = 2.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        PbSectionTitle(text = "运行日志", modifier = Modifier.weight(1f))
-        PbPill(
-            text = if (expanded) "收起" else "展开",
-            background = Pb.StopBg,
-            textColor = Pb.StopText,
-            onClickLabel = if (expanded) "收起运行日志" else "展开运行日志",
-            onClick = { expanded = !expanded },
-        )
-    }
-    if (expanded) {
-        PbCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .defaultMinSize(minHeight = 120.dp),
-            contentPadding = PaddingValues(14.dp),
-        ) {
-            SelectionContainer {
-                Text(
-                    text = logText.ifEmpty { "（暂无日志）" },
-                    color = Pb.Body,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    lineHeight = 17.sp,
-                )
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Side-effect helpers (kept out of composables so they stay plain calls)
 // ---------------------------------------------------------------------------
@@ -1263,11 +1146,13 @@ private fun reloadRoots(context: Context) {
 
 private fun copyToken(context: Context, token: String) {
     if (token.isEmpty()) return
+    copyText(context, token, "令牌已复制", showToast = Build.VERSION.SDK_INT < 33)
+}
+
+private fun copyText(context: Context, text: String, message: String, showToast: Boolean = true) {
     val cm = context.getSystemService(ClipboardManager::class.java)
-    cm?.setPrimaryClip(ClipData.newPlainText("PhoneBridge token", token))
-    if (Build.VERSION.SDK_INT < 33) {
-        Toast.makeText(context, "令牌已复制", Toast.LENGTH_SHORT).show()
-    }
+    cm?.setPrimaryClip(ClipData.newPlainText("PhoneBridge", text))
+    if (showToast) Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
 }
 
 private fun removeRoot(

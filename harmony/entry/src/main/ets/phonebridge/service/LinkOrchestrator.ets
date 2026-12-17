@@ -15,6 +15,8 @@ import { SharedRootEntry, parseSharedRoots } from '../storage/SharedRoots';
 import { listLocalIPv4, preferredLanIPv4 } from './Net';
 import { PairingManager } from './PairingManager';
 import { WriteApprovalManager } from './WriteApprovalManager';
+import { HarmonyScreenHandler } from '../media/HarmonyScreenHandler';
+import { makeThumbnailJpeg } from '../media/HarmonyThumbnail';
 
 function errText(e: Object): string {
   if (e instanceof Error) {
@@ -191,7 +193,9 @@ export class LinkOrchestrator {
         gbkDecoder: (bytes: Uint8Array): string => {
           const decoder = util.TextDecoder.create('gbk');
           return decoder.decodeToString(bytes);
-        }
+        },
+        screen: HarmonyScreenHandler.get(),
+        makeThumbnail: makeThumbnailJpeg
       };
       try {
         await lan.start(port, roots, this.settings.token(), this.deviceId, this.deviceName, pairing, validator, options);
@@ -222,6 +226,7 @@ export class LinkOrchestrator {
       }
       this.rootLabels = labels;
       this.log('服务已启动：端口 ' + port + '，共享根 ' + roots.length + ' 个：' + labels.join('，'));
+      this.log('界面快照（屏幕截图）：' + (HarmonyScreenHandler.get().available() ? '已就绪' : '未开启（可在「设置」页开启截屏权限）'));
 
       // 3) BLE 广播 + GATT 会合（非致命）
       const endpoints = await listLocalIPv4();
@@ -254,23 +259,19 @@ export class LinkOrchestrator {
         this.bleState = ComponentState.On;
       }
 
-      // 4) Wi-Fi Direct 组所有者（非致命，就绪/失败异步到达）
-      if (this.settings.p2pEnabled()) {
-        const owner = new P2pGroupOwner(this.log);
-        this.p2p = owner;
-        this.p2pPhase = P2pPhase.Starting;
-        owner.start(
-          (ip: string, network: string, ownerName: string) => {
-            this.onP2pReady(ip, network, ownerName);
-          },
-          (reason: string) => {
-            this.onP2pFailed(reason);
-          }
-        );
-      } else {
-        this.p2pPhase = P2pPhase.Off;
-        this.log('Wi-Fi P2P 已关闭（仅同一 Wi-Fi / 热点可用）');
-      }
+      // 4) Wi-Fi Direct 组所有者（非致命）。始终准备跨网段自动备用链路；
+      // 电脑端仍优先 UDP/LAN，只有局域网发现不可用时才加入 P2P。
+      const owner = new P2pGroupOwner(this.log);
+      this.p2p = owner;
+      this.p2pPhase = P2pPhase.Starting;
+      owner.start(
+        (ip: string, network: string, ownerName: string) => {
+          this.onP2pReady(ip, network, ownerName);
+        },
+        (reason: string) => {
+          this.onP2pFailed(reason);
+        }
+      );
       this.publish();
     } finally {
       this.starting = false;

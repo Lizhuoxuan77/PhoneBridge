@@ -30,6 +30,7 @@ import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { deflateSync } from "node:zlib";
 
 const PROTO_VERSION = "0.3";
 const MAX_TEXT_READ = 262_144;
@@ -112,6 +113,8 @@ interface CliOptions {
   readMode: ReadMode;
   indexEnabled: boolean;
   ttlMinutes: number;
+  screenEnabled: boolean;
+  controlEnabled: boolean;
 }
 
 type PairDecision = "pending" | "approved" | "denied" | "expired";
@@ -203,6 +206,8 @@ interface MockContext {
   /** 读取权限「询问」获批后的放行租约：clientId → 到期毫秒 */
   readLease: Map<string, number>;
   expiresAtMs: number | null;
+  screenEnabled: boolean;
+  controlEnabled: boolean;
 }
 
 class ApiError extends Error {
@@ -747,6 +752,8 @@ function handleInfo(ctx: MockContext, params: URLSearchParams): unknown {
       inbox: true,
       audit: true,
       writes: true,
+      screen: ctx.screenEnabled,
+      control: ctx.controlEnabled,
       textEncodings: TEXT_ENCODINGS,
     },
     roots: ctx.roots.map((r) => {
@@ -1802,6 +1809,273 @@ function gateMockRead(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Mock screen snapshot (protocol §6.16): synthetic UI + PNG screenshot
+// ---------------------------------------------------------------------------
+
+interface MockScreenNode {
+  text?: string;
+  desc?: string;
+  hint?: string;
+  viewId?: string;
+  cls: string;
+  bounds: [number, number, number, number];
+  clickable?: boolean;
+  longClickable?: boolean;
+  editable?: boolean;
+  checkable?: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  enabled?: boolean;
+  focusable?: boolean;
+  focused?: boolean;
+  scrollable?: boolean;
+  visible?: boolean;
+}
+
+interface MockScreenNodeSpec extends MockScreenNode {
+  parent: number | null;
+  depth: number;
+}
+
+const MOCK_SCREEN_W = 1080;
+const MOCK_SCREEN_H = 2400;
+
+const MOCK_SCREEN_NODES: MockScreenNodeSpec[] = [
+  { parent: null, depth: 0, cls: "android.widget.FrameLayout", viewId: "com.example.notes:id/root", bounds: [0, 0, 1080, 2400] },
+  { parent: 0, depth: 1, cls: "android.view.View", viewId: "com.example.notes:id/status_bar", bounds: [0, 0, 1080, 72] },
+  { parent: 0, depth: 1, cls: "android.widget.LinearLayout", viewId: "com.example.notes:id/app_bar", bounds: [0, 72, 1080, 232] },
+  { parent: 2, depth: 2, desc: "返回", cls: "android.widget.ImageButton", viewId: "com.example.notes:id/back", bounds: [24, 104, 120, 200], clickable: true, focusable: true },
+  { parent: 2, depth: 2, text: "备忘录", cls: "android.widget.TextView", viewId: "com.example.notes:id/title", bounds: [420, 112, 660, 196] },
+  { parent: 2, depth: 2, desc: "更多选项", cls: "android.widget.ImageButton", viewId: "com.example.notes:id/more", bounds: [960, 104, 1056, 200], clickable: true, focusable: true },
+  { parent: 0, depth: 1, hint: "搜索备忘录", cls: "android.widget.EditText", viewId: "com.example.notes:id/search", bounds: [48, 264, 1032, 368], clickable: true, editable: true, focusable: true, enabled: true },
+  { parent: 0, depth: 1, text: "全部", cls: "android.widget.Button", viewId: "com.example.notes:id/tab_all", bounds: [60, 400, 240, 488], clickable: true, selected: true, checkable: true, checked: true, focusable: true },
+  { parent: 0, depth: 1, text: "收藏", cls: "android.widget.Button", viewId: "com.example.notes:id/tab_fav", bounds: [280, 400, 460, 488], clickable: true, checkable: true, checked: false, focusable: true },
+  { parent: 0, depth: 1, cls: "android.widget.LinearLayout", viewId: "com.example.notes:id/card_1", bounds: [48, 520, 1032, 720], clickable: true, longClickable: true, focusable: true },
+  { parent: 9, depth: 2, text: "会议纪要", cls: "android.widget.TextView", viewId: "com.example.notes:id/item_title", bounds: [96, 552, 500, 608] },
+  { parent: 9, depth: 2, text: "周五产品评审：确认无障碍快照方案", cls: "android.widget.TextView", viewId: "com.example.notes:id/item_snippet", bounds: [96, 624, 900, 676] },
+  { parent: 9, depth: 2, text: "09:20", cls: "android.widget.TextView", viewId: "com.example.notes:id/item_time", bounds: [900, 556, 996, 604] },
+  { parent: 0, depth: 1, cls: "android.widget.LinearLayout", viewId: "com.example.notes:id/card_2", bounds: [48, 744, 1032, 944], clickable: true, longClickable: true, focusable: true },
+  { parent: 13, depth: 2, text: "购物清单", cls: "android.widget.TextView", viewId: "com.example.notes:id/item_title", bounds: [96, 776, 500, 832] },
+  { parent: 13, depth: 2, text: "牛奶、面包、咖啡豆", cls: "android.widget.TextView", viewId: "com.example.notes:id/item_snippet", bounds: [96, 848, 900, 900] },
+  { parent: 0, depth: 1, cls: "android.widget.LinearLayout", viewId: "com.example.notes:id/card_3", bounds: [48, 968, 1032, 1168], clickable: true, longClickable: true, focusable: true },
+  { parent: 16, depth: 2, text: "旅行计划", cls: "android.widget.TextView", viewId: "com.example.notes:id/item_title", bounds: [96, 1000, 500, 1056] },
+  { parent: 16, depth: 2, text: "12 月 28 日出发，杭州 → 成都", cls: "android.widget.TextView", viewId: "com.example.notes:id/item_snippet", bounds: [96, 1072, 900, 1124] },
+  { parent: 0, depth: 1, cls: "android.widget.LinearLayout", viewId: "com.example.notes:id/bottom_nav", bounds: [0, 2192, 1080, 2400] },
+  { parent: 19, depth: 2, text: "备忘录", cls: "android.widget.Button", viewId: "com.example.notes:id/nav_notes", bounds: [60, 2240, 300, 2340], clickable: true, selected: true, focusable: true },
+  { parent: 19, depth: 2, text: "待办", cls: "android.widget.Button", viewId: "com.example.notes:id/nav_todo", bounds: [400, 2240, 640, 2340], clickable: true, focusable: true },
+  { parent: 19, depth: 2, text: "我的", cls: "android.widget.Button", viewId: "com.example.notes:id/nav_me", bounds: [740, 2240, 980, 2340], clickable: true, focusable: true },
+];
+
+const pngCrcTable: number[] = (() => {
+  const table: number[] = [];
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table.push(c >>> 0);
+  }
+  return table;
+})();
+
+function pngCrc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (const b of buf) c = pngCrcTable[(c ^ b) & 0xff]! ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(pngCrc32(body), 0);
+  return Buffer.concat([len, body, crc]);
+}
+
+const mockShotCache = new Map<string, { width: number; height: number; png: Buffer }>();
+
+function mockScreenshot(maxEdge: number): { width: number; height: number; png: Buffer } {
+  const scale = Math.min(1, maxEdge / Math.max(MOCK_SCREEN_W, MOCK_SCREEN_H));
+  const width = Math.max(1, Math.round(MOCK_SCREEN_W * scale));
+  const height = Math.max(1, Math.round(MOCK_SCREEN_H * scale));
+  const key = `${width}x${height}`;
+  const hit = mockShotCache.get(key);
+  if (hit) return hit;
+  const stride = width * 4 + 1;
+  const raw = Buffer.alloc(stride * height);
+  const sx = MOCK_SCREEN_W / width;
+  const sy = MOCK_SCREEN_H / height;
+  for (let y = 0; y < height; y++) {
+    const v = Math.floor((y + 0.5) * sy);
+    const row = y * stride;
+    raw[row] = 0; // filter: none
+    for (let x = 0; x < width; x++) {
+      const u = Math.floor((x + 0.5) * sx);
+      let r = 244;
+      let g = 246;
+      let b = 248;
+      if (v < 72) {
+        r = 15; g = 118; b = 110;
+      } else if (v < 232) {
+        r = 15; g = 118; b = 110;
+      } else if (u > 48 && u < 1032 && v > 264 && v < 368 && !(u > 96 && u < 500 && v > 552 && v < 676)) {
+        r = 255; g = 255; b = 255;
+      }
+      // cards & search & bottom nav backgrounds
+      for (const n of MOCK_SCREEN_NODES) {
+        if (!n.viewId) continue;
+        if (n.viewId.endsWith("card_1") || n.viewId.endsWith("card_2") || n.viewId.endsWith("card_3") || n.viewId.endsWith("search") || n.viewId.endsWith("bottom_nav")) {
+          const [l, t, rr, bb] = n.bounds;
+          if (u >= l && u < rr && v >= t && v < bb) {
+            if (n.viewId.endsWith("bottom_nav")) { r = 255; g = 255; b = 255; }
+            else if (n.viewId.endsWith("search")) { r = 226; g = 232; b = 238; }
+            else { r = 255; g = 255; b = 255; }
+          }
+        }
+      }
+      // accent bars for list cards (left stripe)
+      if (v > 520 && v < 1168 && u >= 48 && u < 72 && (v < 720 || (v >= 744 && v < 944) || (v >= 968 && v < 1168))) {
+        r = 15; g = 118; b = 110;
+      }
+      const o = row + 1 + x * 4;
+      raw[o] = r; raw[o + 1] = g; raw[o + 2] = b; raw[o + 3] = 255;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const png = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw, { level: 6 })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+  const out = { width, height, png };
+  mockShotCache.set(key, out);
+  return out;
+}
+
+function handleControl(ctx: MockContext, body: Record<string, unknown>): unknown {
+  if (!ctx.controlEnabled) {
+    throw new ApiError(403, "control_disabled", "remote control is disabled on the phone");
+  }
+  const action = typeof body.action === "string" ? body.action : "";
+  const coordinate = (name: string): number => {
+    const value = body[name];
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 20_000) {
+      throw new ApiError(400, "bad_request", "missing or invalid numeric field: " + name);
+    }
+    return value;
+  };
+  const duration = (def: number, min: number, max: number): number => {
+    if (body.durationMs === undefined) return def;
+    const value = body.durationMs;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+      throw new ApiError(400, "bad_request", `durationMs must be between ${min} and ${max}`);
+    }
+    return value;
+  };
+  switch (action) {
+    case "tap":
+      coordinate("x"); coordinate("y");
+      break;
+    case "long_press":
+      coordinate("x"); coordinate("y"); duration(700, 100, 10_000);
+      break;
+    case "swipe":
+      coordinate("x"); coordinate("y"); coordinate("x2"); coordinate("y2"); duration(300, 50, 5_000);
+      break;
+    case "key":
+      if (typeof body.key !== "string" || !["back", "home", "recents", "notifications", "quick_settings"].includes(body.key)) {
+        throw new ApiError(400, "bad_request", "unsupported key");
+      }
+      break;
+    case "set_text":
+      if (typeof body.text !== "string" || body.text.length > 4096) {
+        throw new ApiError(400, "bad_request", "text must be a string of at most 4096 characters");
+      }
+      break;
+    default:
+      throw new ApiError(400, "bad_request", "action must be one of: tap, long_press, swipe, key, set_text");
+  }
+  return { ok: true, action, performedAtMs: Date.now() };
+}
+
+function handleScreen(ctx: MockContext, params: URLSearchParams): unknown {
+  if (!ctx.screenEnabled) {
+    throw new ApiError(403, "screen_disabled", "accessibility screen snapshot is disabled on the phone");
+  }
+  const includeImage = !(params.get("includeImage") === "0" || params.get("includeImage") === "false");
+  const maxEdge = parseIntParam(params.get("maxEdge"), "maxEdge", 1080, 320, 2048);
+  const maxNodes = parseIntParam(params.get("maxNodes"), "maxNodes", 300, 1, 1000);
+  const emitted = MOCK_SCREEN_NODES.slice(0, maxNodes).map((n) => {
+    const out: Record<string, unknown> = {
+      id: MOCK_SCREEN_NODES.indexOf(n),
+      parent: n.parent,
+      depth: n.depth,
+      cls: n.cls,
+      bounds: n.bounds,
+      enabled: n.enabled !== false,
+    };
+    if (n.text !== undefined) out.text = n.text;
+    if (n.desc !== undefined) out.desc = n.desc;
+    if (n.hint !== undefined) out.hint = n.hint;
+    if (n.viewId !== undefined) out.viewId = n.viewId;
+    if (n.clickable) out.clickable = true;
+    if (n.longClickable) out.longClickable = true;
+    if (n.editable) out.editable = true;
+    if (n.checkable) out.checkable = true;
+    if (n.checked !== undefined) out.checked = n.checked;
+    if (n.selected !== undefined) out.selected = n.selected;
+    if (n.focusable) out.focusable = true;
+    if (n.focused) out.focused = true;
+    if (n.scrollable) out.scrollable = true;
+    if (n.visible !== false) out.visible = true;
+    return out;
+  });
+  const nodeCount = MOCK_SCREEN_NODES.length;
+  const payload: Record<string, unknown> = {
+    capturedAtMs: Date.now(),
+    platform: "mock",
+    width: MOCK_SCREEN_W,
+    height: MOCK_SCREEN_H,
+    orientation: "portrait",
+    density: 2.75,
+    packageName: "com.example.notes",
+    activity: "com.example.notes.MainActivity",
+    title: "备忘录",
+    windows: [
+      {
+        id: 1,
+        type: "application",
+        packageName: "com.example.notes",
+        title: "备忘录",
+        bounds: [0, 0, MOCK_SCREEN_W, MOCK_SCREEN_H],
+        focused: true,
+        active: true,
+      },
+    ],
+    nodes: emitted,
+    nodeCount,
+    nodesTruncated: nodeCount > emitted.length,
+    accessibility: { enabled: true, windowsIncluded: true },
+    screenshot: null,
+  };
+  if (includeImage) {
+    const shot = mockScreenshot(maxEdge);
+    payload.screenshot = {
+      mime: "image/png",
+      width: shot.width,
+      height: shot.height,
+      bytes: shot.png.length,
+      data: shot.png.toString("base64"),
+    };
+  }
+  return payload;
+}
+
 function createMockServer(ctx: MockContext, token: string): http.Server {
   return http.createServer((req, res) => {
     void (async () => {
@@ -1831,6 +2105,13 @@ function createMockServer(ctx: MockContext, token: string): http.Server {
             throw new ApiError(405, "method_not_allowed", `method not allowed: ${req.method}`);
           }
           sendJson(res, 200, await handlePairStatus(ctx, params));
+          return;
+        }
+
+        if (pathname === "/v1/control") {
+          if (req.method !== "POST") throw new ApiError(405, "method_not_allowed", `method not allowed: ${req.method}`);
+          const body = await readJsonBody(req, PAIR_BODY_LIMIT);
+          sendJson(res, 200, handleControl(ctx, body));
           return;
         }
 
@@ -1931,6 +2212,9 @@ function createMockServer(ctx: MockContext, token: string): http.Server {
             return;
           case "/v1/audit":
             sendJson(res, 200, handleAudit(ctx, params));
+            return;
+          case "/v1/screen":
+            sendJson(res, 200, handleScreen(ctx, params));
             return;
           default:
             throw new ApiError(404, "not_found", `unknown route: ${pathname}`);
@@ -2131,6 +2415,8 @@ function parseArgs(argv: string[]): CliOptions {
   const readMode: ReadMode = readModeRaw === "ask" || readModeRaw === "deny" ? readModeRaw : "allow";
   const writesEnabled = raw.writes === "on" || raw.writes === "1" || raw.writes === "true";
   const indexEnabled = !(raw.index === "off" || raw.index === "0" || raw.index === "false");
+  const screenEnabled = !(raw.screen === "off" || raw.screen === "0" || raw.screen === "false");
+  const controlEnabled = !(raw.control === "off" || raw.control === "0" || raw.control === "false");
   const ttlRaw = raw["ttl-minutes"] && raw["ttl-minutes"] !== "" ? Number(raw["ttl-minutes"]) : 0;
   if (!Number.isFinite(ttlRaw) || ttlRaw < 0) throw new Error(`invalid --ttl-minutes: ${raw["ttl-minutes"]}`);
   return {
@@ -2149,6 +2435,8 @@ function parseArgs(argv: string[]): CliOptions {
     readMode,
     indexEnabled,
     ttlMinutes: ttlRaw,
+    screenEnabled,
+    controlEnabled,
   };
 }
 
@@ -2223,6 +2511,8 @@ function main(): void {
     readMode: opts.readMode,
     readLease: new Map<string, number>(),
     expiresAtMs: opts.ttlMinutes > 0 ? Date.now() + opts.ttlMinutes * 60_000 : null,
+    screenEnabled: opts.screenEnabled,
+    controlEnabled: opts.controlEnabled,
   };
   const server = createMockServer(ctx, opts.token);
   let discoverySock: dgram.Socket | null = null;
@@ -2259,6 +2549,8 @@ function main(): void {
     console.log(`[mock-phone] writes: ${opts.writesEnabled ? "on" : "off"} (mode ${opts.writeMode}, writable roots ${opts.writable ? "yes" : "no"})`);
     console.log(`[mock-phone] index: ${opts.indexEnabled ? "on" : "off"}`);
     console.log(`[mock-phone] read perm: ${opts.readMode}`);
+    console.log(`[mock-phone] screen: ${opts.screenEnabled ? "on" : "off"}`);
+    console.log(`[mock-phone] control: ${opts.controlEnabled ? "on" : "off"}`);
     if (ctx.expiresAtMs !== null) {
       console.log(`[mock-phone] temporary share: auto stop at ${new Date(ctx.expiresAtMs).toISOString()}`);
       ttlTimer = setTimeout(() => {

@@ -327,18 +327,6 @@ http://192.168.49.1:8787   ← P2P 直连</div>
               </div>
             </div>
 
-            <div class="sectitle-row"><div class="sectitle">传输设置</div></div>
-            <div class="card" style="margin-top:0">
-              <div class="setting">
-                <div class="txt">
-                  <div class="t">Wi-Fi P2P 直连</div>
-                  <div class="d">电脑无需连同一 Wi-Fi（重启服务后生效）</div>
-                </div>
-                <button class="switch on" id="swP2p" onclick="toggleSwitch('p2p')"></button>
-              </div>
-              <div class="hint" id="p2pHint" style="margin-top:6px">Wi-Fi P2P：启动服务时创建直连组</div>
-            </div>
-
             <div class="sectitle-row">
               <div class="sectitle">高级（手动连接）</div>
               <button class="pill-btn gray" id="advBtn" onclick="toggleCollapse('adv')">展开</button>
@@ -421,7 +409,6 @@ http://192.168.49.1:8787   ← P2P 直连</div>
             <tr><td>共享目录 / 共享文件列表</td><td><b>共享</b>（Android 添加目录、可写切换；HarmonyOS 导入文件）</td></tr>
             <tr><td>已配对电脑</td><td><b>电脑</b>（解除配对确认弹窗保留）</td></tr>
             <tr><td>电脑访问权限 3 个开关</td><td><b>设置</b> 第一组</td></tr>
-            <tr><td>Wi-Fi P2P 直连</td><td><b>设置</b> → 传输设置</td></tr>
             <tr><td>高级（令牌 / 审计）</td><td><b>设置</b> → 默认折叠，点「展开」</td></tr>
             <tr><td>运行日志</td><td><b>设置</b> → 默认折叠，点「展开」</td></tr>
           </tbody>
@@ -451,7 +438,7 @@ http://192.168.49.1:8787   ← P2P 直连</div>
 
       <div class="shotnote">
         <div>✅</div>
-        <div><b>已实测：</b>HarmonyOS 6.1.1 模拟器安装新 HAP 逐页点击截图验证（概览 / 共享 / 电脑 / 设置、通知与附近设备权限弹窗、服务启停）；Android 端通过 <span class="kbd">HomeModel</span> 6 项单测 + <span class="kbd">assembleDebug</span>；HarmonyOS 端 31 项 Node 单测 + HAP 构建通过。协议与业务逻辑零改动，<b>无障碍属性</b>（标签 / 按钮点击标签）同步更新。</div>
+        <div><b>已实测：</b>HarmonyOS 6.1.1 模拟器安装新 HAP 逐页点击截图验证（概览 / 共享 / 电脑 / 设置、通知与附近设备权限弹窗、服务启停）；Android 端通过 <span class="kbd">HomeModel</span> 5 项单测 + <span class="kbd">assembleDebug</span>；HarmonyOS 端 31 项 Node 单测 + HAP 构建通过。协议与业务逻辑零改动，<b>无障碍属性</b>（标签 / 按钮点击标签）同步更新。</div>
       </div>
     </div>
   </div>
@@ -465,7 +452,6 @@ http://192.168.49.1:8787   ← P2P 直连</div>
     running: false,
     writes: false,
     index: true,
-    p2p: true,
     temp: false,
     advOpen: false,
     logOpen: false,
@@ -602,15 +588,12 @@ http://192.168.49.1:8787   ← P2P 直连</div>
   function renderSettings() {
     document.getElementById('swWrites').className = 'switch' + (state.writes ? ' on' : '');
     document.getElementById('swIndex').className = 'switch blue' + (state.index ? ' on' : '');
-    document.getElementById('swP2p').className = 'switch' + (state.p2p ? ' on' : '');
     var tempBtn = document.getElementById('tempBtn');
     tempBtn.className = 'pill-btn ' + (state.temp ? 'gray' : 'teal');
     tempBtn.textContent = state.temp ? '关闭' : '开启 1 小时';
     var tempDesc = document.getElementById('tempDesc');
     tempDesc.textContent = state.temp ? '已开启：1 小时后自动停止服务' : '开启后 1 小时自动停止服务，适合临时传文件';
     tempDesc.className = 'd' + (state.temp ? ' on' : '');
-    var p2pHint = document.getElementById('p2pHint');
-    p2pHint.textContent = !state.p2p ? 'Wi-Fi P2P：已关闭（仅同一 Wi-Fi / 热点可用）' : (state.running ? 'Wi-Fi P2P：已开启 · DIRECT-Pb · 192.168.49.1' : 'Wi-Fi P2P：启动服务时创建直连组');
     document.getElementById('advBtn').textContent = state.advOpen ? '收起' : '展开';
     document.getElementById('advBody').className = 'collapse-body' + (state.advOpen ? ' open' : '');
     document.getElementById('logBtn').textContent = state.logOpen ? '收起' : '展开';

@@ -23,6 +23,7 @@ const PURE_MODULES = [
   'phonebridge/protocol/HttpRange.ets',
   'phonebridge/protocol/Types.ets',
   'phonebridge/protocol/Dtos.ets',
+  'phonebridge/protocol/ScreenTypes.ets',
   'phonebridge/protocol/DiscoveryProtocol.ets',
   'phonebridge/protocol/BleRendezvous.ets',
   'phonebridge/protocol/HttpParse.ets',
@@ -35,6 +36,7 @@ const PURE_MODULES = [
   'phonebridge/service/WriteApprovalManager.ets',
   'phonebridge/service/LinkStatus.ets',
   'phonebridge/model/HomeModel.ets',
+  'phonebridge/model/DeveloperModel.ets',
   'phonebridge/storage/FileNaming.ets',
   'phonebridge/storage/SharedRoots.ets'
 ];

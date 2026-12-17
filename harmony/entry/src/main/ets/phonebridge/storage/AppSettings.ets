@@ -5,7 +5,6 @@ import { toHex } from '../protocol/Utf8';
 
 const STORE_NAME: string = 'phonebridge';
 const KEY_TOKEN: string = 'token';
-const KEY_P2P: string = 'p2p_enabled';
 const KEY_DEVICE_ID: string = 'device_id';
 const KEY_PAIRED_DEVICES: string = 'paired_devices';
 const KEY_SHARED_ROOTS: string = 'shared_roots_v1';
@@ -20,7 +19,7 @@ function randomHex(bytes: number): string {
 
 /**
  * 应用设置的唯一读写入口（对应 Android 端 AppSettings）：
- * 访问令牌、P2P 开关、持久化的设备 ID。
+ * 访问令牌、访问设置、持久化的设备 ID。
  */
 export class AppSettings {
   private prefs: preferences.Preferences;
@@ -50,15 +49,6 @@ export class AppSettings {
     this.prefs.putSync(KEY_TOKEN, fresh);
     this.flushQuietly();
     return fresh;
-  }
-
-  p2pEnabled(): boolean {
-    return this.prefs.getSync(KEY_P2P, true) as boolean;
-  }
-
-  setP2pEnabled(enabled: boolean): void {
-    this.prefs.putSync(KEY_P2P, enabled);
-    this.flushQuietly();
   }
 
   /** 持久化的设备 ID（首次生成本机随机值，不复用系统硬件标识） */

@@ -266,7 +266,7 @@ export class PhoneHttpServer {
     }
     let resp: HttpResponse;
     try {
-      resp = router.handle(req);
+      resp = await router.handleAsync(req);
     } catch (e) {
       this.log('处理请求出错：' + errText(e as Object));
       resp = jsonErrorResponse(500, 'internal', 'internal error');

@@ -3,6 +3,7 @@ package dev.phonebridge.transport.lan
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import dev.phonebridge.protocol.AuditLog
+import dev.phonebridge.protocol.ControlCommand
 import dev.phonebridge.protocol.HttpRange
 import dev.phonebridge.protocol.JsonArray
 import dev.phonebridge.protocol.JsonObject
@@ -59,7 +60,25 @@ data class HttpOptions(
     val audit: AuditLog? = null,
     val clientResolver: ((String) -> LinkClient?)? = null,
     val sessionExpiresAtMs: Long? = null,
+    /** 界面快照能力：无障碍服务连接时返回 true（动态读取，供 /v1/info capabilities.screen） */
+    val screenAvailable: (() -> Boolean)? = null,
+    /** 界面快照提供者：无障碍服务已连接时返回快照 JSON；不可用时抛 ProtocolError(403, screen_disabled) */
+    val screenProvider: ScreenProvider? = null,
+    /** 电脑操控总开关：App 设置开启且无障碍服务已连接时为 true。 */
+    val controlAvailable: (() -> Boolean)? = null,
+    /** Android 无障碍手势/输入执行器；HarmonyOS 等不支持的平台保持 null。 */
+    val controlProvider: ControlProvider? = null,
 )
+
+/** 当前界面快照（无障碍 UI 树 + 可选截图），由 service 模块的无障碍服务实现。 */
+fun interface ScreenProvider {
+    fun snapshot(includeImage: Boolean, maxEdge: Int, maxNodes: Int): JsonObject
+}
+
+/** 已校验的电脑操控命令由平台层执行；不在传输层引用 Android 无障碍 API。 */
+fun interface ControlProvider {
+    fun perform(command: ControlCommand): JsonObject
+}
 
 /**
  * Same-LAN transport (docs/protocol.md v0.3): plain HTTP/1.1 file server plus the optional
@@ -469,7 +488,39 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         }
 
         // --- M2/M3 routes with request bodies or special methods -----------------
+        if (path == "/v1/control") {
+            if (req.method != "POST") throw ProtocolError(405, "method_not_allowed", "method not allowed: ${req.method}")
+            val provider = options.controlProvider
+                ?: throw ProtocolError(403, "control_unsupported", "remote control is not supported on this phone")
+            if (options.controlAvailable?.invoke() != true) {
+                throw ProtocolError(403, "control_disabled", "enable 允许电脑操控 and the PhoneBridge accessibility service on the phone")
+            }
+            val command = ControlCommand.parse(parseJsonBody(req))
+            val client = clientFor(req.headers["authorization"])
+            try {
+                val result = provider.perform(command)
+                options.audit?.log("control.${command.action}", client.clientId, client.clientName, ok = true)
+                sendJson(resp, 200, result)
+            } catch (e: ProtocolError) {
+                options.audit?.log("control.${command.action}", client.clientId, client.clientName, ok = false, detail = e.code)
+                throw e
+            }
+            return
+        }
         when {
+            path == "/v1/screen" -> {
+                if (req.method != "GET") throw ProtocolError(405, "method_not_allowed", "method not allowed: ${req.method}")
+                val provider = options.screenProvider
+                    ?: throw ProtocolError(404, "not_found", "screen snapshot is not supported on this phone")
+                if (options.screenAvailable?.invoke() == false) {
+                    throw ProtocolError(403, "screen_disabled", "accessibility service is not enabled; enable it in PhoneBridge settings")
+                }
+                val includeImage = req.query["includeImage"]?.lowercase() !in setOf("0", "false")
+                val maxEdge = intParam(req.query, "maxEdge", 1080L, 320L, 2048L).toInt()
+                val maxNodes = intParam(req.query, "maxNodes", 300L, 1L, 1000L).toInt()
+                sendJson(resp, 200, provider.snapshot(includeImage, maxEdge, maxNodes))
+                return
+            }
             path == "/v1/fs/content" && req.method == "PUT" -> {
                 sendJson(resp, 202, handlePutContent(req))
                 return
@@ -705,7 +756,7 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
             "android",
             rootDtos,
             System.currentTimeMillis(),
-            capabilitiesJson(options.indexEnabled),
+            capabilitiesJson(options.indexEnabled, options.screenAvailable?.invoke() == true, options.controlAvailable?.invoke() == true),
             options.sessionExpiresAtMs,
         )
     }

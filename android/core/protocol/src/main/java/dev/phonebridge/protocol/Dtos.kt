@@ -21,7 +21,7 @@ fun errorJson(code: String, message: String): JsonObject =
 fun rootInfoJson(alias: String, name: String, status: String = "ok", writable: Boolean = false): JsonObject =
     jsonObjectOf("alias" to alias, "name" to name, "path" to "/$alias", "status" to status, "writable" to writable)
 
-fun capabilitiesJson(indexEnabled: Boolean = true): JsonObject = jsonObjectOf(
+fun capabilitiesJson(indexEnabled: Boolean = true, screenEnabled: Boolean = false, controlEnabled: Boolean = false): JsonObject = jsonObjectOf(
     "pairing" to PairingCrypto.CAPABILITY,
     "recent" to true,
     "thumbnail" to true,
@@ -31,6 +31,7 @@ fun capabilitiesJson(indexEnabled: Boolean = true): JsonObject = jsonObjectOf(
     "inbox" to true,
     "audit" to true,
     "writes" to true,
+    "screen" to screenEnabled,
     "textEncodings" to jsonArray().also { arr -> for (e in Protocol.TEXT_ENCODINGS) arr.add(e) },
 )
 

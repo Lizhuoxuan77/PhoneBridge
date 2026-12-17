@@ -106,7 +106,7 @@ dev.phonebridge.protocol
 dev.phonebridge.storage
 ├─ SafFs.kt             实现 RootFs（SafFs.Node 即 FsNode 实现），构造 (resolver, treeUri, rootDocIdOverride)
 ├─ ShareStore.kt        共享目录 + 已授权存储位置持久化、旧配置迁移、allocateAlias
-├─ AppSettings.kt       token（首次自动生成）/ port / p2pEnabled —— 唯一读写 "phonebridge" prefs 的地方
+├─ AppSettings.kt       token（首次自动生成）/ port / 访问与索引设置 —— 唯一读写 "phonebridge" prefs 的地方
 ├─ DirectoryBrowser.kt  loadTreeRoot(tree, cb) / loadChildren(tree, docId, cb)：内部 IO 执行器 + 主线程回调 + close()
 └─ ServedRoots.kt       open(specs): ServedRootsResult(roots: List<ServedRoot>, skipped: List<SkippedRoot>) —— 校验目录存在/是目录/权限有效
 ```
@@ -206,10 +206,11 @@ dev.phonebridge.service
 ```
 dev.phonebridge.feature.link   （Compose 实现，2026-12-15）
 ├─ home/MainActivity.kt      ComponentActivity 薄壳：applyPhoneBridgeEdgeToEdge + setContent { PhoneBridgeTheme { HomeRoute(...) } }
-├─ home/HomeScreen.kt        HomeRoute（状态宿主：ON_START/ON_STOP 订阅 host.statusStore、日志 1 Hz LaunchedEffect ticker、
-│                            权限请求、rememberLauncherForActivityResult 收 picker 结果、发 LinkCommand）
-│                            + HomeScreen（无状态渲染）+ Header/StatusCard/ConnectionCard/SharedRootsSection/TransportSection/LogSection
-├─ home/HomeModel.kt         纯 Kotlin：buildHomeModel(status, roots, p2pEnabled, endpoints) → HomeModel（所有文案/阶段/按钮可用性），JVM 可测
+├─ home/HomeScreen.kt        HomeRoute（状态宿主：ON_START/ON_STOP 订阅 host.statusStore、权限请求、picker 结果、LinkCommand）；
+│                            四标签与设置 → 开发者选项二级页导航，日志仅在开发者页可见时以 1 Hz 刷新
+├─ home/HomeModel.kt         纯 Kotlin：buildHomeModel(status, roots, endpoints) → HomeModel（首页文案/阶段/按钮可用性），JVM 可测
+├─ home/DeveloperModel.kt    纯 Kotlin：链路组件状态、分类连接地址、脱敏诊断文本；不访问 Android API
+├─ home/DeveloperScreen.kt   开发者入口与二级页：运行/链路状态、地址复制、令牌遮罩、设备信息、日志/审计与诊断复制
 ├─ picker/DirectoryPickerActivity.kt  ComponentActivity 薄壳：持有 DirectoryBrowser 生命周期 + DirectoryPickerState，setContent
 ├─ picker/DirectoryPickerState.kt     @Stable 状态模型（Compose snapshot state）：勾选表(LinkedHashMap 语义)、locations、stack、rows；
 │                                     浏览/IO 走 DirectoryBrowser，持久化走 ShareStore，别名走 ShareStore.allocateAlias
@@ -221,7 +222,7 @@ dev.phonebridge.feature.link   （Compose 实现，2026-12-15）
 res/drawable：仅 ic_folder.xml（Compose painterResource 引用；ic_stat_* 通知图标在 :service）
 ```
 
-- 页面不读写 `SharedPreferences`：`AppSettings` 拿 token/p2p，`ShareStore` 拿共享目录。
+- 页面不读写 `SharedPreferences`：`AppSettings` 拿 token/访问设置，`ShareStore` 拿共享目录。
 - 页面不直接拼 Intent：统一 `startForegroundService(LinkService.command(this, LinkCommand.START))`、`startService(LinkService.command(this, STOP/RELOAD_ROOTS))`。
 - `ShareStore.saveRoots` 等写操作由 picker 完成并 `RESULT_OK`；home 收到结果后按是否运行发 `RELOAD_ROOTS` 或 `STOP`，空列表不传 Intent 额外数据。
 - 线程模型不变：`DirectoryBrowser`（单 IO 执行器 + 主线程回调）→ 回调里写 snapshot state → 重组；`StatusStore` 监听仍在主线程。
@@ -233,7 +234,7 @@ res/drawable：仅 ic_folder.xml（Compose painterResource 引用；ic_stat_* �
 ```
 dev.phonebridge.app
 ├─ PhoneBridgeApp.kt   Application，实现 LinkHost：onCreate 建 AppGraph；四个属性委托给 graph
-└─ AppGraph.kt       手工装配：AppSettings（token/port/p2p）、ShareStore（同一 "phonebridge" prefs）、LinkLog、StatusStore
+└─ AppGraph.kt       手工装配：AppSettings（token/port/访问设置）、ShareStore（同一 "phonebridge" prefs）、LinkLog、StatusStore
 （数据访问方式：feature / service 用 (application as LinkHost).statusStore / shareStore / appSettings / linkLog；
  传输对象由 LinkOrchestrator 直接创建，AppGraph 不持有传输）
 ```
@@ -321,7 +322,7 @@ dev.phonebridge.app
 ### 9.1 分层（单 HAP 模块 `entry`，按目录分层）
 
 - `ets/phonebridge/protocol/`：纯逻辑内核（不 import 任何 `@kit.*`），`ProtocolRouter` 负责认证 + 路由 + 6 个端点，`VirtualPath` / `HttpRange` / `Dtos` / `BleRendezvous` / `DiscoveryProtocol` / `HttpParse` / `Utf8` / `Sha256` 与 Android `:core:protocol` 逐条对应；根存储走 `RootFs` SPI（`protocol/Types.ets`）。
-- `ets/phonebridge/storage/`：`AppSettings`（preferences：令牌/P2P 开关/设备 ID/可访问文件夹 JSON）、`SharedRoots`（可访问文件夹模型：读/写权限 `allow|ask|deny`、别名分配、JSON 编解码，纯逻辑）、`SharedFolder`（收件箱导入与旧版共享文件夹迁移）、`HarmonyFs`（`RootFs` 的 fileIo 实现，MIME 按扩展名推断）、`FileNaming`（纯逻辑文件名清洗/去重）。
+- `ets/phonebridge/storage/`：`AppSettings`（preferences：令牌/访问设置/设备 ID/可访问文件夹 JSON）、`SharedRoots`（可访问文件夹模型：读/写权限 `allow|ask|deny`、别名分配、JSON 编解码，纯逻辑）、`SharedFolder`（收件箱导入与旧版共享文件夹迁移）、`HarmonyFs`（`RootFs` 的 fileIo 实现，MIME 按扩展名推断）、`FileNaming`（纯逻辑文件名清洗/去重）。
 - `ets/phonebridge/lan/`：`PhoneHttpServer`（`TCPSocketServer` 上自实现 HTTP/1.1 短连接 + 分块流式输出 + 出错重绑）、`DiscoveryResponder`（`UDPSocket` 8788，出错重建）。
 - `ets/phonebridge/nearby/`：`BleAdvertiser`（`ble.startAdvertising`，Manufacturer Data 0xFFFF 14 字节）、`BleGattServer`（`ble.createGattServer` + `characteristicRead` 应答）、`BleRendezvousNode`、`P2pGroupOwner`（`wifiManager.createGroup` + 轮询 `getCurrentGroup`）。
 - `ets/phonebridge/service/`：`LinkOrchestrator`（传输状态机与 StatusStore 唯一写入方；`LinkController` 单例负责长时任务、常驻通知、WantAgent 断开、文件导入/删除）。
@@ -335,6 +336,7 @@ dev.phonebridge.app
 - **后台保活**：`PARTIAL_WAKE_LOCK` → 长时任务 `backgroundTaskManager.startBackgroundRunning(ctx, BackgroundMode.DATA_TRANSFER, wantAgent)`（`module.json5` 声明 `backgroundModes: ["dataTransfer"]`、`KEEP_BACKGROUND_RUNNING`）。
 - **通知**：`notificationManager.publish`（`SERVICE_INFORMATION`，`isOngoing`）+ `actionButtons: [{ title: '断开连接', wantAgent }]`；WantAgent 以 `want.parameters.pbAction='stop'` 拉起 `EntryAbility`，`EntryAbility.onCreate/onNewWant` + `LinkController.handleWant` 执行停止。系统另显示一条长时任务自身通知。
 - **HTTP 栈**：HarmonyOS 无内置 HTTP 服务端，`TCPSocketServer` 仅给 TCP 连接；`PhoneHttpServer` 负责请求头累积/解析（≤16 KiB，对应 Android 16 KiB 行上限）、`Connection: close` 响应封帧、`Content-Length` UTF-8 字节长度、文件按 64 KiB 分块 `RootFs.readRange` 写出。`TCPSocketServer.close()` 自 API 20 起提供，故 `compatibleSdkVersion=6.0.0(20)`。
+- **自动 P2P 备用**：两端服务启动时始终准备 P2P，不提供应用内开关；电脑优先 UDP/LAN，跨网段或旧配对地址不可达时自动重新发现并尝试 P2P。
 - **非致命降级**：UDP / BLE / P2P 失败只改各自 `ComponentState`/`P2pPhase` 并写日志；HTTP 绑定失败仍为致命错误（`failStart` 发布 `error`）。
 
 ### 9.3 验证

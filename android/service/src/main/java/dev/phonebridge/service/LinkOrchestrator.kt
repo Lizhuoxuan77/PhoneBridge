@@ -98,6 +98,10 @@ class LinkOrchestrator(
                 host.pairing.identifyToken(presented)?.let { LinkClient(it.clientId, it.name) }
             },
             sessionExpiresAtMs = expiryAt,
+            screenAvailable = { ScreenAccessibilityService.isAvailable() },
+            screenProvider = AndroidScreenProvider,
+            controlAvailable = { settings.controlEnabled && ScreenAccessibilityService.isAvailable() },
+            controlProvider = AndroidControlProvider,
         )
 
         // 1) Same-LAN HTTP server (+ UDP discovery). Binding failure is fatal.
@@ -140,16 +144,12 @@ class LinkOrchestrator(
             bleState = ComponentState.On
         }
 
-        // 3) Wi-Fi Direct group owner. Non-fatal, ready/failure arrives asynchronously.
-        if (settings.p2pEnabled) {
-            val owner = P2pGroupOwner(context, log)
-            p2p = owner
-            p2pState = P2pStatus.Starting
-            owner.start(emit)
-        } else {
-            p2pState = P2pStatus.Off
-            log("Wi-Fi P2P 已关闭（仅同一 Wi-Fi / 热点可用）")
-        }
+        // 3) Wi-Fi Direct group owner. Always prepare the automatic cross-network fallback;
+        // the PC still prefers UDP/LAN and only joins P2P when LAN discovery does not work.
+        val owner = P2pGroupOwner(context, log)
+        p2p = owner
+        p2pState = P2pStatus.Starting
+        owner.start(emit)
         scheduleTempExpiry()
         publish()
     }

@@ -48,6 +48,8 @@ export interface CapabilitiesJson {
   inbox: boolean;
   audit: boolean;
   writes: boolean;
+  screen: boolean;
+  control: boolean;
   textEncodings: string[];
 }
 
@@ -132,7 +134,7 @@ export function entryJson(path: string, name: string, node: FsNode): EntryJson {
   return e;
 }
 
-export function capabilitiesJson(indexEnabled: boolean = true): CapabilitiesJson {
+export function capabilitiesJson(indexEnabled: boolean = true, screenEnabled: boolean = false, controlEnabled: boolean = false): CapabilitiesJson {
   return {
     pairing: 'ecdh-p256-sas-v1',
     recent: true,
@@ -143,6 +145,8 @@ export function capabilitiesJson(indexEnabled: boolean = true): CapabilitiesJson
     inbox: true,
     audit: true,
     writes: true,
+    screen: screenEnabled,
+    control: controlEnabled,
     textEncodings: ['utf-8', 'gbk', 'utf-16le', 'utf-16be']
   };
 }

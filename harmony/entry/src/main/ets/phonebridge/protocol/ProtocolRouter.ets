@@ -25,6 +25,13 @@ import { BuiltIndex, IndexQueryResult } from './FileIndex';
 import { GbkDecoder, decodeText, normalizeEncoding, parseLineSpec, selectLines } from './TextCodec';
 import { ZipSource, buildStoreZip } from './StoreZip';
 import { sha256 } from './Sha256';
+import { ScreenHandler, ScreenSnapshotJson } from './ScreenTypes';
+
+/** 缩略图解码器：把文件字节压缩为 JPEG（≤ ~300KB）；null/空表示不是可解码图片（415） */
+export type ThumbnailDecoder = (bytes: Uint8Array, maxEdge: number) => Promise<Uint8Array | null>;
+
+/** 缩略图源文件上限：整个文件读入内存解码（对齐 Android 行为，Android 流式解码无此限制） */
+const THUMBNAIL_MAX_SOURCE_BYTES: number = 80 * 1024 * 1024;
 
 /** 协议 v0.3 常量（docs/protocol.md） */
 export const PROTO_VERSION: string = '0.3';
@@ -82,6 +89,10 @@ export interface RouterOptions {
   clientResolver: ((token: string) => ClientInfo | null) | null;
   sessionExpiresAtMs: number | null;
   gbkDecoder: GbkDecoder | null;
+  /** 界面快照（协议 §6.16）：未提供时 /v1/screen 返回 404；鸿蒙端由无障碍扩展服务实现 */
+  screen?: ScreenHandler | null;
+  /** 缩略图解码器（@ohos.image）：未提供时 /v1/fs/thumbnail 返回 404 */
+  makeThumbnail?: ThumbnailDecoder | null;
 }
 
 export function defaultRouterOptions(): RouterOptions {
@@ -91,7 +102,9 @@ export function defaultRouterOptions(): RouterOptions {
     audit: null,
     clientResolver: null,
     sessionExpiresAtMs: null,
-    gbkDecoder: null
+    gbkDecoder: null,
+    screen: null,
+    makeThumbnail: null
   };
 }
 
@@ -365,6 +378,93 @@ export class ProtocolRouter {
     }
   }
 
+  /**
+   * 异步入口（鸿蒙 HTTP 服务使用）：/v1/screen 需要 await 无障碍扩展的异步节点读取；
+   * 其余请求直接走同步 handle()，保持纯协议单测的行为不变。
+   */
+  async handleAsync(req: HttpRequest): Promise<HttpResponse> {
+    if (req.path !== '/v1/screen' && req.path !== '/v1/fs/thumbnail') {
+      return this.handle(req);
+    }
+    try {
+      if (!this.authorized(req)) {
+        return jsonResponse(401, errorBody('unauthorized', 'missing or invalid bearer token'));
+      }
+      if (req.method !== 'GET') {
+        return jsonResponse(405, errorBody('method_not_allowed', 'method not allowed: ' + req.method));
+      }
+      if (req.path === '/v1/fs/thumbnail') {
+        return await this.handleThumbnailAsync(req);
+      }
+      const handler = this.options.screen;
+      if (handler === undefined || handler === null) {
+        throw new ProtocolError(404, 'not_found', 'screen snapshot is not available on this HarmonyOS build yet');
+      }
+      if (!handler.available()) {
+        throw new ProtocolError(403, 'screen_disabled',
+          'screen snapshot is unavailable: grant the screenshot permission in PhoneBridge (设置 → 界面快照 → 去开启)');
+      }
+      const includeRaw = (req.query.get('includeImage') ?? '').toLowerCase();
+      const includeImage = !(includeRaw === '0' || includeRaw === 'false');
+      const maxEdge = this.intParam(req.query, 'maxEdge', 1080, 320, 2048);
+      const maxNodes = this.intParam(req.query, 'maxNodes', 300, 1, 1000);
+      const snapshot: ScreenSnapshotJson = await handler.snapshot(includeImage, maxEdge, maxNodes);
+      return jsonResponse(200, snapshot);
+    } catch (e) {
+      if (e instanceof ProtocolError) {
+        return jsonResponse(e.status, errorBody(e.code, e.message), e.extraHeaders);
+      }
+      return jsonResponse(500, errorBody('internal', 'internal error'));
+    }
+  }
+
+  /**
+   * `/v1/fs/thumbnail`（协议：图片缩略图，JPEG ≤ ~300KB 原始响应）。
+   * 读取权限审批（202）与 Android 端一致；不可解码图片返回 415 not_image。
+   */
+  private async handleThumbnailAsync(req: HttpRequest): Promise<HttpResponse> {
+    const decoder = this.options.makeThumbnail;
+    if (decoder === undefined || decoder === null) {
+      throw new ProtocolError(404, 'not_found', 'thumbnail is not available on this HarmonyOS build yet');
+    }
+    const g = this.gateReadPath(req, 'read.content');
+    if (g !== null) {
+      return g;
+    }
+    const query = req.query;
+    const segs = this.readPath(query);
+    if (segs.length === 0) {
+      throw new ProtocolError(400, 'not_a_file', 'not a file: /');
+    }
+    const vpath = VirtualPath.join(segs);
+    const node = this.resolveNode(segs, vpath);
+    if (node.isDir) {
+      throw new ProtocolError(400, 'not_a_file', 'not a file: ' + vpath);
+    }
+    const maxEdge = this.intParam(query, 'maxEdge', 1024, 64, 2048);
+    const size = node.size;
+    if (size > THUMBNAIL_MAX_SOURCE_BYTES) {
+      throw new ProtocolError(413, 'too_large',
+        'file is ' + size + ' bytes; thumbnail source is limited to ' + THUMBNAIL_MAX_SOURCE_BYTES + ' bytes');
+    }
+    const root = this.rootFor(segs[0]);
+    let source: Uint8Array;
+    try {
+      source = root.fs.readRange(node, 0, size);
+    } catch (e) {
+      throw new ProtocolError(500, 'internal', 'cannot read file: ' + vpath);
+    }
+    const jpeg = await decoder(source, maxEdge);
+    if (jpeg === null || jpeg.length === 0) {
+      throw new ProtocolError(415, 'not_image', 'not an image: ' + vpath);
+    }
+    const headers = new Map<string, string>();
+    headers.set('Content-Type', 'image/jpeg');
+    headers.set('Content-Length', String(jpeg.length));
+    headers.set('Cache-Control', 'no-store');
+    return new HttpResponse(200, headers, jpeg, null);
+  }
+
   private authorized(req: HttpRequest): boolean {
     const auth = req.headers.get('authorization') ?? '';
     if (constantTimeEquals(auth, 'Bearer ' + this.token)) {
@@ -513,6 +613,13 @@ export class ProtocolRouter {
     }
 
     // --- M2/M3 write/action routes -----------------------------------------
+    if (path === '/v1/control') {
+      if (req.method !== 'POST') {
+        throw new ProtocolError(405, 'method_not_allowed', 'method not allowed: ' + req.method);
+      }
+      throw new ProtocolError(403, 'control_unsupported',
+        'HarmonyOS does not expose accessibility gesture injection to third-party apps; remote control is Android-only');
+    }
     if (path === '/v1/fs/content' && req.method === 'PUT') {
       return this.handlePutContent(req);
     }
@@ -638,6 +745,9 @@ export class ProtocolRouter {
     }
     if (path === '/v1/fs/thumbnail') {
       throw new ProtocolError(404, 'not_found', 'thumbnail is not available on this HarmonyOS build yet');
+    }
+    if (path === '/v1/screen') {
+      throw new ProtocolError(404, 'not_found', 'screen snapshot is not available on this HarmonyOS build yet');
     }
     throw new ProtocolError(404, 'not_found', 'unknown route: ' + path);
   }
@@ -868,7 +978,9 @@ export class ProtocolRouter {
       }
       rootDtos.push(item);
     }
-    const caps: CapabilitiesJson = capabilitiesJson(this.options.indexEnabled);
+    const screenHandler = this.options.screen;
+    const screenReady = screenHandler !== undefined && screenHandler !== null && screenHandler.available();
+    const caps: CapabilitiesJson = capabilitiesJson(this.options.indexEnabled, screenReady);
     const exp = this.options.sessionExpiresAtMs;
     return infoJson(PROTO_VERSION, this.deviceId, this.deviceName, this.platform, rootDtos, Date.now(),
       caps, exp === null ? undefined : exp);

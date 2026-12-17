@@ -50,6 +50,8 @@ function startMockPhone(rootDir, discoveryPort, opts = {}) {
   if (opts.readMode) args.push("--read-mode", opts.readMode);
   if (opts.index) args.push("--index", opts.index);
   if (opts.ttlMinutes) args.push("--ttl-minutes", String(opts.ttlMinutes));
+  if (opts.screen) args.push("--screen", opts.screen);
+  if (opts.control) args.push("--control", opts.control);
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "";
@@ -132,6 +134,22 @@ async function main() {
     assert.equal((await noAuth.json()).error.code, "unauthorized");
     pass("unauthenticated request -> 401 unauthorized");
 
+    const controlTap = await fetch(`${mock.url}/v1/control`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: "tap", x: 120, y: 340 }),
+    });
+    assert.equal(controlTap.status, 200);
+    assert.equal((await controlTap.json()).action, "tap");
+    const controlBad = await fetch(`${mock.url}/v1/control`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: "tap", x: -1, y: 340 }),
+    });
+    assert.equal(controlBad.status, 400);
+    assert.equal((await controlBad.json()).error.code, "bad_request");
+    pass("raw /v1/control accepts tap and rejects invalid coordinates");
+
     const writeAttempt = await fetch(`${mock.url}/v1/fs/content?path=/docs/todo.md`, {
       method: "PUT",
       headers: { Authorization: `Bearer ${TOKEN}` },
@@ -183,6 +201,7 @@ async function main() {
     const toolNames = tools.tools.map((t) => t.name).sort();
     assert.deepEqual(toolNames, [
       "phonebridge_audit",
+      "phonebridge_control",
       "phonebridge_delete",
       "phonebridge_fetch",
       "phonebridge_fetch_many",
@@ -194,6 +213,7 @@ async function main() {
       "phonebridge_push",
       "phonebridge_read_text",
       "phonebridge_recent",
+      "phonebridge_screen",
       "phonebridge_search",
       "phonebridge_stat",
       "phonebridge_status",
@@ -218,6 +238,8 @@ async function main() {
     assert.equal(r.isError, false, r.text);
     assert.equal(r.payload.capabilities.pairing, "ecdh-p256-sas-v1");
     assert.equal(r.payload.capabilities.recent, true);
+    assert.equal(r.payload.capabilities.screen, true);
+    assert.equal(r.payload.capabilities.control, true);
     const cameraRoot = r.payload.roots.find((x) => x.path === "/camera");
     assert.equal(cameraRoot.status, "ok");
     assert.equal(cameraRoot.entryCount, 2);
@@ -360,6 +382,95 @@ async function main() {
     assert.equal(r.res.isError, true);
     assert.equal(JSON.parse(r.res.content[0].text).error.code, "not_image");
     pass("phonebridge_thumbnail: image content block for image, not_image for text");
+
+    // phonebridge_screen: screenshot image block + accessibility UI tree
+    r = await call("phonebridge_screen");
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.res.content.length, 2);
+    assert.equal(r.res.content[0].type, "image");
+    assert.equal(r.res.content[0].mimeType, "image/png");
+    const shotPng = Buffer.from(r.res.content[0].data, "base64");
+    assert.equal(shotPng.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+    const screenMeta = JSON.parse(r.res.content[1].text);
+    assert.equal(screenMeta.packageName, "com.example.notes");
+    assert.equal(screenMeta.title, "备忘录");
+    assert.equal(screenMeta.width, 1080);
+    assert.equal(screenMeta.height, 2400);
+    assert.equal(screenMeta.screenshot.mime, "image/png");
+    assert.equal(screenMeta.screenshot.bytes, shotPng.length);
+    assert.equal(screenMeta.screenshot.data, undefined);
+    assert.equal(screenMeta.nodes.some((n) => n.text === "会议纪要"), true);
+    assert.equal(screenMeta.nodes.some((n) => n.desc === "返回" && n.clickable === true), true);
+    assert.equal(screenMeta.nodeCount, 23);
+    assert.equal(screenMeta.nodesTruncated, false);
+    assert.equal(r.text.includes(shotPng.toString("base64").slice(0, 64)), false, "screenshot base64 must not be duplicated in the text block");
+    pass("phonebridge_screen: returns screenshot image block + accessibility snapshot (app/nodes/bounds)");
+
+    r = await call("phonebridge_screen", { includeImage: false, maxNodes: 5 });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.res.content.length, 1);
+    assert.equal(r.res.content[0].type, "text");
+    assert.equal(r.payload.screenshot, null);
+    assert.equal(r.payload.nodes.length, 5);
+    assert.equal(r.payload.nodeCount, 23);
+    assert.equal(r.payload.nodesTruncated, true);
+    pass("phonebridge_screen includeImage=false maxNodes=5: tree only, truncated flag");
+
+    r = await call("phonebridge_screen", { includeImage: true, maxEdge: 320 });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.res.content[0].type, "image");
+    const smallShot = JSON.parse(r.res.content[1].text);
+    assert.equal(Math.max(smallShot.screenshot.width, smallShot.screenshot.height), 320);
+    pass("phonebridge_screen maxEdge=320: screenshot downscaled");
+
+    r = await call("phonebridge_control", { action: "tap", x: 120, y: 340 });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true);
+    assert.equal(r.payload.action, "tap");
+    assert.equal(typeof r.payload.performedAtMs, "number");
+    r = await call("phonebridge_control", { action: "swipe", x: 540, y: 1800, x2: 540, y2: 600, durationMs: 300 });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.action, "swipe");
+    r = await call("phonebridge_control", { action: "key", key: "back" });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.action, "key");
+    r = await call("phonebridge_control", { action: "set_text", text: "来自 MCP" });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.action, "set_text");
+    r = await call("phonebridge_control", { action: "tap", x: 120 });
+    assert.equal(r.isError, true);
+    assert.equal(r.payload.error.code, "bad_request");
+    pass("phonebridge_control: MCP tap/swipe/key/set_text + conditional parameter validation");
+
+    // raw protocol: invalid param -> 400; screen disabled -> 403 screen_disabled
+    const badScreen = await fetch(`${mock.url}/v1/screen?maxNodes=abc`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+    assert.equal(badScreen.status, 400);
+    assert.equal((await badScreen.json()).error.code, "bad_request");
+    const offScreenMock = await startMockPhone(phoneRoot, await freeUdpPort(), {
+      name: "NoScreen Phone",
+      screen: "off",
+      control: "off",
+      noDiscovery: true,
+    });
+    try {
+      const offInfo = await (await fetch(`${offScreenMock.url}/v1/info`, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+      assert.equal(offInfo.capabilities.screen, false);
+      const offRes = await fetch(`${offScreenMock.url}/v1/screen`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      assert.equal(offRes.status, 403);
+      assert.equal((await offRes.json()).error.code, "screen_disabled");
+      assert.equal(offInfo.capabilities.control, false);
+      const offControl = await fetch(`${offScreenMock.url}/v1/control`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify({ action: "key", key: "home" }),
+      });
+      assert.equal(offControl.status, 403);
+      assert.equal((await offControl.json()).error.code, "control_disabled");
+    } finally {
+      offScreenMock.child.kill();
+    }
+    pass("screen endpoint: invalid param -> 400, capability screen=false + 403 screen_disabled when off");
+    pass("control endpoint: capability control=false + 403 control_disabled when off");
 
     // phonebridge_read_text
     r = await call("phonebridge_read_text", { path: "/camera/notes.txt" });
@@ -513,6 +624,48 @@ async function main() {
       ["camera", "downloads", "docs", "inbox"],
     );
     pass("auto discovery: phonebridge_status + phonebridge_list_dir with no PHONEBRIDGE_URL");
+
+    // A URL saved during pairing is only a hint. When it is stale, discovery must
+    // recover automatically instead of pinning every later call to the old LAN IP.
+    await discClient.close();
+    discClient = null;
+    const staleHome = path.join(tmpBase, "stale-url-home");
+    await fsp.mkdir(path.join(staleHome, ".phonebridge"), { recursive: true });
+    await fsp.writeFile(path.join(staleHome, ".phonebridge", "config.json"), JSON.stringify({
+      clientId: "stale-url-smoke",
+      credentials: [{
+        phoneDeviceId: deviceId,
+        phoneName: "Smoke Phone",
+        phonePlatform: "mock",
+        token: TOKEN,
+        pairedAt: "2026-01-01T00:00:00Z",
+        url: "http://127.0.0.1:1",
+      }],
+    }));
+    discTransport = new StdioClientTransport({
+      command: process.execPath,
+      args: [path.join(PKG_DIR, "dist", "index.js")],
+      cwd: PKG_DIR,
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        PHONEBRIDGE_URL: "",
+        PHONEBRIDGE_TOKEN: "",
+        PHONEBRIDGE_WORKSPACE: workspace,
+        PHONEBRIDGE_DISCOVERY_PORT: String(discoveryPort),
+        PHONEBRIDGE_P2P: "off",
+        HOME: staleHome,
+        USERPROFILE: staleHome,
+      },
+    });
+    discClient = new Client({ name: "phonebridge-smoke-stale-url", version: "0.1.0" });
+    await discClient.connect(discTransport);
+    const staleStatus = JSON.parse((await discClient.callTool({ name: "phonebridge_status", arguments: {} })).content[0].text);
+    assert.equal(staleStatus.connected, true, JSON.stringify(staleStatus));
+    assert.equal(staleStatus.link.via, "udp");
+    assert.equal(staleStatus.link.url, mock.url);
+    assert.equal(staleStatus.device.id, deviceId);
+    pass("stale paired LAN URL is probed and automatically falls back to UDP/P2P discovery");
 
     // close the UDP-discovery client before the P2P / BLE fallback tests
     await discClient.close();
