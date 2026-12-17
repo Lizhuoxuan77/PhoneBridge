@@ -526,6 +526,55 @@ async function main() {
     assert.equal(r.payload.executed, 0);
     pass("phonebridge_automate: condition timeout returns failedStep without a control action");
 
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "tap", x: 120, y: 340 }],
+      returnSnapshot: "compact",
+      pollMs: 50,
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true, r.text);
+    assert.equal(r.payload.finalSettle.budgetMs, 800);
+    assert.equal(r.payload.finalSettle.quiet, true);
+    assert.ok(r.payload.finalSettle.samples >= 2, "final settle must sample until two identical trees");
+    assert.ok(r.payload.finalSettle.waitedMs >= 50, "final settle must wait at least the initial poll interval");
+    assert.equal(r.payload.screen.packageName, "com.example.notes");
+    pass("phonebridge_automate: final screenshot/snapshot after control without waitFor waits for a quiet tree");
+
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "tap", x: 120, y: 340 }],
+      returnSnapshot: "compact",
+      finalSettleMs: 0,
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true, r.text);
+    assert.equal(r.payload.finalSettle, undefined);
+    assert.equal(r.payload.screen.packageName, "com.example.notes");
+    pass("phonebridge_automate: finalSettleMs=0 disables the quiet wait");
+
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "tap", x: 120, y: 340 }, { action: "assert", target: { viewId: "com.example.notes:id/missing" } }],
+      maxNodes: 5,
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, false);
+    assert.equal(r.payload.error.code, "assertion_failed");
+    assert.ok(r.payload.error.message.includes("truncated"), r.payload.error.message);
+    assert.ok(r.payload.error.message.includes("increase maxNodes"), r.payload.error.message);
+    assert.equal(r.payload.final.nodesTruncated, true);
+    pass("phonebridge_automate: truncated tree surfaces hint on assertion failure and in final summary");
+
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "tap", target: { viewId: "com.example.notes:id/missing" } }],
+      maxNodes: 5,
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, false);
+    assert.equal(r.payload.error.code, "target_not_found");
+    assert.ok(r.payload.error.message.includes("increase maxNodes"), r.payload.error.message);
+    pass("phonebridge_automate: truncated tree surfaces hint on target_not_found");
+
     r = await call("phonebridge_screen", { includeImage: false, clickableOnly: true, includeWindows: false, nodes: "all" });
     assert.equal(r.isError, false, r.text);
     assert.equal(r.payload.windows.length, 0);

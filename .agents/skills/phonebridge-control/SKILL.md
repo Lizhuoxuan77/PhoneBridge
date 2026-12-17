@@ -5,76 +5,66 @@ description: Use PhoneBridge MCP for low-latency Android phone control, especial
 
 # PhoneBridge 低延迟操控
 
-目标是缩短“用户指令 → 执行完成”的时间。目标明确时只规划一次，随后立即调用工具；不要为了稳妥重复观察或逐步重新分析。安全来自提交前的有效断言和用户授权，不来自额外的模型往返。
+唯一目标：从用户指令到执行完成最短时间。安全靠提交前 `assert` 和用户授权，不靠多想、多看、多轮。
 
-## 先做一次模式判断
+## 硬规则（违反即错）
 
-| 场景 | 默认动作 |
-|---|---|
-| 已知按钮、输入框、返回、应用入口等确定性 UI | 直接用一个 `phonebridge_automate` 完成后续步骤；通常 `returnScreen:"never"`、`returnSnapshot:"none"` |
-| 当前界面未知，无法形成语义计划 | 最多先取一次快照；UI 树足够时 `includeImage:false`，随后立即执行 |
-| 游戏、拖动、列表惯性等动态画面 | 一张快照只预测未来约 0.3–1.5 秒，执行 1–5 个短动作，通常 `returnScreen:"final"` |
-| 弹窗、权限、拨号、支付、发送、删除等难撤销操作 | 遵守原始授权；在关键提交前用最新状态或同一流程中的 `assert` 核对目标，再以 `commit:true` 提交 |
-| 工具失败、目标不唯一、意外弹窗或画面不符 | 停止当前批次；只针对错误获取一次紧凑快照并重新定位，不原样重试 |
+1. **先调用，后说话**：收到指令后的第一条输出必须是工具调用，禁止先写分析、计划或确认语。
+2. **0 分析段落**：工具间不输出推理文字；只在全部结束时用 ≤2 行报告结果。
+3. **一次成型**：确定性任务只允许 1 次 `phonebridge_automate` 调用完成；禁止"先点一下看看"。只有失败或动态画面才允许第二轮。
+4. **命中剧本直接抄**：下方速查表命中时，只替换参数，不重新设计流程。
+5. **不重复确认**：已连接就不调 `status`；已明确就不查能力；成功就不复查截图。
+6. **失败只修一次**：按返回的紧凑树改一个选择器重试；再失败就停下报告，不做全盘重新规划。
+7. **默认返回** `returnScreen:"never"`、`returnSnapshot:"none"`；只有必须看图时才 `includeImage:true` + `maxEdge:720`。
+8. **禁止**：`stable:true` 除非确实在等动画结束；长 `timeoutMs` 赌加载；`status/includeSnapshot` 反复探测。
 
-不要为了追求速度移除安全确认，也不要扩大用户给出的操作范围。
+## 通用失败模式（跨 App 原则，不写单 App 剧本）
 
-## 减少模型往返与固定开销
+1. **动作 ok ≠ 界面已更新**：`tap/key/control` 成功只代表指令送达，返回快照可能仍是旧屏。会引发转场的动作必须同 step 带 `waitFor`（目标特征、旧元素 `absent:true`，未知就用 `stable:true`）；`automate` 末尾请求截图/快照时自带安静等待（`finalSettleMs`，默认 800ms，`finalSettle.quiet=false` 说明预算内未稳定），中间步骤不受此保护。不要把旧屏当结果、也不要靠补截图确认——这类空转是时延最大来源。
+2. **树不完整是常态**：`nodesTruncated:true` 时"找不到/不存在"不成立，先提高 `maxNodes`（不低于默认 300，软键盘会挤掉应用节点）再看结论；`target_not_found`/`assertion_failed` 错误信息会提示树是否被截断。semantic `target_not_found` 最多换一次选择器，仍失败就按最近截图坐标操作 + `phonebridge_control set_text`，不要继续猜选择器。
+3. **写入动作是异步的**：`set_text` 返回成功不代表已渲染；下一步依赖其内容时先等 300–500ms 并截图确认一次，不要连续重发；软键盘逐键点只作 `set_text` 不可用时的最后兜底，不盲点键盘坐标。
+4. **信任分级**：语义断言 > 树字段 > 截图肉眼。负向结论（`absent`/没找到）只在 `nodesTruncated:false` 时可信。提交前 `assert` 目标身份，提交后 `waitFor` 或一次截图确认结果；中间步骤不必逐步截图。
+5. **信息按需取**：路径事先确定就串成一个 `automate` 一次跑完；只有下一步依赖当前画面时才单独 `screen/control`。每多一次往返都是净时延。
 
-- 确定性多步任务默认只提交一个自动流程；模型生成计划后，不在动作之间回收控制权。只有失败恢复或动态反馈才开启下一轮。
-- 已知 Home、返回、应用入口等导航不先截图。使用 `wait_for` 等待目标包名、Activity 或控件，避免立即截图读到旧界面后重复操作。
-- 当前会话已连接并知道设备时，不重复调用 `phonebridge_status`。
-- 默认不返回中间截图或完整 UI 树。`wait_for`、`assert` 和最终 Activity 已足够时，不再用截图重复确认。
-- 只有定位必须依赖图片时才请求截图；只有逐步调试时才用 `returnScreen:"each"`。结果快照用 `screenOptions` 限制 `maxEdge/maxNodes`，按需设置 `clickableOnly:true/includeWindows:false/nodes:"changed"`。
-- 连续感知超过约三轮时才启动 `phonebridge_screen_session`。读缓存用 `status + includeSnapshot:false`，画面快速变化且缓存过旧时直接取新快照。
-- 游戏没有可用 UI 树时用较小截图（常见 `maxEdge:720`）和 `maxNodes:20`。坐标按快照的物理 `width/height` 计算，不能直接使用缩放图片坐标。
-- 会话结束或用户中断后停止不再需要的 screen session。
+## 剧本速查表
 
-## 确定性流程与提交安全
-
-动作目标必须唯一。把导航、输入、断言、提交和结果等待放进同一流程，不在每一步后交回模型思考：
+**拨号**（先看当前是否已在拨号盘：已在则跳过第 1 步）：
 
 ```json
-{
-  "steps": [
-    {"action":"tap","target":{"desc":"Keypad"},"waitFor":{"target":{"viewId":"com.google.android.dialer:id/digits","editable":true}}},
-    {"action":"set_text","target":{"viewId":"com.google.android.dialer:id/digits"},"text":"1111112299"},
-    {"action":"assert","target":{"viewId":"com.google.android.dialer:id/digits","text":"1111112299"}},
-    {"action":"tap","target":{"viewId":"com.google.android.dialer:id/dialpad_voice_call_button"},"commit":true,"waitFor":{"activitySuffix":".InCallActivity"}}
-  ],
-  "returnScreen":"never",
-  "returnSnapshot":"none"
-}
+{"steps":[
+ {"action":"key","key":"home","timeoutMs":5000,"waitFor":{"packageName":"com.google.android.apps.nexuslauncher"}},
+ {"action":"tap","target":{"pkg":"com.google.android.apps.nexuslauncher","text":"Phone","clickable":true},"timeoutMs":8000,"waitFor":{"packageName":"com.google.android.dialer","stable":true}},
+ {"action":"set_text","target":{"viewId":"com.google.android.dialer:id/digits","editable":true},"text":"<号码>"},
+ {"action":"assert","target":{"viewId":"com.google.android.dialer:id/digits","text":"<号码>"}},
+ {"action":"tap","commit":true,"target":{"viewId":"com.google.android.dialer:id/dialpad_voice_call_button"},"timeoutMs":8000,"waitFor":{"activitySuffix":".InCallActivity"}}
+],"returnScreen":"never","returnSnapshot":"none"}
 ```
 
-`target_not_found` 或 `ambiguous_target` 时，根据失败返回的紧凑树补充选择器，不盲点。失败动作不自动重试；提交前保留必要断言和用户原始授权。
+注意：`set_text` 在 automate 里可能不生效（实测拨号盘未写入）；失败后改用 `phonebridge_control {"action":"set_text","text":"<号码>"}` 一次即可，它作用于已聚焦输入框。
 
-## 批次节奏与动态预测
+**打开 App**：`key:home` → `waitFor nexuslauncher` → `tap {pkg:nexuslauncher,text:"<App名>",clickable:true}` → `waitFor {packageName:"<包名>"}`。不要点设置里的应用名（会进 App info）。
 
-已知坐标的短动作序列用 `phonebridge_control_batch` 一次执行。`settleMs` 是动作后的电脑端等待，在下一动作或截图之前生效，不会发给手机；已知动画和操作间隔直接写进批次；需要页面就绪时优先用通用 `waitFor`（包名、Activity、目标存在/消失、stableFrames），不要立即取旧图：
+**桌面/返回/最近任务**：`phonebridge_control` 单次 `key`，不要 automate。
 
-```json
-{
-  "actions": [
-    {"action":"tap","x":640,"y":1360},
-    {"action":"set_text","text":"1111112299","settleMs":80}
-  ],
-  "returnScreen":"never"
-}
-```
+**截图看一眼**：`phonebridge_screen {includeImage:true,maxEdge:720,maxNodes:300}`，一次即可，不要连续截图。
 
-动态场景遵守以下规则：
+**设置开关**：先 `assert` `checked` 状态 → `tap` → `waitFor` `checked` 翻转；不确定控件状态就不点。
 
-1. **短预测，不长脚本。** 根据当前位置、移动方向和上一批结果推演下一小批，不把数秒后的画面当成确定事实。
-2. **给预测设通用保护。** 有会话时携带 `sessionId/planRevision`，优先 `basedOnState` 容忍无变化采样，按需添加 `contextHash/maxFrameAgeMs`；只有能给出合理绝对截止时间时才使用 `expiresAtMs`。过期默认停止整条预测链，不用 `continueOnExpired` 强行继续。出现 `stale_frame/stale_state/context_changed/plan_stale/action_expired` 时重新观察，不原样重放。
-3. **按反馈校正。** 先小幅度校准；连续两次偏离目标就缩短动作幅度，不继续盲目扫动或开火。
-4. **动作串行。** 当前 MCP 不提供真正的多点触控；动态游戏用短移动、短瞄准、短射击交替，避免长 `long_press` 阻塞下一动作。
-5. **失败即停。** 工具错误、前台包名/Activity 改变、意外弹窗、目标丢失、角色死亡或用户打断时停止预测链，不用更长批次碰运气。`cancel/stop` 会中断等待，但已发出的控制以 `controlExecuted:true` 为准，不能当作未执行。
-6. **省略无关可选字段。** 不为 action 填虚构默认坐标、key、文本、frame 或时间；短工具参数也是低延迟的一部分。自适应轮询默认开启，稳定画面无需手动高频 status。
+**写操作/删除/支付/发送**：提交前 `assert` 目标身份，动作标 `commit:true`，提交后 `waitFor` 成功锚点（Activity 切换或弹窗消失）。
 
-## 每轮思考预算
+**通用坐标兜底**：控件未暴露给无障碍树时（`target_not_found`），按最近截图坐标 `tap` 聚焦，再用 `phonebridge_control set_text` 写入。
 
-- 已明确：只判断一次“风险、完整批次、停止条件”，随后立即调用 MCP，不复述计划。
-- 工具成功：直接继续既定流程或简短报告结果，不重新分析整个任务。
-- 不确定或失败：只补充能改变下一动作的信息；不要重复读取已确认状态，不做无新信息的长推理。
-- 完成后简短报告实际结果，不把预测说成已经发生的事实。
+## 参数形状速查
+
+- `target` 仅限：`viewId/text/desc/hint/pkg/cls/clickable/editable/enabled/visible/focused/selected`，必须唯一匹配。
+- `timeoutMs` 是 step 顶层；`waitFor` 内只有 `packageName/activity/activitySuffix/target/stable/absent/stableFrames`。
+- `returnScreen/maxEdge/maxNodes` 只在顶层或 `screenOptions`。
+- 失败返回会强制附带全量树（含大量节点），只读其中 `viewId/text/bounds/pkg/activity`，忽略其余。
+
+## 动态场景（游戏/拖动/相机）
+
+1. 一张快照只预测 0.3–1.5 秒，执行 1–5 个短动作；短动作序列用 `phonebridge_control_batch`。
+2. 坐标按快照物理 `width/height` 换算；小图 `maxEdge:720`、`maxNodes:20`。
+3. 有会话时带 `sessionId/planRevision` + `basedOnState`；出现 `stale_* / context_changed / plan_stale` 立即停手重新观察，不重放。
+4. 连续两次偏离目标就缩短动作幅度；出现弹窗、Activity 变化、目标丢失即停批。
+5. 结束或被打断后清理不再需要的 screen session。

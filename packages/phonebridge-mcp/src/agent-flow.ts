@@ -68,6 +68,11 @@ export interface AgentFlowInput {
   maxEdge?: number;
   returnScreen: "never" | "final" | "on_error";
   returnSnapshot: "none" | "compact" | "full";
+  /**
+   * PC-only quiet-wait budget before the final observation when the last executed
+   * step was a control action without waitFor. 0 disables (default 800ms).
+   */
+  finalSettleMs?: number;
 }
 
 export interface FlowTransport {
@@ -135,6 +140,10 @@ export function validateFlowCondition(condition: FlowCondition, prefix = "condit
 export function validateAgentFlowInput(input: AgentFlowInput): void {
   if (input.steps.length < 1 || input.steps.length > 50) {
     throw new PhoneBridgeError("bad_request", "steps must contain between 1 and 50 items");
+  }
+  if (input.finalSettleMs !== undefined &&
+      (!Number.isInteger(input.finalSettleMs) || input.finalSettleMs < 0 || input.finalSettleMs > 5_000)) {
+    throw new PhoneBridgeError("bad_request", "finalSettleMs must be an integer between 0 and 5000");
   }
   for (const [index, step] of input.steps.entries()) {
     const prefix = "steps[" + index + "]";
@@ -228,7 +237,12 @@ export function semanticSignature(snapshot: ScreenSnapshot): string {
 
 function resolveUniqueTarget(snapshot: ScreenSnapshot, target: FlowTarget): ScreenNode {
   const matches = matchingNodes(snapshot, target);
-  if (matches.length === 0) throw new PhoneBridgeError("target_not_found", "no UI node matches target in the latest tree");
+  if (matches.length === 0) {
+    const hint = snapshot.nodesTruncated
+      ? ` (UI tree truncated: ${snapshot.nodes.length} of ${snapshot.nodeCount} nodes returned; increase maxNodes before concluding the target is absent)`
+      : "";
+    throw new PhoneBridgeError("target_not_found", "no UI node matches target in the latest tree" + hint);
+  }
   if (matches.length > 1) {
     const candidates = matches.slice(0, 5).map((node) => ({
       id: node.id,
@@ -259,8 +273,12 @@ function finalSummary(snapshot: ScreenSnapshot | null) {
     packageName: snapshot.packageName,
     activity: snapshot.activity,
     title: snapshot.title,
+    nodeCount: snapshot.nodeCount,
+    nodesTruncated: snapshot.nodesTruncated,
   } : null;
 }
+
+const DEFAULT_FINAL_SETTLE_MS = 800;
 
 /** Execute a complete UI plan inside the MCP process without per-action model turns. */
 export async function runAgentFlow(
@@ -338,7 +356,10 @@ export async function runAgentFlow(
         const snapshot = await capture(false);
         const condition = conditionFromStep(step);
         if (!conditionMatches(snapshot, condition)) {
-          throw new PhoneBridgeError("assertion_failed", "screen assertion failed: " + JSON.stringify(condition));
+          const hint = snapshot.nodesTruncated
+            ? ` (UI tree truncated: ${snapshot.nodes.length} of ${snapshot.nodeCount} nodes returned; increase maxNodes)`
+            : "";
+          throw new PhoneBridgeError("assertion_failed", "screen assertion failed" + hint + ": " + JSON.stringify(condition));
         }
       } else {
         if (step.target) {
@@ -405,9 +426,48 @@ export async function runAgentFlow(
   }
 
   let screenError: { code: string; message: string } | undefined;
+  let finalSettle: { waitedMs: number; budgetMs: number; quiet: boolean; samples: number } | undefined;
+  let settleFailed = false;
+  const needsFinalObservation = input.returnScreen === "final" || input.returnSnapshot !== "none";
+  if (needsFinalObservation && !observationFresh && executed > 0) {
+    const budgetMs = input.finalSettleMs ?? DEFAULT_FINAL_SETTLE_MS;
+    if (budgetMs > 0) {
+      const settleStartedAtMs = Date.now();
+      const deadline = Math.min(globalDeadline, settleStartedAtMs + budgetMs);
+      try {
+        const initialDelay = Math.max(0, Math.min(pollMs, deadline - Date.now()));
+        if (initialDelay > 0) await pause(initialDelay);
+        let previousSignature: string | null = null;
+        let samples = 0;
+        let quiet = false;
+        for (;;) {
+          const snapshot = await capture(false);
+          samples++;
+          const signature = semanticSignature(snapshot);
+          if (previousSignature !== null && signature === previousSignature) {
+            quiet = true;
+            break;
+          }
+          previousSignature = signature;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await pause(Math.max(0, Math.min(pollMs, remaining)));
+        }
+        finalSettle = { waitedMs: Date.now() - settleStartedAtMs, budgetMs, quiet, samples };
+      } catch (err) {
+        screenError = errorInfo(err);
+        settleFailed = true;
+      }
+    }
+  }
   try {
-    if (!observationFresh || input.returnScreen === "final" || input.returnSnapshot !== "none") {
-      await capture(input.returnScreen === "final");
+    if (!settleFailed) {
+      const settledWithoutImage = finalSettle?.quiet === true && input.returnScreen !== "final";
+      const needFinalCapture = input.returnScreen === "final" ||
+        (needsFinalObservation ? !settledWithoutImage : !observationFresh);
+      if (needFinalCapture) {
+        await capture(input.returnScreen === "final");
+      }
     }
   } catch (err) {
     screenError = errorInfo(err);
@@ -440,6 +500,7 @@ export async function runAgentFlow(
     final: finalSummary(lastSnapshot),
     screen: input.returnSnapshot === "none" && input.returnScreen === "never" ? null : lastSnapshot,
     screenError,
+    ...(finalSettle ? { finalSettle } : {}),
     durationMs: Date.now() - startedAtMs,
     completedAtMs: Date.now(),
   };

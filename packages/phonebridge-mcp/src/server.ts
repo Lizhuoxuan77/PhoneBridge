@@ -1104,7 +1104,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     {
       title: "Run a complete phone UI flow inside MCP",
       description:
-        "Prefer this for multi-step Android UI tasks: submit 1..50 steps and let the MCP process resolve fresh semantic targets, tap/type, wait for conditions and assert state without per-action model turns. Targets match exact viewId/text/desc/hint/pkg/cls plus optional flags; action targets must be unique. wait_for accepts packageName/activity/activitySuffix/target and optional stable=true. Control steps accept waitFor for post-action readiness. set_text with a target focuses the editable node automatically. assert checks state before critical actions. commit marks an externally visible action explicitly requested by the user; no failed action is automatically retried. returnScreen defaults never; on_error/final attach at most one screenshot. returnSnapshot defaults none; failures include a compact tree. Optional sessionId/planRevision/basedOnState provide cancellation and stale-state protection. HarmonyOS returns control_unsupported for control steps.",
+        "Prefer this for multi-step Android UI tasks: submit 1..50 steps and let the MCP process resolve fresh semantic targets, tap/type, wait for conditions and assert state without per-action model turns. Targets match exact viewId/text/desc/hint/pkg/cls plus optional flags; action targets must be unique. wait_for accepts packageName/activity/activitySuffix/target and optional stable=true. Control steps accept waitFor for post-action readiness. set_text with a target focuses the editable node automatically. assert checks state before critical actions. commit marks an externally visible action explicitly requested by the user; no failed action is automatically retried. returnScreen defaults never; on_error/final attach at most one final screenshot. When the last executed control step had no waitFor and a final screenshot/snapshot is requested, the runner waits for a quiet UI tree (two identical samples) up to finalSettleMs (default 800, 0 disables) and reports finalSettle. returnSnapshot defaults none; failures include a compact tree plus truncation hints when nodesTruncated. Optional sessionId/planRevision/basedOnState provide cancellation and stale-state protection. HarmonyOS returns control_unsupported for control steps.",
       inputSchema: {
         steps: z.array(z.object({
           action: z.enum(["tap", "long_press", "swipe", "key", "set_text", "wait_for", "assert"]),
@@ -1127,6 +1127,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
         screenOptions: z.object(SCREEN_VIEW_SHAPE).optional().describe("PC-side projection for the returned snapshot"),
         returnScreen: z.enum(["never", "final", "on_error"]).optional().describe("Screenshot mode (default never)"),
         returnSnapshot: z.enum(["none", "compact", "full"]).optional().describe("Final tree detail (default none; failures always include compact unless full is requested)"),
+        finalSettleMs: z.number().int().min(0).max(5_000).optional().describe("PC-only quiet-wait budget before the final screen/snapshot when the last control step had no waitFor (default 800, 0 disables)"),
         sessionId: z.string().min(1).optional(),
         planRevision: z.number().int().min(1).optional(),
         basedOnState: z.number().int().min(1).optional().describe("Require the session's current semantic stateId before starting"),
@@ -1149,6 +1150,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
           maxEdge: input.maxEdge,
           returnScreen,
           returnSnapshot,
+          finalSettleMs: input.finalSettleMs,
           sessionId: input.sessionId,
           planRevision: input.planRevision,
           basedOnState: input.basedOnState,

@@ -25,7 +25,7 @@ phonebridge/
 │  ├─ src/zip.ts                 # 解压手机端打包的 zip（store/deflate）
 │  ├─ src/workspace.ts           # 落盘、sha256、工作区边界、ifChanged 清单、zip 解包落盘
 │  ├─ src/mock-phone.ts          # 模拟手机（同协议：配对/索引/zip/inbox/写入审批/审计；--writes、--writable 等）
-│  └─ test/smoke.mjs             # 端到端 smoke 测试（83 项断言）
+│  └─ test/smoke.mjs             # 端到端 smoke 测试（87 项断言）
 └─ android/                      # 手机端伴侣 App（Kotlin + Jetpack Compose，7 个 Gradle 模块）
    ├─ app/                       # :app          Application/AppGraph 手工装配 · 权限/主题/图标 · Manifest 合并
    ├─ feature/link/              # :feature:link Compose UI：Home(MainActivity + HomeRoute + HomeScreen 四标签页[概览/共享/电脑/设置] + HomeModel + 配对/写入审批弹窗) + Picker(DirectoryPickerActivity + Route/Screen + DirectoryPickerState) + kit(Theme/EdgeToEdge)
@@ -60,7 +60,7 @@ npm run mock-phone -- --root ./mock-root --port 8787 --token devtoken
 #   界面快照：--screen on|off（默认 on；off 时 capabilities.screen=false，/v1/screen 返回 403 screen_disabled）
 #   电脑操控：--control on|off（默认 on；off 时 capabilities.control=false，/v1/control 返回 403 control_disabled）
 
-# 2) 自动化验收：会自己起 mock 手机 + 真实 MCP stdio 客户端，跑 83 项断言
+# 2) 自动化验收：会自己起 mock 手机 + 真实 MCP stdio 客户端，跑 87 项断言
 npm run smoke
 ```
 
@@ -146,7 +146,7 @@ npm run smoke
 {"action":"stop","sessionId":"screen-..."}
 ```
 
-`phonebridge_automate` 支持 `tap/long_press/swipe/key/set_text/wait_for/assert`。语义目标可按 `viewId/text/desc/hint/pkg/cls` 与可点击、可编辑、启用、可见、聚焦、选中状态组合匹配；动作目标必须唯一，执行时基于最新 UI 树计算坐标。`wait_for` 和动作后的 `waitFor` 默认每 120ms 轮询纯 UI 树，`stable:true` 要求连续两次匹配且语义树一致，`stableFrames` 可指定 1..20 个连续稳定样本；`target + absent:true` 用于等待节点消失；`set_text` 会自动点击目标并等待输入焦点。成功默认只返回完成数和最终页面摘要；执行失败返回 `ok:false`、`failedStep`、错误和紧凑 UI 树，`returnScreen:on_error` 可附一张失败截图。`commit` 用于标记用户明确要求的外部副作用动作，流程不会自动重试失败动作。
+`phonebridge_automate` 支持 `tap/long_press/swipe/key/set_text/wait_for/assert`。语义目标可按 `viewId/text/desc/hint/pkg/cls` 与可点击、可编辑、启用、可见、聚焦、选中状态组合匹配；动作目标必须唯一，执行时基于最新 UI 树计算坐标。`wait_for` 和动作后的 `waitFor` 默认每 120ms 轮询纯 UI 树，`stable:true` 要求连续两次匹配且语义树一致，`stableFrames` 可指定 1..20 个连续稳定样本；`target + absent:true` 用于等待节点消失；`set_text` 会自动点击目标并等待输入焦点。成功默认只返回完成数和最终页面摘要；执行失败返回 `ok:false`、`failedStep`、错误和紧凑 UI 树，`returnScreen:on_error` 可附一张失败截图。`commit` 用于标记用户明确要求的外部副作用动作，流程不会自动重试失败动作。最后一个控制步骤没有 `waitFor` 且请求了最终截图/快照时，执行器在最终采样前等待 UI 树安静（连续两次语义一致，默认最多 800ms，`finalSettleMs:0` 关闭）并在结果里给出 `finalSettle`；树被截断时 `target_not_found`/`assertion_failed` 的错误信息会提示提高 `maxNodes`，`final` 摘要带 `nodesTruncated`。
 
 批次/单动作可带 `settleMs`（0..10000）与通用 `waitFor`：后者支持 package/activity/activitySuffix、目标存在或消失、连续稳定帧及独立 timeout/poll。两者均在电脑端执行且可被会话 `cancel/stop` 即时中断；如果控制已发出而后条件失败或被取消，结果会明确 `controlExecuted:true`，不会误报为未执行。`settleMs` 不改变手势本身的 `durationMs`，这些字段均不进入手机协议。
 

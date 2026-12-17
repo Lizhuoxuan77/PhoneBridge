@@ -24,7 +24,7 @@ cd packages/phonebridge-mcp
 npm install
 npm run build                 # tsc -> dist/
 npm run mock:dev              # 起模拟手机（端口 8787，令牌 phonebridge-dev-token，演示数据 mock-root）
-npm run smoke                 # 端到端验收（自起 mock 手机 + MCP stdio 客户端；当前 83 项断言）
+npm run smoke                 # 端到端验收（自起 mock 手机 + MCP stdio 客户端；当前 87 项断言）
 node test/e2e-device.mjs      # 对真实/模拟器设备做端到端（需手动配置地址）
 ```
 
