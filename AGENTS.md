@@ -1,6 +1,6 @@
 # AGENTS.md
 
-面向在本仓库工作的 AI Agent / 开发者的操作指南。项目介绍与完整现状见 [`README.md`](README.md)，协议见 [`docs/protocol.md`](docs/protocol.md)，Android 分层规则见 [`docs/architecture.md`](docs/architecture.md)。
+面向在本仓库工作的 AI Agent / 开发者的操作指南。项目介绍与架构见 [`README.md`](README.md)，协议见 [`docs/protocol.md`](docs/protocol.md)，Android 分层规则见 [`docs/architecture.md`](docs/architecture.md)，完整限制与验证状态见 [`docs/limitations.md`](docs/limitations.md)，接入/工具细节见 [`docs/setup.md`](docs/setup.md) 与 [`docs/tools.md`](docs/tools.md)。
 
 ## 仓库构成
 
@@ -13,7 +13,7 @@
 
 三端实现同一套 HTTP `/v1` 协议：**改协议时必须同步** `docs/protocol.md`、`packages/phonebridge-mcp/src/`（含 `mock-phone.ts`）、`android/`、`harmony/`，并补对应测试。
 
-**功能同步硬约束**：任何 App 需求（新功能、交互、设置项、权限模型、协议路由等）**Android 与 HarmonyOS 两端必须同步实现**，不得只做一端。仅当某一端存在技术上确实无法实现的限制时（如系统 API 缺失、权限模型不支持），才允许该端缺席，且必须：① 在另一端实现的同时于 `README.md`「当前限制」和本文件「已知边界」中写明原因；② 在代码中做明确的降级或拒绝路径（如返回对应错误码/`capabilities.*=false`），不能静默失败；③ 在 `.workbuddy/memory` 日志中记录。不能以「工作量大 / 留待后续」为由单端交付。
+**功能同步硬约束**：任何 App 需求（新功能、交互、设置项、权限模型、协议路由等）**Android 与 HarmonyOS 两端必须同步实现**，不得只做一端。仅当某一端存在技术上确实无法实现的限制时（如系统 API 缺失、权限模型不支持），才允许该端缺席，且必须：① 在另一端实现的同时于 [`docs/limitations.md`](docs/limitations.md) 和本文件「已知边界」中写明原因；② 在代码中做明确的降级或拒绝路径（如返回对应错误码/`capabilities.*=false`），不能静默失败；③ 在 `.workbuddy/memory` 日志中记录。不能以「工作量大 / 留待后续」为由单端交付。
 
 ## 常用命令
 
@@ -46,7 +46,7 @@ cd android
 ```bash
 cd harmony
 node tests/run-tests.mjs                   # Node 协议/模型/权限单测（36 项）
-# 构建 HAP（DevEco 实际安装路径为 C:/Program Files/Huawei/DevEco Studio，README 中 D:/deveco 已过时）
+# 构建 HAP（DevEco 实际安装路径通常为 C:/Program Files/Huawei/DevEco Studio）
 node "C:/Program Files/Huawei/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
   --mode module -p product=default -p module=entry@default -p buildMode=debug --no-daemon
 ```
@@ -60,7 +60,7 @@ node "C:/Program Files/Huawei/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembl
 - **Harmony 端**：`ets/phonebridge/protocol/` 放纯逻辑（不依赖系统 API，Node 侧可测），`lan/ nearby/ service/ storage/ model/ ui/` 分层；可直接在 Node 单测里验证的逻辑都放 `protocol/`。
 - **协议与安全**：写操作默认关闭，仅根 `writable=true` 可写，且需手机审批；删除进 `.phonebridge-trash/<ts>/`；不暴露 App 选中目录之外的路径；不记录/返回令牌。响应/错误码变更同步 `docs/protocol.md`。
 - **测试**：行为改动必须跑对应端测试（PC `npm run smoke`；Android `:core:protocol:test` + `assembleDebug`；Harmony `node tests/run-tests.mjs` + `assembleHap`）。mock-phone 是协议参考实现，新路由先在 mock 实现并补进 smoke。
-- **文档**：改动影响使用方式或能力清单时同步更新 `README.md`；重要决策/实现记录追加到 `.workbuddy/memory/YYYY-MM-DD.md`。
+- **文档**：改动影响使用方式或能力清单时同步更新 `README.md`（只留总览，细节进 `docs/setup.md` / `docs/tools.md` / `docs/limitations.md`）；重要决策/实现记录追加到 `.workbuddy/memory/YYYY-MM-DD.md`。
 
 ## 已知边界与易踩坑
 

@@ -7,7 +7,7 @@
 > 同样的 UDP 发现（8788）与 BLE 广播/GATT 会合报文（字节级兼容）、同样的 Wi-Fi P2P Group Owner 角色。
 > 配对：`PairingKdf`（纯逻辑 HMAC/HKDF/SAS/Base64）+ `PairingCrypto`（cryptoFramework ECC256/AES256-GCM）+ `PairingManager`；
 > 前台应用内弹窗、后台高优先级通知（允许/拒绝动作），首页含「已配对电脑」；设置中的「开发者选项」集中提供手动连接、链路状态、日志与脱敏诊断复制。
-> 尚未实现：`/v1/fs/thumbnail`（返回 404，电脑端会提示改用 `phonebridge_fetch`）、扫码配对（已有电脑本地配对页）。
+> 尚未实现：扫码配对（已有电脑本地配对页）；界面快照只有截图、无 UI 树，也不支持电脑手势操控。
 
 ## 能访问什么（先看这段）
 
@@ -179,7 +179,7 @@ read_text / fetch` 并核对 sha256 与只读错误。
 ## 限制（诚实清单）
 
 - 同 Android 端 P0：明文 HTTP + Bearer 令牌，仅限同一可信局域网；写入默认关闭、逐次审批；未做 TLS/mDNS/扫码配对。
-- `/v1/fs/thumbnail` 未实现（返回 404）。
+- `/v1/fs/thumbnail` 已实现（`@ohos.image` 解码压缩 JPEG ≤300KB，模拟器实测通过）；界面快照仅截图（`nodes` 为空，三方应用无无障碍节点树与手势注入）。
 - 手机上通常只有你添加的可访问文件夹根（或迁移来的旧 `/files`）；之前导入副本的做法已改为「文件夹选择器 + 持久授权 + 实时访问」。
   是否出现 `/download`、`/documents` 取决于设备是否支持 `FolderObtain`。
 - 从多任务界面划掉应用可能触发系统取消长时任务（平台行为），请在后台保留应用；把 PhoneBridge 设为电池「无限制」更稳。
