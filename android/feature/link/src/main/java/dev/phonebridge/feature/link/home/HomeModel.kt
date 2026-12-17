@@ -50,7 +50,7 @@ fun buildHomeModel(
             if (status.wakeLockHeld) append(" · CPU 保持唤醒，锁屏不掉线")
         }
         error != null -> "启动失败：$error"
-        roots.isEmpty() -> "先添加共享目录，再启动服务"
+        roots.isEmpty() -> "未选择共享目录，启动后仅开放收件箱"
         else -> "已配置 ${roots.size} 个共享目录，点击下方按钮启动服务"
     }
     val endpointsText = when {
@@ -68,7 +68,7 @@ fun buildHomeModel(
         detail = detail,
         showWakeChip = running && status.wakeLockHeld,
         mainText = if (running) "断开连接" else "启动服务",
-        mainEnabled = running || roots.isNotEmpty(),
+        mainEnabled = true,
         endpointsText = endpointsText,
         endpointsActive = running,
     )

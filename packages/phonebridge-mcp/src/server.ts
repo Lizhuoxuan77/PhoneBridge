@@ -13,11 +13,16 @@ import {
   type ApprovalResult,
   type Entry,
   type SearchResult,
+  type ScreenOptions,
+  type ScreenSnapshot,
   type WriteSubmitResult,
 } from "./link/link.js";
 import { decryptSealedToken, pollPairing, requestPairing, type PairingSession, type PairStatusResult } from "./link/pairing.js";
 import { joinP2p, releaseP2p } from "./link/p2p.js";
 import { startPairPage, type PairPageHandle } from "./pair-page.js";
+import { AgentSessionManager, validateControlCommand, type AgentControlAction } from "./agent-session.js";
+import type { AgentFlowStep } from "./agent-flow.js";
+import { projectScreen, type ProjectedScreenSnapshot, type ScreenViewOptions } from "./agent-screen.js";
 import {
   extractZipToWorkspace,
   fetchToWorkspace,
@@ -43,6 +48,104 @@ interface ImageToolResult {
   isError?: boolean;
 }
 
+const screenMeta = (snap: ScreenSnapshot): ScreenSnapshot => ({
+  ...snap,
+  screenshot: snap.screenshot ? {
+    mime: snap.screenshot.mime,
+    width: snap.screenshot.width,
+    height: snap.screenshot.height,
+    bytes: snap.screenshot.bytes,
+  } : null,
+});
+
+const withScreens = (payload: unknown, screens: Array<ScreenSnapshot | null | undefined>): ToolResult => {
+  const content: ImageToolResult["content"] = [{ type: "text", text: JSON.stringify(payload, null, 2) }];
+  for (const snap of screens) {
+    const shot = snap?.screenshot;
+    if (shot?.data) content.push({ type: "image", data: shot.data, mimeType: shot.mime });
+  }
+  return { content } as ToolResult;
+};
+
+const compactScreenMeta = (snap: ScreenSnapshot, limit = 30) => {
+  const projected = snap as Partial<ProjectedScreenSnapshot>;
+  return {
+    capturedAtMs: snap.capturedAtMs,
+    platform: snap.platform,
+    width: snap.width,
+    height: snap.height,
+    orientation: snap.orientation,
+    packageName: snap.packageName,
+    activity: snap.activity,
+    title: snap.title,
+    nodeCount: snap.nodeCount,
+    nodesTruncated: snap.nodesTruncated,
+    accessibility: snap.accessibility,
+    errors: snap.errors,
+    nodes: projected.projection ? snap.nodes.slice(0, limit) : snap.nodes.filter((node) =>
+      node.clickable || node.longClickable || node.editable || node.scrollable ||
+      node.focused || node.selected || node.text || node.desc || node.hint
+    ).slice(0, limit),
+    ...(projected.projection ? { projection: projected.projection, removedNodes: projected.removedNodes } : {}),
+    screenshot: snap.screenshot ? {
+      mime: snap.screenshot.mime,
+      width: snap.screenshot.width,
+      height: snap.screenshot.height,
+      bytes: snap.screenshot.bytes,
+    } : null,
+  };
+};
+
+const CONTROL_COMMAND_SHAPE = {
+  action: z.enum(["tap", "long_press", "swipe", "key", "set_text"]).describe("Control action to execute"),
+  x: z.number().min(0).max(20_000).optional().describe("Start X in physical screen pixels; required for tap/long_press/swipe"),
+  y: z.number().min(0).max(20_000).optional().describe("Start Y in physical screen pixels; required for tap/long_press/swipe"),
+  x2: z.number().min(0).max(20_000).optional().describe("End X in physical screen pixels; required for swipe"),
+  y2: z.number().min(0).max(20_000).optional().describe("End Y in physical screen pixels; required for swipe"),
+  durationMs: z.number().int().min(50).max(10_000).optional().describe("Gesture duration in milliseconds"),
+  key: z.enum(["back", "home", "recents", "notifications", "quick_settings"]).optional().describe("System key; required when action=key"),
+  text: z.string().max(4096).optional().describe("Replacement text for the focused editable input; required when action=set_text"),
+};
+
+const FLOW_TARGET_SCHEMA = z.object({
+  viewId: z.string().min(1).optional(),
+  text: z.string().optional(),
+  desc: z.string().optional(),
+  hint: z.string().optional(),
+  pkg: z.string().min(1).optional(),
+  cls: z.string().min(1).optional(),
+  clickable: z.boolean().optional(),
+  editable: z.boolean().optional(),
+  enabled: z.boolean().optional(),
+  visible: z.boolean().optional(),
+  focused: z.boolean().optional(),
+  selected: z.boolean().optional(),
+});
+const FLOW_CONDITION_SHAPE = {
+  packageName: z.string().min(1).optional(),
+  activity: z.string().min(1).optional(),
+  activitySuffix: z.string().min(1).optional(),
+  target: FLOW_TARGET_SCHEMA.optional(),
+  stable: z.boolean().optional().describe("Require two consecutive matching, unchanged UI tree samples"),
+  absent: z.boolean().optional().describe("Match target absence instead of presence; requires target"),
+  stableFrames: z.number().int().min(1).max(20).optional().describe("Consecutive matching, unchanged samples required (overrides stable)"),
+};
+const SCREEN_VIEW_SHAPE = {
+  clickableOnly: z.boolean().optional().describe("Return only actionable nodes in model output (default false)"),
+  includeWindows: z.boolean().optional().describe("Include window metadata in model output (default true)"),
+  nodes: z.enum(["all", "changed"]).optional().describe("all returns the current tree; changed returns nodes changed since the previous snapshot returned on this device"),
+};
+const SCREEN_OPTIONS_SHAPE = {
+  includeImage: z.boolean().optional(),
+  maxEdge: z.number().int().min(320).max(2048).optional(),
+  maxNodes: z.number().int().min(1).max(1000).optional(),
+  ...SCREEN_VIEW_SHAPE,
+};
+const WAIT_CONDITION_SHAPE = {
+  ...FLOW_CONDITION_SHAPE,
+  timeoutMs: z.number().int().min(1).max(30_000).optional(),
+  pollMs: z.number().int().min(25).max(5_000).optional(),
+};
 const ok = (payload: unknown): ToolResult => ({
   content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
 });
@@ -97,7 +200,27 @@ function hintFor(code: string): string | undefined {
     case "control_failed":
     case "control_timeout":
       return "Android could not complete the control action. Take a fresh phonebridge_screen snapshot, verify the coordinates and foreground app, then retry once.";
-    case "screen_disabled":
+    case "session_not_found":
+      return "Start a phonebridge_screen_session first, or use the sessionId returned by a currently running session.";
+    case "session_stopped":
+      return "This perception session is stopped. Start a new phonebridge_screen_session and use its new sessionId and revision.";
+    case "plan_stale":
+    case "batch_cancelled":
+      return "Read phonebridge_screen_session status for the current revision and latest frame, then rebuild the remaining actions.";
+    case "stale_frame":
+      return "The screen advanced after the plan was created. Read the latestFrame.frameId and snapshot, then recalculate coordinates before retrying.";
+    case "stale_state":
+      return "The semantic UI state changed after the plan was created. Read the latestFrame.stateId and snapshot, then rebuild the action.";
+    case "target_not_found":
+    case "ambiguous_target":
+    case "target_not_actionable":
+      return "The automation target could not be used safely. Inspect the returned compact screen, add more specific selectors, or choose a visible enabled node.";
+    case "wait_timeout":
+    case "assertion_failed":
+    case "flow_timeout":
+      return "The UI did not reach the expected state. Inspect failedStep and the returned compact screen before submitting a revised flow; commit actions are not retried automatically.";
+    case "action_expired":
+      return "The action TTL elapsed before execution. Issue a fresh action with a later expiresAtMs, or omit it for non-time-sensitive work.";    case "screen_disabled":
       return "The phone's accessibility service is not enabled/connected. On the phone open PhoneBridge → 设置 → 界面快照（无障碍）→ 开启无障碍服务，然后重试 phonebridge_screen. Pass includeImage:false if you only need the UI structure (no screenshot).";
     case "write_pending":
       return "The phone has not decided yet. Make sure the PhoneBridge app is open (or notifications allowed) and the user approves the request, then retry the same tool call.";
@@ -330,6 +453,17 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     }
   };
 
+  const agentSessions = new AgentSessionManager({
+    screen: (device, options) => withLink((link) => link.screen(options), device),
+    control: (device, command) => withLink((link) => link.control(command), device),
+  });
+  const lastReturnedScreens = new Map<string, ScreenSnapshot>();
+  const presentScreen = (device: string | undefined, snapshot: ScreenSnapshot, options?: ScreenViewOptions) => {
+    const key = device ?? "default";
+    const projected = projectScreen(snapshot, lastReturnedScreens.get(key) ?? null, options);
+    lastReturnedScreens.set(key, { ...snapshot, screenshot: null });
+    return projected;
+  };
   /**
    * Submit one write request and wait for the phone's decision (202 pending →
    * poll /v1/fs/approval until approved/denied/expired/failed).
@@ -872,22 +1006,24 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     {
       title: "See what is currently on the phone screen",
       description:
-        "Capture the phone's CURRENT screen so you can understand what the user is looking at: returns an MCP image content block (screenshot, JPEG/PNG) plus a JSON accessibility snapshot — foreground app package/activity/title, screen size, window list, and a flat list of visible UI nodes with text/contentDescription/hint, viewId, class, bounds [left,top,right,bottom], and clickable/editable/scrollable/checked/selected/enabled flags. Requires the phone's accessibility service to be enabled (PhoneBridge → 设置 → 界面快照（无障碍））; if it is off the call fails with screen_disabled. Use includeImage:false for a fast text-only tree (smaller payload), maxEdge (320..2048, default 1080) to control screenshot size, maxNodes (1..1000, default 300) to cap the tree (nodesTruncated tells whether nodes were cut). This captures a snapshot only — it does not tap, type or modify anything on the phone.",
+        "Capture the phone's CURRENT screen so you can understand what the user is looking at: returns an MCP image content block (screenshot, JPEG/PNG) plus a JSON accessibility snapshot — foreground app package/activity/title, screen size, window list, and a flat list of visible UI nodes with text/contentDescription/hint, viewId, class, bounds [left,top,right,bottom], and clickable/editable/scrollable/checked/selected/enabled flags. Requires the phone's accessibility service to be enabled (PhoneBridge → 设置 → 界面快照（无障碍））; if it is off the call fails with screen_disabled. Use includeImage:false for a fast text-only tree (smaller payload), maxEdge (320..2048, default 1080) to control screenshot size, maxNodes (1..1000, default 300) to cap the tree (nodesTruncated tells whether nodes were cut). clickableOnly, includeWindows=false and nodes=changed reduce model output without changing the phone protocol. This captures a snapshot only — it does not tap, type or modify anything on the phone.",
       inputSchema: {
         includeImage: z.boolean().optional().describe("Include the screenshot image block (default true); false returns only the accessibility UI tree"),
         maxEdge: z.number().int().min(320).max(2048).optional().describe("Longest side of the screenshot in pixels (default 1080)"),
         maxNodes: z.number().int().min(1).max(1000).optional().describe("Max accessibility nodes to return (default 300)"),
+        ...SCREEN_VIEW_SHAPE,
         device: DEVICE_SCHEMA,
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ includeImage, maxEdge, maxNodes, device }) => {
+    async ({ includeImage, maxEdge, maxNodes, clickableOnly, includeWindows, nodes, device }) => {
       try {
         const snap = await withLink((l) => l.screen({ includeImage, maxEdge, maxNodes }), device);
+        const presented = presentScreen(device, snap, { clickableOnly, includeWindows, nodes });
         const shot = snap.screenshot;
         const imageData = shot?.data;
         const meta = {
-          ...snap,
+          ...presented,
           screenshot: shot
             ? { mime: shot.mime, width: shot.width, height: shot.height, bytes: shot.bytes }
             : null,
@@ -910,49 +1046,270 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
   );
 
   server.registerTool(
-    "phonebridge_control",
+    "phonebridge_screen_session",
     {
-      title: "Control the Android phone with accessibility gestures",
+      title: "Run a persistent screen perception session",
       description:
-        "Perform one remote-control action on the phone through Android accessibility: tap, long_press, swipe, key (back/home/recents/notifications/quick_settings), or set_text. Use phonebridge_screen first and derive coordinates from nodes[].bounds=[left,top,right,bottom] (center=(left+right)/2,(top+bottom)/2); take another screenshot afterwards to verify the result. set_text replaces the currently focused editable field, so tap the input first. Requires both the PhoneBridge accessibility service and the separate App setting 设置 → 电脑访问权限 → 允许电脑操控 (default off). Android only; HarmonyOS returns control_unsupported.",
+        "Start a PC-side resident screen session that polls the existing /v1/screen endpoint and shares the per-device execution lock with batches/flows. frameId increments for every sample; stateId increments only for semantic UI changes, so basedOnState is not invalidated by unchanged polls. The session caches only the latest frame plus 20 tree diffs. start returns the first frame; status reads the cache without another phone request; cancel increments revision to invalidate queued batches/flows; stop ends polling. Adaptive polling is on by default: stable UI slows sampling, changes accelerate it and errors back off within minIntervalMs/maxIntervalMs. includeImage controls whether frames contain screenshots (default false). Uses existing phone routes on Android and HarmonyOS within their screen capabilities; not a video stream or physical-touch takeover detector.",
       inputSchema: {
-        action: z.enum(["tap", "long_press", "swipe", "key", "set_text"]).describe("Control action to execute"),
-        x: z.number().min(0).max(20_000).optional().describe("Start X in physical screen pixels; required for tap/long_press/swipe"),
-        y: z.number().min(0).max(20_000).optional().describe("Start Y in physical screen pixels; required for tap/long_press/swipe"),
-        x2: z.number().min(0).max(20_000).optional().describe("End X in physical screen pixels; required for swipe"),
-        y2: z.number().min(0).max(20_000).optional().describe("End Y in physical screen pixels; required for swipe"),
-        durationMs: z.number().int().min(50).max(10_000).optional().describe("Gesture duration: long_press 100..10000 (default 700), swipe 50..5000 (default 300)"),
-        key: z.enum(["back", "home", "recents", "notifications", "quick_settings"]).optional().describe("System key; required when action=key"),
-        text: z.string().max(4096).optional().describe("Replacement text for the focused editable input; required when action=set_text"),
+        action: z.enum(["start", "status", "cancel", "stop"]),
+        sessionId: z.string().min(1).optional().describe("Required for status/cancel/stop"),
+        intervalMs: z.number().int().min(50).max(30_000).optional().describe("Requested polling interval after the previous capture finishes (default 500)"),
+        adaptive: z.boolean().optional().describe("Adapt polling to UI changes and errors (default true)"),
+        minIntervalMs: z.number().int().min(50).max(30_000).optional(),
+        maxIntervalMs: z.number().int().min(50).max(30_000).optional(),
+        includeImage: z.boolean().optional().describe("start: retain screenshots in frames (default false); status/cancel/stop: return the cached image block (default false)"),
+        maxEdge: z.number().int().min(320).max(2048).optional(),
+        maxNodes: z.number().int().min(1).max(1000).optional(),
+        ...SCREEN_VIEW_SHAPE,
+        includeSnapshot: z.boolean().optional().describe("status: include the latest full snapshot (default true); false returns only frame metadata and diffs"),
+        historyLimit: z.number().int().min(0).max(20).optional().describe("Number of recent tree diffs (default 3, max 20)"),
         device: DEVICE_SCHEMA,
       },
-      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ action, x, y, x2, y2, durationMs, key, text, device }) => {
+    async (input) => {
       try {
-        if ((action === "tap" || action === "long_press" || action === "swipe") && (x === undefined || y === undefined)) {
-          throw new PhoneBridgeError("bad_request", `action=${action} requires x and y`);
+        if (input.action !== "start" && !input.sessionId) {
+          throw new PhoneBridgeError("bad_request", `action=${input.action} requires sessionId`);
         }
-        if (action === "swipe" && (x2 === undefined || y2 === undefined)) {
-          throw new PhoneBridgeError("bad_request", "action=swipe requires x2 and y2");
-        }
-        if (action === "key" && key === undefined) {
-          throw new PhoneBridgeError("bad_request", "action=key requires key");
-        }
-        if (action === "set_text" && text === undefined) {
-          throw new PhoneBridgeError("bad_request", "action=set_text requires text (an empty string is allowed)");
-        }
-        const result = await withLink(
-          (link) => link.control({ action, x, y, x2, y2, durationMs, key, text }),
-          device,
-        );
-        return ok(result);
+        const status = input.action === "start"
+          ? await agentSessions.start(input)
+          : input.action === "status"
+            ? agentSessions.status(input.sessionId!, {
+                includeSnapshot: input.includeSnapshot,
+                historyLimit: input.historyLimit,
+              })
+            : input.action === "cancel"
+              ? agentSessions.cancel(input.sessionId!)
+              : agentSessions.stop(input.sessionId!);
+        const snapshot = status.latestFrame?.snapshot ?? null;
+        const presented = snapshot ? presentScreen(input.device, snapshot, input) : null;
+        const payload = {
+          ...status,
+          latestFrame: status.latestFrame ? {
+            ...status.latestFrame,
+            snapshot: presented ? screenMeta(presented) : null,
+          } : null,
+        };
+        return withScreens(payload, input.includeImage === true ? [snapshot] : []);
       } catch (err) {
         return fail(err);
       }
     },
   );
 
+  server.registerTool(
+    "phonebridge_automate",
+    {
+      title: "Run a complete phone UI flow inside MCP",
+      description:
+        "Prefer this for multi-step Android UI tasks: submit 1..50 steps and let the MCP process resolve fresh semantic targets, tap/type, wait for conditions and assert state without per-action model turns. Targets match exact viewId/text/desc/hint/pkg/cls plus optional flags; action targets must be unique. wait_for accepts packageName/activity/activitySuffix/target and optional stable=true. Control steps accept waitFor for post-action readiness. set_text with a target focuses the editable node automatically. assert checks state before critical actions. commit marks an externally visible action explicitly requested by the user; no failed action is automatically retried. returnScreen defaults never; on_error/final attach at most one screenshot. returnSnapshot defaults none; failures include a compact tree. Optional sessionId/planRevision/basedOnState provide cancellation and stale-state protection. HarmonyOS returns control_unsupported for control steps.",
+      inputSchema: {
+        steps: z.array(z.object({
+          action: z.enum(["tap", "long_press", "swipe", "key", "set_text", "wait_for", "assert"]),
+          ...FLOW_CONDITION_SHAPE,
+          waitFor: z.object(FLOW_CONDITION_SHAPE).optional().describe("Condition to await after this control action"),
+          timeoutMs: z.number().int().min(1).max(30_000).optional().describe("Post-action/wait timeout in ms (default 5000)"),
+          x: z.number().min(0).max(20_000).optional(),
+          y: z.number().min(0).max(20_000).optional(),
+          x2: z.number().min(0).max(20_000).optional(),
+          y2: z.number().min(0).max(20_000).optional(),
+          durationMs: z.number().int().min(50).max(10_000).optional(),
+          key: z.enum(["back", "home", "recents", "notifications", "quick_settings"]).optional(),
+          text: z.string().max(4096).optional().describe("Replacement text for action=set_text"),
+          commit: z.boolean().optional().describe("Mark an externally visible/non-idempotent action explicitly requested by the user"),
+        })).min(1).max(50),
+        timeoutMs: z.number().int().min(100).max(120_000).optional().describe("Global flow timeout (default 15000)"),
+        pollMs: z.number().int().min(50).max(1000).optional().describe("Tree-only condition polling interval (default 120)"),
+        maxNodes: z.number().int().min(1).max(1000).optional().describe("Maximum UI nodes per tree sample (default 300)"),
+        maxEdge: z.number().int().min(320).max(2048).optional(),
+        screenOptions: z.object(SCREEN_VIEW_SHAPE).optional().describe("PC-side projection for the returned snapshot"),
+        returnScreen: z.enum(["never", "final", "on_error"]).optional().describe("Screenshot mode (default never)"),
+        returnSnapshot: z.enum(["none", "compact", "full"]).optional().describe("Final tree detail (default none; failures always include compact unless full is requested)"),
+        sessionId: z.string().min(1).optional(),
+        planRevision: z.number().int().min(1).optional(),
+        basedOnState: z.number().int().min(1).optional().describe("Require the session's current semantic stateId before starting"),
+        contextHash: z.string().min(1).optional(),
+        maxFrameAgeMs: z.number().int().min(1).max(60_000).optional(),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async (input) => {
+      try {
+        const returnScreen = input.returnScreen ?? "never";
+        const returnSnapshot = input.returnSnapshot ?? "none";
+        const flow = await agentSessions.executeFlow({
+          steps: input.steps as AgentFlowStep[],
+          device: input.device,
+          timeoutMs: input.timeoutMs,
+          pollMs: input.pollMs,
+          maxNodes: input.maxNodes,
+          maxEdge: input.maxEdge,
+          returnScreen,
+          returnSnapshot,
+          sessionId: input.sessionId,
+          planRevision: input.planRevision,
+          basedOnState: input.basedOnState,
+          contextHash: input.contextHash,
+          maxFrameAgeMs: input.maxFrameAgeMs,
+        });
+        const mode = flow.ok ? returnSnapshot : returnSnapshot === "full" ? "full" : "compact";
+        const snapshot = flow.screen;
+        const presented = snapshot ? presentScreen(input.device, snapshot, input.screenOptions) : null;
+        return withScreens({
+          ...flow,
+          screen: presented && mode !== "none" ? mode === "full" ? screenMeta(presented) : compactScreenMeta(presented) : null,
+        }, [snapshot]);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_control_batch",
+    {
+      title: "Execute a cancellable batch of phone actions",
+      description:
+        "Execute 1..50 validated Android control actions in one MCP call, serially per device. returnScreen=final (default) captures once after the batch, each captures after every action, never skips verification images. Per-action settleMs waits locally after an action before the next action or screenshot, enabling timed predictions without extra model round trips. stopOnError defaults true. When sessionId from phonebridge_screen_session is supplied, cancellation/revision changes stop the remaining actions; basedOnFrame rejects a different sample while basedOnState tolerates unchanged polls and rejects semantic UI changes. Per-action expiresAtMs plus maxFrameAgeMs/contextHash reject expired or stale predictions; expiry stops the remaining chain by default unless continueOnExpired=true. Per-action waitFor supports package/activity/target presence/absence and stable frames. settleMs and waits are cancellable. Results include per-action status and optional screenshot blocks. HarmonyOS still returns control_unsupported.",
+      inputSchema: {
+        actions: z.array(z.object({
+          ...CONTROL_COMMAND_SHAPE,
+          basedOnFrame: z.number().int().min(1).optional().describe("Require the session's current frame ID to equal this value immediately before this action"),
+          basedOnState: z.number().int().min(1).optional().describe("Require the session's semantic state ID; unchanged polls do not invalidate it"),
+          contextHash: z.string().min(1).optional().describe("Require the current package/activity/orientation/window context hash"),
+          maxFrameAgeMs: z.number().int().min(1).max(60_000).optional().describe("Reject when the latest observed frame is older than this"),
+          expiresAtMs: z.number().int().min(0).optional().describe("Unix epoch milliseconds after which this action is skipped"),
+          settleMs: z.number().int().min(0).max(10_000).optional().describe("Cancellable PC-only wait after this action before the next action or screenshot"),
+          waitFor: z.object(WAIT_CONDITION_SHAPE).optional().describe("Generic post-action UI condition; supports target presence/absence and stable frames"),
+        })).min(1).max(50),
+        sessionId: z.string().min(1).optional(),
+        planRevision: z.number().int().min(1).optional(),
+        basedOnFrame: z.number().int().min(1).optional().describe("Validate this frame once before starting the batch"),
+        basedOnState: z.number().int().min(1).optional().describe("Validate this semantic state once before starting the batch"),
+        contextHash: z.string().min(1).optional().describe("Validate the current context before starting"),
+        maxFrameAgeMs: z.number().int().min(1).max(60_000).optional().describe("Validate frame freshness before every action"),
+        continueOnExpired: z.boolean().optional().describe("Explicitly allow later actions after an expired action (default false)"),
+        pollMs: z.number().int().min(25).max(5_000).optional().describe("Default waitFor polling interval (default 120)"),
+        screenOptions: z.object(SCREEN_OPTIONS_SHAPE).optional().describe("Capture and PC-side projection options for final/each screenshots"),
+        returnScreen: z.enum(["never", "final", "each"]).optional().describe("Screenshot verification mode (default final)"),
+        stopOnError: z.boolean().optional().describe("Stop remaining actions after a normal control error (default true); stale/cancelled actions always stop the batch"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async (input) => {
+      try {
+        const batch = await agentSessions.executeBatch({
+          actions: input.actions as AgentControlAction[],
+          device: input.device,
+          sessionId: input.sessionId,
+          planRevision: input.planRevision,
+          basedOnFrame: input.basedOnFrame,
+          basedOnState: input.basedOnState,
+          contextHash: input.contextHash,
+          maxFrameAgeMs: input.maxFrameAgeMs,
+          continueOnExpired: input.continueOnExpired ?? false,
+          pollMs: input.pollMs,
+          screenOptions: input.screenOptions as ScreenOptions | undefined,
+          returnScreen: input.returnScreen ?? "final",
+          stopOnError: input.stopOnError ?? true,
+        });
+        const screens: ScreenSnapshot[] = [];
+        const results = batch.results.map((result) => {
+          const screen = result.screen as ScreenSnapshot | undefined;
+          const presented = screen ? presentScreen(input.device, screen, input.screenOptions) : undefined;
+          if (presented) screens.push(presented);
+          return { ...result, screen: presented ? screenMeta(presented) : undefined };
+        });
+        const finalScreen = batch.finalScreen ? presentScreen(input.device, batch.finalScreen, input.screenOptions) : undefined;
+        if (finalScreen) screens.push(finalScreen);
+        return withScreens({
+          ...batch,
+          results,
+          finalScreen: finalScreen ? screenMeta(finalScreen) : null,
+        }, screens);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_control",
+    {
+      title: "Control the Android phone with accessibility gestures",
+      description:
+        "Perform one remote-control action through Android accessibility. Screenshots are NOT mandatory after deterministic actions: by default no screenshot is taken; set returnScreen=true to execute and capture the result in this single MCP call. For several known coordinate actions use phonebridge_control_batch; for semantic multi-step UI tasks prefer phonebridge_automate. Optional sessionId/planRevision/basedOnFrame/basedOnState/contextHash/maxFrameAgeMs/expiresAtMs provide cancellation and stale-action protection; settleMs/waitFor and screenOptions provide generic readiness and compact result capture using phonebridge_screen_session. set_text replaces the focused editable field. Requires accessibility plus 设置 → 电脑访问权限 → 允许电脑操控; HarmonyOS returns control_unsupported.",
+      inputSchema: {
+        ...CONTROL_COMMAND_SHAPE,
+        returnScreen: z.boolean().optional().describe("Capture a result screenshot in the same tool call (default false)"),
+        sessionId: z.string().min(1).optional(),
+        planRevision: z.number().int().min(1).optional(),
+        basedOnFrame: z.number().int().min(1).optional(),
+        basedOnState: z.number().int().min(1).optional().describe("Require the session's semantic state ID; unchanged polls do not invalidate it"),
+        contextHash: z.string().min(1).optional(),
+        maxFrameAgeMs: z.number().int().min(1).max(60_000).optional(),
+        expiresAtMs: z.number().int().min(0).optional(),
+        settleMs: z.number().int().min(0).max(10_000).optional(),
+        waitFor: z.object(WAIT_CONDITION_SHAPE).optional(),
+        screenOptions: z.object(SCREEN_OPTIONS_SHAPE).optional(),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    },
+    async (input) => {
+      try {
+        const {
+          device, returnScreen, sessionId, planRevision, basedOnFrame, basedOnState,
+          contextHash, maxFrameAgeMs, expiresAtMs, settleMs, waitFor, screenOptions,
+          ...command
+        } = input;
+        validateControlCommand(command);
+        const batch = await agentSessions.executeBatch({
+          actions: [{ ...command, basedOnFrame, basedOnState, contextHash, maxFrameAgeMs, expiresAtMs, settleMs, waitFor }],
+          device,
+          sessionId,
+          planRevision,
+          screenOptions: screenOptions as ScreenOptions | undefined,
+          returnScreen: returnScreen === true ? "final" : "never",
+          stopOnError: true,
+        });
+        const first = batch.results[0];
+        if (first.status !== "executed") {
+          const error = first.error as { code?: string; message?: string } | undefined;
+          if (first.controlExecuted === true) {
+            return ok({
+              ok: false,
+              action: first.action,
+              performedAtMs: first.performedAtMs,
+              controlExecuted: true,
+              error,
+              batchId: batch.batchId,
+              planRevision: batch.planRevision,
+            });
+          }
+          throw new PhoneBridgeError(error?.code ?? "control_failed", error?.message ?? "control action was not executed");
+        }
+        const finalScreen = batch.finalScreen ? presentScreen(device, batch.finalScreen, screenOptions) : undefined;
+        return withScreens({
+          ok: true,
+          action: first.action,
+          performedAtMs: first.performedAtMs,
+          settledAtMs: first.settledAtMs,
+          waitFor: first.waitFor,
+          batchId: batch.batchId,
+          planRevision: batch.planRevision,
+          screen: finalScreen ? screenMeta(finalScreen) : null,
+          screenError: batch.finalScreenError,
+        }, [finalScreen]);
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
   server.registerTool(
     "phonebridge_read_text",
     {

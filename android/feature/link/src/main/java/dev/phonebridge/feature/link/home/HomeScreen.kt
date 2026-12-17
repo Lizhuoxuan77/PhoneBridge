@@ -181,7 +181,7 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
         if (result.resultCode != Activity.RESULT_OK) return@rememberLauncherForActivityResult
         roots = host.shareStore.loadRoots(resolver)
         if (host.statusStore.snapshot().running) {
-            if (roots.isEmpty()) stopLinkService(context) else reloadRoots(context)
+            reloadRoots(context)
         } else {
             host.linkLog.log("共享目录已更新：共 ${roots.size} 个")
             logText = host.linkLog.text()
@@ -272,7 +272,6 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
                     roots = updated
                     logText = host.linkLog.text()
                 },
-                onStopped = { stopLinkService(context) },
                 onReload = { reloadRoots(context) },
             )
         },
@@ -327,8 +326,6 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
                 tempShareActive = false
                 host.linkLog.log("已关闭临时共享")
                 if (host.statusStore.snapshot().running) reloadRoots(context)
-            } else if (roots.isEmpty()) {
-                Toast.makeText(context, "请先添加共享目录", Toast.LENGTH_SHORT).show()
             } else {
                 host.appSettings.tempShareUntilMs = now + 60 * 60 * 1000L
                 tempShareActive = true
@@ -1160,7 +1157,6 @@ private fun removeRoot(
     resolver: ContentResolver,
     spec: SharedRootSpec,
     onRootsChanged: (List<SharedRootSpec>) -> Unit,
-    onStopped: () -> Unit,
     onReload: () -> Unit,
 ) {
     val roots = host.shareStore.loadRoots(resolver)
@@ -1169,9 +1165,7 @@ private fun removeRoot(
     host.shareStore.saveRoots(roots)
     host.linkLog.log("已移除共享目录：${spec.name}")
     onRootsChanged(host.shareStore.loadRoots(resolver))
-    if (host.statusStore.snapshot().running) {
-        if (roots.isEmpty()) onStopped() else onReload()
-    }
+    if (host.statusStore.snapshot().running) onReload()
 }
 
 

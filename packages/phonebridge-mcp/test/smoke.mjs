@@ -11,6 +11,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { AgentSessionManager, diffScreenSnapshots } from "../dist/agent-session.js";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TOKEN = "smoke-token-" + randomBytes(4).toString("hex");
@@ -201,7 +202,9 @@ async function main() {
     const toolNames = tools.tools.map((t) => t.name).sort();
     assert.deepEqual(toolNames, [
       "phonebridge_audit",
+      "phonebridge_automate",
       "phonebridge_control",
+      "phonebridge_control_batch",
       "phonebridge_delete",
       "phonebridge_fetch",
       "phonebridge_fetch_many",
@@ -214,6 +217,7 @@ async function main() {
       "phonebridge_read_text",
       "phonebridge_recent",
       "phonebridge_screen",
+      "phonebridge_screen_session",
       "phonebridge_search",
       "phonebridge_stat",
       "phonebridge_status",
@@ -441,6 +445,504 @@ async function main() {
     assert.equal(r.isError, true);
     assert.equal(r.payload.error.code, "bad_request");
     pass("phonebridge_control: MCP tap/swipe/key/set_text + conditional parameter validation");
+
+    r = await call("phonebridge_control", { action: "tap", x: 120, y: 340, returnScreen: true });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true);
+    assert.equal(r.payload.screen.screenshot.mime, "image/png");
+    assert.equal(r.payload.screen.screenshot.data, undefined);
+    assert.equal(r.res.content.length, 2);
+    assert.equal(r.res.content[0].type, "text");
+    assert.equal(r.res.content[1].type, "image");
+    pass("phonebridge_control returnScreen=true: action + result screenshot in one MCP call");
+
+    r = await call("phonebridge_control_batch", {
+      actions: [
+        { action: "tap", x: 120, y: 340 },
+        { action: "key", key: "back", settleMs: 40 },
+        { action: "swipe", x: 540, y: 1800, x2: 540, y2: 600, durationMs: 300 },
+      ],
+      returnScreen: "final",
+      screenOptions: { maxEdge: 320, maxNodes: 5, clickableOnly: true, includeWindows: false, nodes: "all" },
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true);
+    assert.equal(r.payload.executed, 3);
+    assert.equal(r.payload.results.map((v) => v.status).join(","), "executed,executed,executed");
+    assert.equal(r.payload.results[1].settleMs, 40);
+    assert.ok(r.payload.results[1].settledAtMs - r.payload.results[1].performedAtMs >= 30, "settleMs must delay the following action/screenshot");
+    assert.equal(r.payload.finalScreen.screenshot.mime, "image/png");
+    assert.equal(r.payload.finalScreen.screenshot.width, 144);
+    assert.equal(r.payload.finalScreen.screenshot.height, 320);
+    assert.equal(r.payload.finalScreen.windows.length, 0);
+    assert.ok(r.payload.finalScreen.nodes.every((v) => v.clickable || v.longClickable || v.editable || v.scrollable));
+    assert.equal(r.payload.finalScreen.projection.clickableOnly, true);
+    assert.equal(r.res.content.filter((v) => v.type === "image").length, 1);
+    pass("phonebridge_control_batch: three actions + settleMs timing + one final screenshot in one MCP call");
+
+    r = await call("phonebridge_automate", {
+      steps: [
+        { action: "assert", packageName: "com.example.notes", target: { viewId: "com.example.notes:id/search", editable: true } },
+        { action: "set_text", target: { viewId: "com.example.notes:id/search" }, text: "自动化" },
+        { action: "tap", target: { desc: "更多选项" }, waitFor: { target: { viewId: "com.example.notes:id/tab_all", selected: true } } },
+        { action: "wait_for", activitySuffix: ".MainActivity", stable: true },
+      ],
+      returnScreen: "never",
+      returnSnapshot: "compact",
+      screenOptions: { clickableOnly: true, includeWindows: false, nodes: "all" },
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true, r.text);
+    assert.equal(r.payload.completed, 4);
+    assert.equal(r.payload.executed, 2);
+    assert.equal(r.payload.final.packageName, "com.example.notes");
+    assert.ok(r.payload.screen.nodes.length > 0 && r.payload.screen.nodes.length <= 30);
+    assert.ok(r.payload.screen.nodes.every((v) => v.clickable || v.longClickable || v.editable || v.scrollable));
+    assert.equal(r.payload.screen.projection.clickableOnly, true);
+    assert.equal(r.payload.screen.windows, undefined);
+    assert.equal(r.res.content.filter((v) => v.type === "image").length, 0);
+    pass("phonebridge_automate: semantic assert/set_text/tap + post-action wait + stable condition + compact tree");
+
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "tap", target: { viewId: "com.example.notes:id/item_title" } }],
+      returnScreen: "on_error",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, false);
+    assert.equal(r.payload.error.code, "ambiguous_target");
+    assert.equal(r.payload.failedStep.index, 0);
+    assert.equal(r.payload.screen.nodes.length <= 30, true);
+    assert.equal(r.res.content.filter((v) => v.type === "image").length, 1);
+    pass("phonebridge_automate: ambiguous target stops safely + failure compact tree + one error screenshot");
+
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "wait_for", packageName: "com.example.missing", timeoutMs: 150 }],
+      pollMs: 50,
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, false);
+    assert.equal(r.payload.error.code, "wait_timeout");
+    assert.equal(r.payload.executed, 0);
+    pass("phonebridge_automate: condition timeout returns failedStep without a control action");
+
+    r = await call("phonebridge_screen", { includeImage: false, clickableOnly: true, includeWindows: false, nodes: "all" });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.windows.length, 0);
+    assert.ok(r.payload.nodes.length > 0);
+    assert.ok(r.payload.nodes.every((v) => v.clickable || v.longClickable || v.editable || v.scrollable));
+    r = await call("phonebridge_screen", { includeImage: false, nodes: "changed" });
+    assert.equal(r.payload.nodes.length, 0, "unchanged direct snapshots should return no changed nodes");
+    assert.deepEqual(r.payload.removedNodes, []);
+    assert.equal(r.payload.projection.nodes, "changed");
+    pass("screen projection: actionable-only/windows omission + changed nodes since previous returned snapshot");
+
+    r = await call("phonebridge_control_batch", {
+      actions: [
+        {
+          action: "tap", x: 120, y: 340,
+          waitFor: { packageName: "com.example.notes", target: { viewId: "com.example.notes:id/title" }, stableFrames: 2, timeoutMs: 1000, pollMs: 25 },
+        },
+        {
+          action: "key", key: "back",
+          waitFor: { target: { viewId: "com.example.notes:id/not_present" }, absent: true, timeoutMs: 500 },
+        },
+      ],
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.executed, 2);
+    assert.equal(r.payload.results[0].waitFor.ok, true);
+    assert.ok(r.payload.results[0].waitFor.durationMs >= 20);
+    assert.equal(r.payload.results[1].waitFor.ok, true);
+    r = await call("phonebridge_control_batch", {
+      actions: [
+        { action: "tap", x: 120, y: 340, waitFor: { packageName: "com.example.missing", timeoutMs: 80, pollMs: 25 } },
+        { action: "tap", x: 120, y: 340 },
+      ],
+      returnScreen: "never",
+      stopOnError: true,
+    });
+    assert.equal(r.payload.executed, 1);
+    assert.equal(r.payload.failed, 1);
+    assert.equal(r.payload.skipped, 1);
+    assert.equal(r.payload.results[0].controlExecuted, true);
+    assert.equal(r.payload.results[0].error.code, "wait_timeout");
+    r = await call("phonebridge_control", {
+      action: "tap", x: 120, y: 340,
+      waitFor: { packageName: "com.example.missing", timeoutMs: 80, pollMs: 25 },
+      returnScreen: false,
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, false);
+    assert.equal(r.payload.controlExecuted, true);
+    assert.equal(r.payload.error.code, "wait_timeout");
+    pass("control batch waitFor: presence/absence/stableFrames + timeout reports executed action and stops chain");
+
+    r = await call("phonebridge_screen_session", { action: "start", intervalMs: 100, includeImage: false, maxNodes: 5 });
+    assert.equal(r.isError, false, r.text);
+    const sessionId = r.payload.sessionId;
+    const sessionRevision = r.payload.revision;
+    assert.equal(sessionRevision, 1);
+    assert.equal(r.payload.frameId, 1);
+    assert.equal(r.payload.latestFrame.snapshot.nodes.length, 5);
+    assert.equal(r.payload.latestFrame.snapshot.screenshot, null);
+    assert.equal(r.payload.latestFrame.diff.added.length, 5);
+    assert.equal(r.payload.history.length, 0);
+    await waitFor(async () => {
+      const current = await call("phonebridge_screen_session", { action: "status", sessionId, includeSnapshot: false });
+      assert.equal(current.isError, false, current.text);
+      assert.ok(current.payload.frameId >= 2);
+      return true;
+    }, 5000, "resident screen session frame 2");
+    r = await call("phonebridge_screen_session", { action: "status", sessionId, includeSnapshot: false, historyLimit: 20 });
+    assert.equal(r.payload.latestFrame.snapshot, null);
+    assert.ok(r.payload.frameId >= 2);
+    assert.equal(r.payload.latestFrame.diff.changed, false);
+    assert.equal(r.payload.latestFrame.diff.added.length, 0);
+    assert.equal(r.payload.stateId, 1, "unchanged polling samples must retain semantic stateId");
+    assert.equal(r.payload.latestFrame.stateId, 1);
+    assert.ok(r.payload.history.length >= 1);
+    const beforeControlFrame = r.payload.frameId;
+    r = await call("phonebridge_control_batch", {
+      sessionId,
+      planRevision: sessionRevision,
+      basedOnState: 1,
+      actions: [{ action: "tap", x: 120, y: 340 }],
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.executed, 1, "unchanged frame samples must not stale basedOnState");
+    r = await call("phonebridge_control_batch", {
+      sessionId,
+      planRevision: sessionRevision,
+      actions: [{ action: "tap", x: 120, y: 340 }],
+      returnScreen: "final",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.executed, 1);
+    r = await call("phonebridge_screen_session", { action: "status", sessionId, includeSnapshot: false });
+    assert.ok(r.payload.frameId > beforeControlFrame, "result screenshot must advance the resident frame immediately");
+    pass("phonebridge_screen_session: continuous frames + stable stateId + cached snapshot + no-op tree diff");
+
+    r = await call("phonebridge_control_batch", {
+      sessionId,
+      planRevision: sessionRevision,
+      contextHash: r.payload.contextHash,
+      maxFrameAgeMs: 5000,
+      actions: [{ action: "tap", x: 120, y: 340 }],
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.executed, 1);
+    r = await call("phonebridge_control_batch", {
+      sessionId,
+      planRevision: sessionRevision,
+      contextHash: "wrong-context",
+      actions: [{ action: "tap", x: 120, y: 340 }],
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, true);
+    assert.equal(r.payload.error.code, "context_changed");
+    pass("screen guards: contextHash + maxFrameAge accept fresh matching state and reject changed context");
+
+    r = await call("phonebridge_control_batch", {
+      sessionId,
+      planRevision: sessionRevision,
+      basedOnFrame: 999999,
+      actions: [{ action: "tap", x: 120, y: 340 }],
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, true);
+    assert.equal(r.payload.error.code, "stale_frame");
+    r = await call("phonebridge_control_batch", {
+      sessionId,
+      planRevision: sessionRevision,
+      actions: [
+        { action: "tap", x: 1, y: 1, expiresAtMs: Date.now() - 1000 },
+        { action: "tap", x: 120, y: 340 },
+      ],
+      returnScreen: "never",
+      stopOnError: false,
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.executed, 0);
+    assert.equal(r.payload.skipped, 2, "an expired prediction must stop later actions by default");
+    assert.equal(r.payload.results[0].error.code, "action_expired");
+    assert.equal(r.payload.results[1].error.code, "action_expired");
+    r = await call("phonebridge_control_batch", {
+      sessionId,
+      planRevision: sessionRevision,
+      actions: [
+        { action: "tap", x: 1, y: 1, expiresAtMs: Date.now() - 1000 },
+        { action: "tap", x: 120, y: 340 },
+      ],
+      returnScreen: "never",
+      stopOnError: false,
+      continueOnExpired: true,
+    });
+    assert.equal(r.payload.executed, 1);
+    assert.equal(r.payload.skipped, 1);
+    assert.equal(r.payload.results[1].status, "executed");
+    pass("screen-gated control: stale frame rejected + expiry stops chain unless explicitly continued");
+
+    r = await call("phonebridge_screen_session", { action: "cancel", sessionId });
+    assert.equal(r.payload.revision, sessionRevision + 1);
+    r = await call("phonebridge_control_batch", {
+      sessionId,
+      planRevision: sessionRevision,
+      actions: [{ action: "tap", x: 120, y: 340 }],
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, true);
+    assert.equal(r.payload.error.code, "plan_stale");
+    r = await call("phonebridge_screen_session", { action: "stop", sessionId });
+    assert.equal(r.payload.running, false);
+    pass("screen session cancel: revision invalidates old plan + stop ends session");
+
+    const unitSnapshot = {
+      capturedAtMs: 1,
+      platform: "unit",
+      width: 100,
+      height: 100,
+      orientation: "portrait",
+      windows: [],
+      nodes: [{ id: 1, parent: null, depth: 0, text: "old", bounds: [0, 0, 10, 10] }],
+      nodeCount: 1,
+      nodesTruncated: false,
+      screenshot: null,
+    };
+    const changedSnapshot = {
+      ...unitSnapshot,
+      capturedAtMs: 2,
+      nodes: [
+        { id: 1, parent: null, depth: 0, text: "new", bounds: [0, 0, 10, 10] },
+        { id: 2, parent: null, depth: 0, text: "added", bounds: [0, 10, 10, 20] },
+      ],
+      nodeCount: 2,
+    };
+    const unitDiff = diffScreenSnapshots(unitSnapshot, changedSnapshot, 1, 2);
+    assert.equal(unitDiff.updated.length, 1);
+    assert.equal(unitDiff.updated[0].before.text, "old");
+    assert.equal(unitDiff.updated[0].after.text, "new");
+    assert.equal(unitDiff.added.length, 1);
+    pass("screen tree diff: updated text + added node are reported incrementally");
+
+    const flowOld = {
+      ...unitSnapshot,
+      packageName: "unit.old",
+      nodes: [{ id: 1, parent: null, depth: 0, viewId: "old_button", clickable: true, bounds: [0, 0, 100, 120] }],
+    };
+    const flowNew = {
+      ...unitSnapshot,
+      packageName: "unit.new",
+      nodes: [{ id: 1, parent: null, depth: 0, viewId: "new_input", editable: true, focused: true, bounds: [0, 0, 100, 120] }],
+    };
+    const flowControls = [];
+    let flowTapped = false;
+    let flowReadsAfterTap = 0;
+    const flowManager = new AgentSessionManager({
+      screen: async () => {
+        if (!flowTapped) return { ...flowOld, capturedAtMs: Date.now() };
+        flowReadsAfterTap++;
+        return { ...(flowReadsAfterTap === 1 ? flowOld : flowNew), capturedAtMs: Date.now() };
+      },
+      control: async (device, command) => {
+        flowControls.push(command);
+        if (command.action === "tap") flowTapped = true;
+        return { ok: true, action: command.action, performedAtMs: Date.now() };
+      },
+    });
+    const flowSession = await flowManager.start({ intervalMs: 10000, includeImage: false });
+    const delayedFlow = await flowManager.executeFlow({
+      steps: [
+        { action: "tap", target: { viewId: "old_button" }, waitFor: { target: { viewId: "new_input", editable: true } }, timeoutMs: 1000 },
+        { action: "set_text", target: { viewId: "new_input" }, text: "done" },
+      ],
+      pollMs: 20,
+      returnScreen: "never",
+      returnSnapshot: "none",
+      sessionId: flowSession.sessionId,
+      planRevision: flowSession.revision,
+      basedOnState: flowSession.stateId,
+    });
+    assert.equal(delayedFlow.ok, true, JSON.stringify(delayedFlow));
+    assert.equal(delayedFlow.final.packageName, "unit.new");
+    assert.equal(delayedFlow.stateId, 2, "semantic UI changes must advance stateId");
+    assert.equal(flowControls.length, 2);
+    assert.deepEqual(flowControls.map((v) => [v.action, v.x, v.y, v.text]), [["tap", 50, 60, undefined], ["set_text", undefined, undefined, "done"]]);
+    assert.ok(flowReadsAfterTap >= 2, "waitFor must ignore the first stale post-tap tree");
+    flowManager.stop(flowSession.sessionId);
+    pass("flow runner unit: fresh target coordinates + delayed UI condition + focused set_text + stateId transition");
+
+    let releaseFirst;
+    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
+    let markFirstStarted;
+    const firstStarted = new Promise((resolve) => { markFirstStarted = resolve; });
+    let controlCalls = 0;
+    const unitManager = new AgentSessionManager({
+      screen: async () => ({ ...unitSnapshot, capturedAtMs: Date.now() }),
+      control: async (device, command) => {
+        assert.equal(command.basedOnState, undefined, "PC-only basedOnState must not enter the phone protocol");
+        controlCalls++;
+        if (controlCalls === 1) {
+          markFirstStarted();
+          await firstGate;
+        }
+        return { ok: true, action: "tap", performedAtMs: Date.now() };
+      },
+    });
+    const unitSession = await unitManager.start({ intervalMs: 10000, includeImage: false });
+    const unitBatchPromise = unitManager.executeBatch({
+      sessionId: unitSession.sessionId,
+      planRevision: unitSession.revision,
+      actions: [{ action: "tap", x: 1, y: 1, basedOnState: unitSession.stateId }, { action: "tap", x: 2, y: 2 }],
+      returnScreen: "never",
+      stopOnError: true,
+    });
+    await firstStarted;
+    unitManager.cancel(unitSession.sessionId);
+    releaseFirst();
+    const unitBatch = await unitBatchPromise;
+    assert.equal(controlCalls, 1);
+    assert.equal(unitBatch.executed, 1);
+    assert.equal(unitBatch.cancelled, true);
+    assert.equal(unitBatch.results[1].status, "skipped");
+    assert.equal(unitBatch.results[1].error.code, "batch_cancelled");
+    unitManager.stop(unitSession.sessionId);
+    pass("in-flight batch cancel: current HTTP action finishes, remaining actions are cancelled");
+
+    const guardManager = new AgentSessionManager({
+      screen: async () => ({ ...unitSnapshot, packageName: "unit.guard", capturedAtMs: Date.now() }),
+      control: async () => ({ ok: true, action: "tap", performedAtMs: Date.now() }),
+    });
+    const guardSession = await guardManager.start({ intervalMs: 10000, includeImage: false, adaptive: false });
+    const guardResult = await guardManager.executeBatch({
+      sessionId: guardSession.sessionId,
+      planRevision: guardSession.revision,
+      contextHash: guardSession.contextHash,
+      maxFrameAgeMs: 1000,
+      actions: [{ action: "tap", x: 1, y: 1 }],
+      returnScreen: "never",
+      stopOnError: true,
+    });
+    assert.equal(guardResult.executed, 1);
+    await assert.rejects(() => guardManager.executeBatch({
+      sessionId: guardSession.sessionId,
+      planRevision: guardSession.revision,
+      contextHash: "changed",
+      actions: [{ action: "tap", x: 1, y: 1 }],
+      returnScreen: "never",
+      stopOnError: true,
+    }), (err) => err.code === "context_changed");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await assert.rejects(() => guardManager.executeBatch({
+      sessionId: guardSession.sessionId,
+      planRevision: guardSession.revision,
+      maxFrameAgeMs: 1,
+      actions: [{ action: "tap", x: 1, y: 1 }],
+      returnScreen: "never",
+      stopOnError: true,
+    }), (err) => err.code === "stale_frame");
+    guardManager.stop(guardSession.sessionId);
+    pass("frame guard unit: matching context/fresh frame accepted + changed context and old frame rejected");
+
+    let settleControlStarted;
+    const settleStarted = new Promise((resolve) => { settleControlStarted = resolve; });
+    let waitFlowReads = 0;
+    let markWaitFlowReading;
+    const waitFlowReading = new Promise((resolve) => { markWaitFlowReading = resolve; });
+    const waitManager = new AgentSessionManager({
+      screen: async () => {
+        waitFlowReads++;
+        if (waitFlowReads >= 2) markWaitFlowReading();
+        return { ...unitSnapshot, packageName: "unit.wait", capturedAtMs: Date.now() };
+      },
+      control: async () => {
+        settleControlStarted();
+        return { ok: true, action: "tap", performedAtMs: Date.now() };
+      },
+    });
+    const waitSession = await waitManager.start({ intervalMs: 10000, includeImage: false, adaptive: false });
+    const settlingBatchPromise = waitManager.executeBatch({
+      sessionId: waitSession.sessionId,
+      planRevision: waitSession.revision,
+      actions: [{ action: "tap", x: 1, y: 1, settleMs: 10000 }],
+      returnScreen: "never",
+      stopOnError: true,
+    });
+    await settleStarted;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const cancelStartedAt = Date.now();
+    waitManager.cancel(waitSession.sessionId);
+    const settlingBatch = await settlingBatchPromise;
+    assert.ok(Date.now() - cancelStartedAt < 1000, "cancel must interrupt settleMs immediately");
+    assert.equal(settlingBatch.executed, 1);
+    assert.equal(settlingBatch.cancelled, true);
+    assert.equal(settlingBatch.results[0].controlExecuted, true);
+    assert.equal(settlingBatch.results[0].error.code, "batch_cancelled");
+    const cancelledFlow = await (async () => {
+      const revision = waitManager.status(waitSession.sessionId).revision;
+      const promise = waitManager.executeFlow({
+        steps: [{ action: "wait_for", packageName: "unit.never", timeoutMs: 10000 }],
+        sessionId: waitSession.sessionId,
+        planRevision: revision,
+        returnScreen: "never",
+        returnSnapshot: "none",
+      });
+      await waitFlowReading;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      waitManager.cancel(waitSession.sessionId);
+      return promise;
+    })();
+    assert.equal(cancelledFlow.ok, false);
+    assert.equal(cancelledFlow.cancelled, true);
+    assert.equal(cancelledFlow.error.code, "batch_cancelled");
+    waitManager.stop(waitSession.sessionId);
+    pass("cancellable waits: settleMs and flow condition waits stop immediately without hiding executed control");
+
+    let adaptiveCurrent = { ...unitSnapshot, packageName: "unit.adaptive" };
+    let adaptiveError = false;
+    const adaptiveManager = new AgentSessionManager({
+      screen: async () => {
+        if (adaptiveError) {
+          adaptiveError = false;
+          throw new Error("injected capture failure");
+        }
+        return { ...adaptiveCurrent, capturedAtMs: Date.now() };
+      },
+      control: async () => ({ ok: true, action: "tap", performedAtMs: Date.now() }),
+    });
+    const adaptiveSession = await adaptiveManager.start({
+      intervalMs: 200, minIntervalMs: 100, maxIntervalMs: 400, adaptive: true, includeImage: false,
+    });
+    await waitFor(async () => {
+      const status = adaptiveManager.status(adaptiveSession.sessionId);
+      assert.ok(status.stableSamples >= 2);
+      assert.ok(status.intervalMs > 200);
+      return true;
+    }, 5000, "adaptive stable backoff");
+    const beforeChangeInterval = adaptiveManager.status(adaptiveSession.sessionId).intervalMs;
+    adaptiveCurrent = {
+      ...adaptiveCurrent,
+      nodes: [{ id: 1, parent: null, depth: 0, text: "changed", bounds: [0, 0, 10, 10] }],
+    };
+    await waitFor(async () => {
+      const status = adaptiveManager.status(adaptiveSession.sessionId);
+      assert.ok(status.stateId >= 2);
+      assert.ok(status.intervalMs < beforeChangeInterval);
+      return true;
+    }, 5000, "adaptive change acceleration");
+    adaptiveError = true;
+    await waitFor(async () => {
+      const status = adaptiveManager.status(adaptiveSession.sessionId);
+      assert.equal(status.lastError.code, "internal");
+      assert.ok(status.consecutiveErrors >= 1);
+      assert.equal(status.intervalMs, 400);
+      return true;
+    }, 5000, "adaptive error backoff");
+    adaptiveManager.stop(adaptiveSession.sessionId);
+    pass("adaptive polling: stable frames slow down + UI changes accelerate + capture errors back off");
 
     // raw protocol: invalid param -> 400; screen disabled -> 403 screen_disabled
     const badScreen = await fetch(`${mock.url}/v1/screen?maxNodes=abc`, { headers: { Authorization: `Bearer ${TOKEN}` } });

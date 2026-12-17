@@ -625,8 +625,8 @@ test('HomeModel: stopped, running, failed phases and endpoint lines', () => {
   assert.equal(stopped.detail, '已添加 1 个可访问文件夹，点击下方按钮启动服务');
 
   const emptyRoots = buildHomeModel(new LinkStatus(), [], []);
-  assert.equal(emptyRoots.mainEnabled, false);
-  assert.equal(emptyRoots.detail, '先添加可访问的文件夹，再启动服务');
+  assert.equal(emptyRoots.mainEnabled, true);
+  assert.equal(emptyRoots.detail, '未添加可访问文件夹，启动后仅开放收件箱');
 
   const running = new LinkStatus();
   running.running = true;

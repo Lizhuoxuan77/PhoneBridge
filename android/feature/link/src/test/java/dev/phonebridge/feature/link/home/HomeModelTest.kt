@@ -12,16 +12,16 @@ class HomeModelTest {
     private val root = SharedRootSpec("content://tree/a", "a", "Download", "download")
 
     @Test
-    fun stoppedWithoutRoots_asksToAddDirectoryFirst() {
+    fun stoppedWithoutRoots_allowsInboxOnlyService() {
         val m = buildHomeModel(LinkStatus(), emptyList(), endpoints = emptyList())
 
         assertEquals(ServicePhase.Stopped, m.phase)
         assertEquals("未运行", m.stateText)
         assertEquals("● 未运行", m.chipText)
-        assertEquals("先添加共享目录，再启动服务", m.detail)
+        assertEquals("未选择共享目录，启动后仅开放收件箱", m.detail)
         assertFalse(m.showWakeChip)
         assertEquals("启动服务", m.mainText)
-        assertFalse(m.mainEnabled)
+        assertTrue(m.mainEnabled)
         assertEquals("启动后在此显示", m.endpointsText)
         assertFalse(m.endpointsActive)
     }

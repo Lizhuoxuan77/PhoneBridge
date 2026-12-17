@@ -117,6 +117,10 @@ export class LinkOrchestrator {
       }
     }
 
+    if (entries.length > 0 && roots.length === 0) {
+      throw new Error('可访问文件夹的授权已全部失效，请重新选择');
+    }
+
     // /inbox: app-private folder for files shared to PhoneBridge from other apps
     try {
       fs.mkdirSync(this.inboxDir, true);
@@ -166,11 +170,6 @@ export class LinkOrchestrator {
         this.failStart('可访问文件夹读取失败：' + errText(e as Object));
         return;
       }
-      if (roots.length === 0) {
-        this.failStart('还没有可访问的文件夹，请先在「共享」页添加文件夹');
-        return;
-      }
-
       // 1) 同局域网 HTTP 服务（绑定失败是致命的）
       const port = DEFAULT_PORT;
       const lan = new PhoneHttpServer(this.log);

@@ -208,6 +208,7 @@ interface MockContext {
   expiresAtMs: number | null;
   screenEnabled: boolean;
   controlEnabled: boolean;
+  focusedNodeId: number | null;
 }
 
 class ApiError extends Error {
@@ -1979,7 +1980,15 @@ function handleControl(ctx: MockContext, body: Record<string, unknown>): unknown
   };
   switch (action) {
     case "tap":
-      coordinate("x"); coordinate("y");
+      {
+        const x = coordinate("x");
+        const y = coordinate("y");
+        const focused = MOCK_SCREEN_NODES.findIndex((node) =>
+          node.editable && x >= node.bounds[0] && x <= node.bounds[2] &&
+          y >= node.bounds[1] && y <= node.bounds[3]
+        );
+        ctx.focusedNodeId = focused >= 0 ? focused : null;
+      }
       break;
     case "long_press":
       coordinate("x"); coordinate("y"); duration(700, 100, 10_000);
@@ -2030,7 +2039,7 @@ function handleScreen(ctx: MockContext, params: URLSearchParams): unknown {
     if (n.checked !== undefined) out.checked = n.checked;
     if (n.selected !== undefined) out.selected = n.selected;
     if (n.focusable) out.focusable = true;
-    if (n.focused) out.focused = true;
+    if (n.focused || MOCK_SCREEN_NODES.indexOf(n) === ctx.focusedNodeId) out.focused = true;
     if (n.scrollable) out.scrollable = true;
     if (n.visible !== false) out.visible = true;
     return out;
@@ -2513,6 +2522,7 @@ function main(): void {
     expiresAtMs: opts.ttlMinutes > 0 ? Date.now() + opts.ttlMinutes * 60_000 : null,
     screenEnabled: opts.screenEnabled,
     controlEnabled: opts.controlEnabled,
+    focusedNodeId: null,
   };
   const server = createMockServer(ctx, opts.token);
   let discoverySock: dgram.Socket | null = null;

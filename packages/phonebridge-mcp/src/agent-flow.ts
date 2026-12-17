@@ -1,0 +1,446 @@
+import {
+  PhoneBridgeError,
+  type ControlCommand,
+  type ControlResult,
+  type ScreenNode,
+  type ScreenOptions,
+  type ScreenSnapshot,
+} from "./link/link.js";
+
+/** Semantic node selector resolved against a fresh tree by the PC-side runner. */
+export interface FlowTarget {
+  viewId?: string;
+  text?: string;
+  desc?: string;
+  hint?: string;
+  pkg?: string;
+  cls?: string;
+  clickable?: boolean;
+  editable?: boolean;
+  enabled?: boolean;
+  visible?: boolean;
+  focused?: boolean;
+  selected?: boolean;
+}
+
+export interface FlowCondition {
+  packageName?: string;
+  activity?: string;
+  activitySuffix?: string;
+  target?: FlowTarget;
+  /** Require two consecutive matching, semantically identical tree samples. */
+  stable?: boolean;
+  /** Match when the target is absent instead of present. Requires target. */
+  absent?: boolean;
+  /** Number of consecutive matching, semantically identical samples (stable=true means 2). */
+  stableFrames?: number;
+}
+
+export interface AgentFlowStep {
+  action: "tap" | "long_press" | "swipe" | "key" | "set_text" | "wait_for" | "assert";
+  target?: FlowTarget;
+  packageName?: string;
+  activity?: string;
+  activitySuffix?: string;
+  stable?: boolean;
+  absent?: boolean;
+  stableFrames?: number;
+  /** Optional condition to wait for after a control action. */
+  waitFor?: FlowCondition;
+  timeoutMs?: number;
+  x?: number;
+  y?: number;
+  x2?: number;
+  y2?: number;
+  durationMs?: number;
+  key?: "back" | "home" | "recents" | "notifications" | "quick_settings";
+  text?: string;
+  /** Marks an externally visible/non-idempotent action. The runner never auto-retries it. */
+  commit?: boolean;
+}
+
+export interface AgentFlowInput {
+  steps: AgentFlowStep[];
+  device?: string;
+  timeoutMs?: number;
+  pollMs?: number;
+  maxNodes?: number;
+  maxEdge?: number;
+  returnScreen: "never" | "final" | "on_error";
+  returnSnapshot: "none" | "compact" | "full";
+}
+
+export interface FlowTransport {
+  screen(device: string | undefined, options: ScreenOptions): Promise<ScreenSnapshot>;
+  control(device: string | undefined, command: ControlCommand): Promise<ControlResult>;
+}
+
+export interface FlowHooks {
+  assertActive(): void;
+  onSnapshot(snapshot: ScreenSnapshot): void;
+  /** Optional cancellable delay supplied by the session runner. */
+  wait?(ms: number): Promise<void>;
+}
+
+let nextFlowId = 1;
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+function errorInfo(err: unknown): { code: string; message: string } {
+  if (err instanceof PhoneBridgeError) return { code: err.code, message: err.message };
+  const candidate = err as { code?: unknown };
+  return {
+    code: typeof candidate?.code === "string" ? candidate.code : "internal",
+    message: err instanceof Error ? err.message : String(err),
+  };
+}
+
+function conditionFromStep(step: AgentFlowStep): FlowCondition {
+  return {
+    packageName: step.packageName,
+    activity: step.activity,
+    activitySuffix: step.activitySuffix,
+    target: step.target,
+    stable: step.stable,
+    absent: step.absent,
+    stableFrames: step.stableFrames,
+  };
+}
+
+export function hasFlowCondition(condition: FlowCondition): boolean {
+  return condition.packageName !== undefined || condition.activity !== undefined ||
+    condition.activitySuffix !== undefined || condition.target !== undefined;
+}
+
+function validateTarget(target: FlowTarget): void {
+  if (Object.values(target).every((value) => value === undefined)) {
+    throw new PhoneBridgeError("bad_request", "target must contain at least one selector");
+  }
+}
+
+export function validateFlowCondition(condition: FlowCondition, prefix = "condition"): void {
+  if (!hasFlowCondition(condition)) {
+    throw new PhoneBridgeError("bad_request", prefix + " must contain packageName/activity/activitySuffix/target");
+  }
+  if (condition.target) validateTarget(condition.target);
+  if (condition.absent && !condition.target) {
+    throw new PhoneBridgeError("bad_request", prefix + ".absent requires target");
+  }
+  const stableFrames = condition.stableFrames;
+  if (stableFrames !== undefined && (!Number.isInteger(stableFrames) || stableFrames < 1 || stableFrames > 20)) {
+    throw new PhoneBridgeError("bad_request", prefix + ".stableFrames must be an integer between 1 and 20");
+  }
+}
+
+export function validateAgentFlowInput(input: AgentFlowInput): void {
+  if (input.steps.length < 1 || input.steps.length > 50) {
+    throw new PhoneBridgeError("bad_request", "steps must contain between 1 and 50 items");
+  }
+  for (const [index, step] of input.steps.entries()) {
+    const prefix = "steps[" + index + "]";
+    if (step.target) validateTarget(step.target);
+    if (step.waitFor) validateFlowCondition(step.waitFor, prefix + ".waitFor");
+    if (step.action === "wait_for" || step.action === "assert") {
+      if (step.waitFor) throw new PhoneBridgeError("bad_request", prefix + ".waitFor is only valid after a control action");
+      const condition = conditionFromStep(step);
+      validateFlowCondition(condition, prefix);
+      if (step.action === "assert" && (step.stable || step.stableFrames !== undefined)) {
+        throw new PhoneBridgeError("bad_request", prefix + ": stable/stableFrames are only valid for wait_for");
+      }
+      if (step.commit) throw new PhoneBridgeError("bad_request", prefix + ": commit is only valid for control actions");
+      continue;
+    }
+    if (step.packageName !== undefined || step.activity !== undefined || step.activitySuffix !== undefined ||
+        step.stable !== undefined || step.absent !== undefined || step.stableFrames !== undefined) {
+      throw new PhoneBridgeError("bad_request", prefix + ": condition fields require action=wait_for/assert; use waitFor after a control action");
+    }
+    if (step.action === "tap" || step.action === "long_press") {
+      const hasCoordinates = step.x !== undefined || step.y !== undefined;
+      if (step.target && hasCoordinates) {
+        throw new PhoneBridgeError("bad_request", prefix + ": use either target or x/y, not both");
+      }
+      if (!step.target && (step.x === undefined || step.y === undefined)) {
+        throw new PhoneBridgeError("bad_request", prefix + ": action=" + step.action + " requires target or x and y");
+      }
+    }
+    if (step.action === "swipe" &&
+        (step.x === undefined || step.y === undefined || step.x2 === undefined || step.y2 === undefined)) {
+      throw new PhoneBridgeError("bad_request", prefix + ": action=swipe requires x, y, x2 and y2");
+    }
+    if (step.action === "key" && step.key === undefined) {
+      throw new PhoneBridgeError("bad_request", prefix + ": action=key requires key");
+    }
+    if (step.action === "set_text" && step.text === undefined) {
+      throw new PhoneBridgeError("bad_request", prefix + ": action=set_text requires text");
+    }
+    if (step.target && step.action !== "tap" && step.action !== "long_press" && step.action !== "set_text") {
+      throw new PhoneBridgeError("bad_request", prefix + ": action=" + step.action + " does not accept target");
+    }
+  }
+}
+
+function flagMatches(actual: boolean | undefined, expected: boolean, defaultTrue = false): boolean {
+  return (actual ?? defaultTrue) === expected;
+}
+
+export function matchesFlowTarget(node: ScreenNode, target: FlowTarget): boolean {
+  if (target.viewId !== undefined && node.viewId !== target.viewId) return false;
+  if (target.text !== undefined && node.text !== target.text) return false;
+  if (target.desc !== undefined && node.desc !== target.desc) return false;
+  if (target.hint !== undefined && node.hint !== target.hint) return false;
+  if (target.pkg !== undefined && node.pkg !== target.pkg) return false;
+  if (target.cls !== undefined && node.cls !== target.cls) return false;
+  if (target.clickable !== undefined && !flagMatches(node.clickable, target.clickable)) return false;
+  if (target.editable !== undefined && !flagMatches(node.editable, target.editable)) return false;
+  if (target.enabled !== undefined && !flagMatches(node.enabled, target.enabled, true)) return false;
+  if (target.visible !== undefined && !flagMatches(node.visible, target.visible, true)) return false;
+  if (target.focused !== undefined && !flagMatches(node.focused, target.focused)) return false;
+  if (target.selected !== undefined && !flagMatches(node.selected, target.selected)) return false;
+  return true;
+}
+
+function matchingNodes(snapshot: ScreenSnapshot, target: FlowTarget): ScreenNode[] {
+  return snapshot.nodes.filter((node) => matchesFlowTarget(node, target));
+}
+
+export function conditionMatches(snapshot: ScreenSnapshot, condition: FlowCondition): boolean {
+  if (condition.packageName !== undefined && snapshot.packageName !== condition.packageName) return false;
+  if (condition.activity !== undefined && snapshot.activity !== condition.activity) return false;
+  if (condition.activitySuffix !== undefined && !(snapshot.activity ?? "").endsWith(condition.activitySuffix)) return false;
+  if (condition.target) {
+    const count = matchingNodes(snapshot, condition.target).length;
+    if (condition.absent ? count !== 0 : count === 0) return false;
+  }
+  return true;
+}
+
+export function semanticSignature(snapshot: ScreenSnapshot): string {
+  return JSON.stringify({
+    packageName: snapshot.packageName,
+    activity: snapshot.activity,
+    width: snapshot.width,
+    height: snapshot.height,
+    orientation: snapshot.orientation,
+    windows: snapshot.windows,
+    nodes: snapshot.nodes,
+  });
+}
+
+function resolveUniqueTarget(snapshot: ScreenSnapshot, target: FlowTarget): ScreenNode {
+  const matches = matchingNodes(snapshot, target);
+  if (matches.length === 0) throw new PhoneBridgeError("target_not_found", "no UI node matches target in the latest tree");
+  if (matches.length > 1) {
+    const candidates = matches.slice(0, 5).map((node) => ({
+      id: node.id,
+      viewId: node.viewId,
+      text: node.text,
+      desc: node.desc,
+      bounds: node.bounds,
+    }));
+    throw new PhoneBridgeError("ambiguous_target", "target matched " + matches.length + " nodes: " + JSON.stringify(candidates));
+  }
+  return matches[0];
+}
+
+function nodeCenter(node: ScreenNode): { x: number; y: number } {
+  const [left, top, right, bottom] = node.bounds;
+  if (!(right > left && bottom > top)) {
+    throw new PhoneBridgeError("target_not_actionable", "node " + node.id + " has empty bounds");
+  }
+  if (node.visible === false || node.enabled === false) {
+    throw new PhoneBridgeError("target_not_actionable", "node " + node.id + " is not visible/enabled");
+  }
+  return { x: Math.round((left + right) / 2), y: Math.round((top + bottom) / 2) };
+}
+
+function finalSummary(snapshot: ScreenSnapshot | null) {
+  return snapshot ? {
+    capturedAtMs: snapshot.capturedAtMs,
+    packageName: snapshot.packageName,
+    activity: snapshot.activity,
+    title: snapshot.title,
+  } : null;
+}
+
+/** Execute a complete UI plan inside the MCP process without per-action model turns. */
+export async function runAgentFlow(
+  transport: FlowTransport,
+  input: AgentFlowInput,
+  hooks: FlowHooks = { assertActive: () => undefined, onSnapshot: () => undefined, wait: sleep },
+) {
+  validateAgentFlowInput(input);
+  const startedAtMs = Date.now();
+  const globalDeadline = startedAtMs + (input.timeoutMs ?? 15_000);
+  const pollMs = input.pollMs ?? 120;
+  const flowId = "flow-" + startedAtMs.toString(36) + "-" + nextFlowId++;
+  const pause = async (ms: number) => {
+    if (hooks.wait) await hooks.wait(ms);
+    else {
+      hooks.assertActive();
+      await sleep(ms);
+      hooks.assertActive();
+    }
+  };
+  let lastSnapshot: ScreenSnapshot | null = null;
+  let observationFresh = false;
+  let completed = 0;
+  let executed = 0;
+
+  const capture = async (includeImage: boolean): Promise<ScreenSnapshot> => {
+    hooks.assertActive();
+    const snapshot = await transport.screen(input.device, {
+      includeImage,
+      maxEdge: input.maxEdge,
+      maxNodes: input.maxNodes ?? 300,
+    });
+    lastSnapshot = snapshot;
+    observationFresh = true;
+    hooks.onSnapshot(snapshot);
+    return snapshot;
+  };
+
+  const waitFor = async (condition: FlowCondition, timeoutMs?: number): Promise<ScreenSnapshot> => {
+    const deadline = Math.min(globalDeadline, Date.now() + (timeoutMs ?? 5_000));
+    const requiredFrames = condition.stableFrames ?? (condition.stable ? 2 : 1);
+    let previousMatchSignature: string | null = null;
+    let matchingFrames = 0;
+    for (;;) {
+      const snapshot = await capture(false);
+      if (conditionMatches(snapshot, condition)) {
+        const signature = semanticSignature(snapshot);
+        matchingFrames = signature === previousMatchSignature ? matchingFrames + 1 : 1;
+        previousMatchSignature = signature;
+        if (matchingFrames >= requiredFrames) return snapshot;
+      } else {
+        previousMatchSignature = null;
+        matchingFrames = 0;
+      }
+      if (Date.now() >= deadline) {
+        throw new PhoneBridgeError("wait_timeout", "condition was not met within " + (timeoutMs ?? 5_000) + "ms: " + JSON.stringify(condition));
+      }
+      await pause(Math.max(0, Math.min(pollMs, deadline - Date.now())));
+    }
+  };
+
+  const control = async (command: ControlCommand): Promise<void> => {
+    hooks.assertActive();
+    await transport.control(input.device, command);
+    observationFresh = false;
+  };
+
+  for (let index = 0; index < input.steps.length; index++) {
+    const step = input.steps[index];
+    try {
+      if (Date.now() >= globalDeadline) throw new PhoneBridgeError("flow_timeout", "flow global timeout elapsed");
+      if (step.action === "wait_for") {
+        await waitFor(conditionFromStep(step), step.timeoutMs);
+      } else if (step.action === "assert") {
+        const snapshot = await capture(false);
+        const condition = conditionFromStep(step);
+        if (!conditionMatches(snapshot, condition)) {
+          throw new PhoneBridgeError("assertion_failed", "screen assertion failed: " + JSON.stringify(condition));
+        }
+      } else {
+        if (step.target) {
+          const snapshot = await capture(false);
+          const node = resolveUniqueTarget(snapshot, step.target);
+          const center = nodeCenter(node);
+          if (step.action === "set_text") {
+            if (!node.editable) throw new PhoneBridgeError("target_not_actionable", "node " + node.id + " is not editable");
+            if (!node.focused) {
+              await control({ action: "tap", x: center.x, y: center.y });
+              await waitFor({ target: { ...step.target, focused: true } }, step.timeoutMs);
+            }
+            await control({ action: "set_text", text: step.text! });
+          } else if (step.action === "tap" || step.action === "long_press") {
+            await control({
+              action: step.action,
+              x: center.x,
+              y: center.y,
+              ...(step.durationMs !== undefined ? { durationMs: step.durationMs } : {}),
+            });
+          } else {
+            throw new PhoneBridgeError("bad_request", "action=" + step.action + " does not accept target");
+          }
+        } else {
+          await control({
+            action: step.action,
+            x: step.x,
+            y: step.y,
+            x2: step.x2,
+            y2: step.y2,
+            durationMs: step.durationMs,
+            key: step.key,
+            text: step.text,
+          } as ControlCommand);
+        }
+        executed++;
+        if (step.waitFor) await waitFor(step.waitFor, step.timeoutMs);
+      }
+      completed++;
+    } catch (err) {
+      const error = errorInfo(err);
+      let screenError: { code: string; message: string } | undefined;
+      try {
+        await capture(input.returnScreen === "on_error" || input.returnScreen === "final");
+      } catch (captureErr) {
+        screenError = errorInfo(captureErr);
+      }
+      return {
+        ok: false,
+        flowId,
+        total: input.steps.length,
+        completed,
+        executed,
+        failedStep: { index, action: step.action },
+        cancelled: ["batch_cancelled", "plan_stale", "session_stopped"].includes(error.code),
+        error,
+        final: finalSummary(lastSnapshot),
+        screen: lastSnapshot,
+        screenError,
+        durationMs: Date.now() - startedAtMs,
+        completedAtMs: Date.now(),
+      };
+    }
+  }
+
+  let screenError: { code: string; message: string } | undefined;
+  try {
+    if (!observationFresh || input.returnScreen === "final" || input.returnSnapshot !== "none") {
+      await capture(input.returnScreen === "final");
+    }
+  } catch (err) {
+    screenError = errorInfo(err);
+    if (!lastSnapshot) {
+      return {
+        ok: false,
+        flowId,
+        total: input.steps.length,
+        completed,
+        executed,
+        failedStep: null,
+        cancelled: false,
+        error: screenError,
+        final: null,
+        screen: null,
+        screenError,
+        durationMs: Date.now() - startedAtMs,
+        completedAtMs: Date.now(),
+      };
+    }
+  }
+  return {
+    ok: true,
+    flowId,
+    total: input.steps.length,
+    completed,
+    executed,
+    failedStep: null,
+    cancelled: false,
+    final: finalSummary(lastSnapshot),
+    screen: input.returnSnapshot === "none" && input.returnScreen === "never" ? null : lastSnapshot,
+    screenError,
+    durationMs: Date.now() - startedAtMs,
+    completedAtMs: Date.now(),
+  };
+}

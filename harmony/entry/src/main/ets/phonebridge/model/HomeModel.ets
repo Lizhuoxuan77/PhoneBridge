@@ -62,7 +62,7 @@ export function buildHomeModel(status: LinkStatus, roots: RootBadge[],
   } else if (error !== null) {
     detail = '启动失败：' + error;
   } else if (roots.length === 0) {
-    detail = '先添加可访问的文件夹，再启动服务';
+    detail = '未添加可访问文件夹，启动后仅开放收件箱';
   } else {
     detail = '已添加 ' + roots.length + ' 个可访问文件夹，点击下方按钮启动服务';
   }
@@ -88,7 +88,7 @@ export function buildHomeModel(status: LinkStatus, roots: RootBadge[],
   m.detail = detail;
   m.showKeepAliveChip = running && status.keepAlive;
   m.mainText = running ? '断开连接' : '启动服务';
-  m.mainEnabled = running ? true : roots.length > 0;
+  m.mainEnabled = true;
   m.endpointsText = endpointsText;
   m.endpointsActive = running;
   return m;

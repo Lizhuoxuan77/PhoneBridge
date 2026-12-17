@@ -15,7 +15,9 @@ phonebridge/
 ├─ docs/plan-v2.md               # 功能规划 v2（弹窗配对 / MCP 工具 / 手机端体验，含实现状态）
 ├─ packages/phonebridge-mcp/           # 电脑端：MCP 服务器（TypeScript）+ 模拟手机
 │  ├─ src/index.ts               # stdio 入口（MCP 宿主拉起）
-│  ├─ src/server.ts              # 19 个 phonebridge_* 工具（读/写/索引/收件箱/审计/配对/界面快照/手机操控）
+│  ├─ src/server.ts              # 22 个 phonebridge_* 工具（读/写/索引/收件箱/审计/配对/界面快照/手机操控）
+│  ├─ src/agent-flow.ts          # MCP 内闭环 UI 流程：语义目标/条件等待/断言/紧凑结果
+│  ├─ src/agent-session.ts       # 常驻感知、采样帧/语义状态、设备串行锁与取消
 │  ├─ src/link/link.ts           # 链路层（P1 拆成 phonebridged 的部分）
 │  ├─ src/link/pairing.ts        # 配对客户端（P-256 ECDH + HKDF + AES-GCM）
 │  ├─ src/config.ts              # ~/.phonebridge/config.json（clientId + 设备令牌[含各手机 url]）
@@ -23,7 +25,7 @@ phonebridge/
 │  ├─ src/zip.ts                 # 解压手机端打包的 zip（store/deflate）
 │  ├─ src/workspace.ts           # 落盘、sha256、工作区边界、ifChanged 清单、zip 解包落盘
 │  ├─ src/mock-phone.ts          # 模拟手机（同协议：配对/索引/zip/inbox/写入审批/审计；--writes、--writable 等）
-│  └─ test/smoke.mjs             # 端到端 smoke 测试（66 项断言）
+│  └─ test/smoke.mjs             # 端到端 smoke 测试（83 项断言）
 └─ android/                      # 手机端伴侣 App（Kotlin + Jetpack Compose，7 个 Gradle 模块）
    ├─ app/                       # :app          Application/AppGraph 手工装配 · 权限/主题/图标 · Manifest 合并
    ├─ feature/link/              # :feature:link Compose UI：Home(MainActivity + HomeRoute + HomeScreen 四标签页[概览/共享/电脑/设置] + HomeModel + 配对/写入审批弹窗) + Picker(DirectoryPickerActivity + Route/Screen + DirectoryPickerState) + kit(Theme/EdgeToEdge)
@@ -58,7 +60,7 @@ npm run mock-phone -- --root ./mock-root --port 8787 --token devtoken
 #   界面快照：--screen on|off（默认 on；off 时 capabilities.screen=false，/v1/screen 返回 403 screen_disabled）
 #   电脑操控：--control on|off（默认 on；off 时 capabilities.control=false，/v1/control 返回 403 control_disabled）
 
-# 2) 自动化验收：会自己起 mock 手机 + 真实 MCP stdio 客户端，跑 66 项断言
+# 2) 自动化验收：会自己起 mock 手机 + 真实 MCP stdio 客户端，跑 83 项断言
 npm run smoke
 ```
 
@@ -66,7 +68,7 @@ npm run smoke
 
 1. 手机上打开「设置 → 界面快照（无障碍）→ 去开启」，启用 **PhoneBridge 界面与操控**。
 2. 返回 PhoneBridge，打开「设置 → 电脑访问权限 → **允许电脑操控**」（默认关闭），并启动连接服务。若尚未授予无障碍权限，点击开关会弹出提示并跳转系统无障碍设置；授权返回后再次点击即可。
-3. 按下一节配置 MCP 宿主并完成配对，然后让 Agent 按「快照 → 操作 → 再快照」流程调用工具：
+3. 按下一节配置 MCP 宿主并完成配对，然后让 Agent 按需获取快照；确定性操作不再强制逐步截图，连续操作优先合并成批次：
 
 ```json
 // 1. phonebridge_screen：读取 nodes[].bounds，计算目标中心坐标
@@ -84,6 +86,75 @@ npm run smoke
 ```
 
 `phonebridge_control` 由 MCP 服务器内部调用手机 `/v1/control`，不需要也不应绕过 MCP 直连。协议细节见 `docs/protocol.md` §6.17。此功能仅 Android 可用；HarmonyOS 返回 `control_unsupported`。
+
+低延迟操作与常驻感知（电脑端编排，**未增加手机协议路由**）。Agent 操控手机时建议加载配套 skill：[`.agents/skills/phonebridge-control/SKILL.md`](.agents/skills/phonebridge-control/SKILL.md)，它会按确定性/动态场景选择短批次、减少逐步截图，并用帧号、revision 和动作有效期约束预测：
+
+```json
+// phonebridge_automate：一次调用完成多步 UI 流程，中间无需模型逐步截图/算坐标
+{
+  "steps":[
+    {"action":"tap","target":{"desc":"Phone"}},
+    {"action":"tap","target":{"desc":"Keypad"},"waitFor":{"target":{"viewId":"com.google.android.dialer:id/digits","editable":true}}},
+    {"action":"set_text","target":{"viewId":"com.google.android.dialer:id/digits"},"text":"1111112299"},
+    {"action":"assert","target":{"viewId":"com.google.android.dialer:id/digits","text":"1111112299"}},
+    {"action":"tap","target":{"viewId":"com.google.android.dialer:id/dialpad_voice_call_button"},"commit":true,"waitFor":{"activitySuffix":".InCallActivity"}}
+  ],
+  "returnScreen":"never",
+  "returnSnapshot":"none"
+}
+
+// 单次操作并在同一 MCP 调用里返回结果截图；returnScreen 默认 false
+{"action":"tap","x":540,"y":1200,"returnScreen":true}
+
+// phonebridge_control_batch：三次操作只取最后一张截图
+{
+  "actions":[
+    {"action":"tap","x":540,"y":1200},
+    {"action":"set_text","text":"你好","settleMs":80},
+    {"action":"key","key":"back"}
+  ],
+  "returnScreen":"final",
+  "stopOnError":true
+}
+
+// phonebridge_screen_session：启动常驻感知（默认不保留图片，降低开销）
+{"action":"start","intervalMs":500,"includeImage":false,"maxNodes":300}
+// → 返回 sessionId、revision、latestFrame.frameId、stateId、contextHash 与首帧节点 diff
+// adaptive 默认 true；可用 minIntervalMs/maxIntervalMs 限制自适应采样范围
+
+// 只读取电脑缓存，不向手机发起新截图请求
+{"action":"status","sessionId":"screen-...","includeSnapshot":false,"historyLimit":3}
+
+// 带语义状态/版本/有效期保护的批次；无变化轮询不会使 basedOnState 失效
+{
+  "sessionId":"screen-...",
+  "planRevision":1,
+  "basedOnState":1,
+  "contextHash":"01ab...",
+  "maxFrameAgeMs":1000,
+  "actions":[{
+    "action":"tap","x":540,"y":1200,
+    "expiresAtMs":1797495900000,
+    "waitFor":{"target":{"viewId":"com.example:id/ready"},"stableFrames":2,"timeoutMs":1500}
+  }],
+  "screenOptions":{"maxEdge":720,"maxNodes":40,"clickableOnly":true,"includeWindows":false,"nodes":"changed"},
+  "returnScreen":"final"
+}
+
+// 取消后续动作（revision +1）或停止感知
+{"action":"cancel","sessionId":"screen-..."}
+{"action":"stop","sessionId":"screen-..."}
+```
+
+`phonebridge_automate` 支持 `tap/long_press/swipe/key/set_text/wait_for/assert`。语义目标可按 `viewId/text/desc/hint/pkg/cls` 与可点击、可编辑、启用、可见、聚焦、选中状态组合匹配；动作目标必须唯一，执行时基于最新 UI 树计算坐标。`wait_for` 和动作后的 `waitFor` 默认每 120ms 轮询纯 UI 树，`stable:true` 要求连续两次匹配且语义树一致，`stableFrames` 可指定 1..20 个连续稳定样本；`target + absent:true` 用于等待节点消失；`set_text` 会自动点击目标并等待输入焦点。成功默认只返回完成数和最终页面摘要；执行失败返回 `ok:false`、`failedStep`、错误和紧凑 UI 树，`returnScreen:on_error` 可附一张失败截图。`commit` 用于标记用户明确要求的外部副作用动作，流程不会自动重试失败动作。
+
+批次/单动作可带 `settleMs`（0..10000）与通用 `waitFor`：后者支持 package/activity/activitySuffix、目标存在或消失、连续稳定帧及独立 timeout/poll。两者均在电脑端执行且可被会话 `cancel/stop` 即时中断；如果控制已发出而后条件失败或被取消，结果会明确 `controlExecuted:true`，不会误报为未执行。`settleMs` 不改变手势本身的 `durationMs`，这些字段均不进入手机协议。
+
+预测保护包括 `basedOnFrame`（严格同一采样）、`basedOnState`（允许无变化采样）、`contextHash`（包名/Activity/方向/窗口上下文）和 `maxFrameAgeMs`。`action_expired` 默认停止后续预测链，即使 `stopOnError:false`；只有显式 `continueOnExpired:true` 才继续。`stale_frame/stale_state/context_changed/plan_stale` 始终停止。
+
+`phonebridge_screen`、`control/control_batch` 的 `screenOptions`、`screen_session` 和 `automate` 返回快照支持 PC 端精简投影：`clickableOnly` 只返回可动作节点，`includeWindows:false` 省略窗口，`nodes:"changed"` 只返回相对该设备上一次**返回给模型**的快照所新增/变化的节点及 `removedNodes`。会话内部仍保存完整原始树，条件匹配和状态判断不受投影影响。
+
+`phonebridge_screen_session` 在电脑端串行轮询既有 `/v1/screen`，与同一设备的批次/流程执行共用串行锁；缓存最新帧和最近 20 份节点/窗口 diff，`status` 不访问手机。`frameId` 每次采样递增，`stateId` 仅语义 UI 变化时递增，因此坐标保护可使用 `basedOnState`，不再被无变化轮询误伤。操作后的结果截图会立即推进会话帧，较旧的轮询结果不会覆盖新帧。`cancel` 无法撤回已经发出的 HTTP 手势，但会立即中断电脑端 settle/条件等待并取消关联批次/流程中尚未执行的步骤。自适应轮询默认开启：画面稳定时逐步降频，语义变化时加速，截图失败时指数退避；`intervalMs/minIntervalMs/maxIntervalMs` 与状态中的 `stableSamples/consecutiveErrors` 可观测该过程。它是低轮询开销的感知会话，**不是视频流，也尚不能检测用户真实触摸抢控**。Android 与 HarmonyOS 都可按各自既有截屏能力使用；批量手势与 UI 流程的控制步骤仍仅 Android 支持。
 
 ### 配置到 MCP 宿主
 
@@ -140,8 +211,11 @@ npm run smoke
 | `phonebridge_recent` | 按修改时间倒序列文件：`root`/`kind`/`ext`/`since`/`limit`；优先走索引 |
 | `phonebridge_tree` | 递归目录概览：`path`/`depth`/`limitPerDir`/`maxDirs`，替代多次 `list_dir` |
 | `phonebridge_thumbnail` | 返回图片缩略图（MCP image 内容块，JPEG ≤300KB）；非图片报 `not_image` |
-| `phonebridge_screen` | 当前界面快照：返回截图（MCP image 内容块）+ 无障碍 UI 树（前台包名/标题、节点文字/描述/提示/viewId/bounds/可点击/可编辑/滚动/选中/聚焦等）；`includeImage?`（默认 true）、`maxEdge?`（320..2048，默认 1080）、`maxNodes?`（1..1000，默认 300）；只读快照，不点击不输入；无障碍未开启报 `screen_disabled` |
-| `phonebridge_control` | 通过 MCP 操控 Android：`tap`/`long_press`/`swipe`/`key`/`set_text`，支持 `device?`；坐标取 `phonebridge_screen` 的物理像素 `bounds`；需无障碍与「允许电脑操控」同时开启；`set_text` 替换当前焦点输入框；HarmonyOS 报 `control_unsupported` |
+| `phonebridge_screen` | 当前界面快照：截图 + 无障碍 UI 树；`includeImage/maxEdge/maxNodes` 控制采集，`clickableOnly/includeWindows/nodes=changed` 控制 PC 端精简输出；只读，不点击不输入 |
+| `phonebridge_screen_session` | 常驻感知：`frameId/stateId/contextHash`、最新快照与 20 份 diff；默认自适应轮询，稳定降频/变化加速/错误退避；`status` 只读缓存；取消会中断关联等待 |
+| `phonebridge_automate` | MCP 内闭环执行 1..50 步 UI 流程；语义目标、存在/消失条件、稳定帧、断言、自动聚焦、可取消等待及 `basedOnState/contextHash/maxFrameAgeMs`；默认不取图，失败给紧凑树 |
+| `phonebridge_control` | 通过 MCP 操控 Android：`tap`/`long_press`/`swipe`/`key`/`set_text`；默认不截图，`returnScreen:true` 合并结果截图；可带 `sessionId/planRevision/basedOnFrame/basedOnState/expiresAtMs`；HarmonyOS 报 `control_unsupported` |
+| `phonebridge_control_batch` | 一次调用串行执行 1..50 个已知 Android 动作；`returnScreen: never|final|each`，支持 `stopOnError`、逐动作 `settleMs`/有效期、revision、帧与语义状态检查；取消跳过未执行动作 |
 | `phonebridge_read_text` | 小文本内联返回（≤1 MiB，可分段）；`encoding: auto\|utf-8\|gbk\|utf-16\|utf-16le\|utf-16be`、`lines`（1 起始行范围，如 `"1-40"`、`"10-"`）；二进制/更大文件报错并提示用 `phonebridge_fetch` |
 | `phonebridge_fetch` | 单文件或 `paths[]`（≤20）流式下载到电脑工作区；默认 `ifChanged` 跳过未变文件；返回 `localPath/size/sha256/source/mime/mtimeMs` |
 | `phonebridge_fetch_many` | 批量下载（≤20）到本地目录；`zip:true` 时手机端打包成 zip 再在电脑解包；返回逐项结果与失败清单 |
@@ -170,7 +244,7 @@ cd android
 
 1. 把 APK 传到手机安装（或 `adb install app/build/outputs/apk/debug/app-debug.apk`）。
    - **界面快照与电脑操控（Android，可选）**：App「设置 → 电脑访问权限 → 界面快照（无障碍）→ 去开启」跳到系统无障碍设置，启用「PhoneBridge 界面与操控」；返回后 `capabilities.screen=true` 即可用 `phonebridge_screen`。快照只读；若需电脑直接点击/滑动/输入，再单独打开「允许电脑操控」（默认关闭），通过 MCP 调用 `phonebridge_control`（内部走 `/v1/control`）。关闭任一项后 `capabilities.control=false`。鸿蒙端走「屏幕截图」权限（无 UI 树、无手势注入）。
-2. 打开 PhoneBridge → 点「＋ 添加目录」：首次会让你授权一个存储位置（系统文件选择器，如内部存储或 SD 卡），之后在应用内的目录选择页里**勾选一个或多个目录**（点目录进入下一级，点右侧圆圈多选；「当前目录」也可直接勾选），右上角「完成」保存。可反复「＋ 添加目录」增减或换位置，已共享的目录在列表里可直接「移除」→ **启动服务**。
+2. 打开 PhoneBridge → 点「＋ 添加目录」：首次会让你授权一个存储位置（系统文件选择器，如内部存储或 SD 卡），之后在应用内的目录选择页里**勾选一个或多个目录**（点目录进入下一级，点右侧圆圈多选；「当前目录」也可直接勾选），右上角「完成」保存。可反复「＋ 添加目录」增减或换位置，已共享的目录在列表里可直接「移除」→ **启动服务**。也可以不添加任何目录直接启动，此时仅开放应用私有 `/inbox` 收件箱；运行中移除最后一个目录不会停止服务。
 3. 手机与电脑连同一个 Wi-Fi（或电脑连手机热点）时可直接用。App 底部为四个标签：**概览**（服务状态、主按钮与两个汇总入口）/ **共享**（Android 管理共享目录与按根切换可写；HarmonyOS 管理「可访问的文件夹」——系统文件夹选择器添加，每个文件夹独立设置读取/写入权限：允许/询问/禁止）/ **电脑**（已配对电脑与解除配对）/ **设置**（常用访问权限、文件搜索加速、临时共享 1 小时，以及开发者选项入口）。电脑写入按文件夹的写入权限决定：允许直接写入、询问每次手机弹窗确认、禁止直接拒绝。系统分享面板可「分享到 PhoneBridge」→ 落 `/inbox` 根。可用连接地址、LAN/UDP/BLE/P2P 状态、设备信息、运行日志与审计集中在「设置 → 开发者选项」；可复制地址、当前日志或脱敏诊断信息；**无需再复制令牌**：电脑端首次调用 `phonebridge_pair` 时手机前台弹出「允许这台电脑访问？」（后台/锁屏为高优先级通知，带允许/拒绝按钮），核对 6 位码后点「允许并记住」即可。旧全局令牌收在「设置 → 开发者选项 → 手动连接与设备」，默认遮罩，仅用于旧版/mock/排障。日志里出现 `UDP 自动发现已开启：端口 8788` 表示发现服务正常。
    - **不想连同一 Wi-Fi**：无需打开任何应用内开关。Android 与 HarmonyOS 都会在服务启动时自动准备 P2P（旧版保存的关闭状态不再生效），设置页不展示传输方式开关或专用卡片。电脑优先走同一局域网的 UDP/HTTP；UDP 发现不到时自动尝试 P2P：电脑有蓝牙 → 手机 BLE 广播 + GATT 提供连接信息（日志 `BLE GATT 会合服务已开启`、`BLE GATT 已写入 P2P 连接信息`），电脑据此加入 P2P，`link.via = ble-p2p`；电脑没蓝牙 → 直接扫 P2P 加入，`link.via = p2p`。系统 Wi-Fi/蓝牙与附近设备权限仍是平台必需条件，失败会在运行日志中记录具体原因，不影响局域网连接。
 4. 启动后通知栏有**常驻通知**，带「**断开连接**」按钮（通知里点一下或 App 内点「断开连接」都会停止服务、释放 WakeLock 并移除通知）；切到后台或从多任务划掉界面，服务仍继续运行。每个共享目录各是一个虚拟根：旧版单目录升级后别名仍是 `/files`，新添加的目录按文件夹名生成小写 ASCII 别名（如 `Download` → `/download`，冲突加 `-2`），App 的共享目录列表和 `phonebridge_status` 的 `roots` 会列出实际别名；范围外目录一律不可达。
@@ -205,6 +279,8 @@ node tests/run-tests.mjs                    # 36 项协议/模型/权限单测
   通知「断开连接」停止监听；回桌面 20 s、熄屏 40 s 后仍可读文件。BLE 广播/GATT、Wi-Fi P2P 与真实跨机 UDP 发现因模拟器无对应能力/网络隔离尚未真机验证（代码已做降级并记日志）。
 
 ## 当前限制（P0，诚实清单）
+
+- 常驻感知目前是 MCP 电脑端轮询与 diff，不是手机推送/WebRTC 视频；取消以 `sessionId + planRevision` 关联为前提，且不能中止已经发出的手势或检测手机本地真实触摸。
 
 - **Android 端**已编译通过并跑通 33 项单测（ProtocolTest 17 + M2M3Test 7 + ControlCommandTest 3 + HomeModel 6）。**界面快照已在 Android 16（API 36）模拟器实测**：无障碍启用后 `capabilities.screen=true`、`/v1/screen` 返回 UI 树 + JPEG 截图（`maxEdge` 缩放、`includeImage=0` 仅树、`maxNodes` 截断），关闭无障碍后 `screen=false` 且返回 `403 screen_disabled`，经 MCP `phonebridge_screen` 拿到 image+text 内容块；其余 M2/M3 功能在 Android 上的运行时行为仍未经真机验证；`phonebridge_control`/`/v1/control` 已通过 JVM 参数校验测试、Android 编译与 MCP+mock 端到端测试，真实手势仍需在设备上确认，电脑侧 + 协议已用 mock 手机端到端验证。
   **HarmonyOS 端**已在 6.1.1 模拟器完成运行时验证：M1 弹窗配对全链路；**M2/M3 全链路实测**（配对 → 首页开启「允许电脑写入」→ 写入 UTF-8/GBK/UTF-16 文件并 `read_text` 校验编码/行范围 → 索引 `search/recent` source=index → `fetch_many zip` 解包 sha256 匹配 → `mkdir/move/delete` 与回收站隐藏 → 拒绝写入不落盘 → 收件箱清空 → 审计事件齐全 → 临时共享返回 `sessionExpiresAtMs`）；BLE 广播/GATT 与 Wi-Fi P2P 只经过编译与降级路径验证，未在真机跑通。**界面快照与缩略图已在模拟器实测**：截屏授权弹窗 → `capabilities.screen=true` → `/v1/screen` 返回 JPEG（前台/后台均成功）、`/v1/fs/thumbnail` 返回 JPEG（非图片 415 `not_image`、缺参 400、缺失文件 404），经 MCP `phonebridge_screen`/`phonebridge_thumbnail` 拿到 image 内容块。

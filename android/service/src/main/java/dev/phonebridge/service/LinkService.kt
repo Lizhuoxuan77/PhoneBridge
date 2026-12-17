@@ -58,15 +58,10 @@ class LinkService : Service() {
             }
             LinkActions.ACTION_RELOAD_ROOTS -> {
                 val roots = host.shareStore.loadRoots(contentResolver)
-                if (roots.isEmpty()) {
-                    stopLink()
-                    START_NOT_STICKY
-                } else {
-                    host.linkLog.log("共享目录已更新（${roots.size} 个），重启服务")
-                    startForegroundCompat(notification.build("正在重启…"))
-                    orchestrator.start()
-                    START_STICKY
-                }
+                host.linkLog.log("共享目录已更新（${roots.size} 个），重启服务")
+                startForegroundCompat(notification.build("正在重启…"))
+                orchestrator.start()
+                START_STICKY
             }
             LinkActions.ACTION_STOP -> {
                 stopLink()
@@ -75,10 +70,6 @@ class LinkService : Service() {
             null -> {
                 // System restarted the sticky service after killing the process: resume if configured.
                 if (!host.statusStore.snapshot().running) {
-                    if (host.shareStore.loadRoots(contentResolver).isEmpty()) {
-                        stopSelf()
-                        return START_NOT_STICKY
-                    }
                     startForegroundCompat(notification.build("正在启动…"))
                     orchestrator.start()
                 }

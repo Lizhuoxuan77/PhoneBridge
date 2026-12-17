@@ -460,7 +460,13 @@ Content-Type: application/json
 - **Android**：通过 `AccessibilityService.dispatchGesture`、`performGlobalAction` 与 `AccessibilityNodeInfo.ACTION_SET_TEXT` 实现；同一时刻只执行一个操控命令。该能力可操作前台任意应用，只应在可信局域网内对可信电脑开启。
 - **HarmonyOS**：三方应用没有无障碍手势注入 API，`capabilities.control` 恒为 `false`，路由明确返回 `403 control_unsupported`，不静默忽略。
 
-电脑端通过 `phonebridge_control` MCP 工具使用本路由；典型流程为 `phonebridge_screen` 获取节点坐标 → `phonebridge_control` 执行 → 再次 `phonebridge_screen` 验证。
+电脑端通过 `phonebridge_control` MCP 工具使用本路由。典型流程为 `phonebridge_screen` 获取节点坐标 → `phonebridge_control` 执行；确定性动作不再强制逐步截图，`returnScreen:true` 可在同一 MCP 调用中执行并取结果图。`phonebridge_control_batch` 在电脑端串行复用本路由，一次 MCP 调用执行 1..50 个动作并按 `never/final/each` 取图；逐动作 `settleMs`（0..10000）与 `waitFor` 均在电脑端实现，不进入 `/v1/control` 请求。`waitFor` 复用通用 package/activity/activitySuffix/target 条件，支持 `absent`、`stableFrames`、timeout 和 poll。settle/条件等待可被 cancel/stop 即时中断；控制已发出时返回 `controlExecuted:true`。过期动作默认终止后续预测链，只有显式 `continueOnExpired:true` 才继续。
+
+`phonebridge_automate` 是 MCP 进程内的闭环流程执行器：一次接收 1..50 步 `tap/long_press/swipe/key/set_text/wait_for/assert`，在每步需要目标时读取最新 `/v1/screen`，按 `viewId/text/desc/hint/pkg/cls` 和状态标志解析唯一节点并计算坐标，再调用原有 `/v1/control`。`wait_for` 与控制步骤的 `waitFor` 默认每 120ms 轮询纯 UI 树，支持 package/activity/activitySuffix/target 和连续两次一致匹配；`stableFrames` 可指定 1..20 帧，`absent:true` 可等待目标消失；目标输入会先点击并等待聚焦。成功默认仅返回完成数和页面摘要，失败返回 `ok:false`、`failedStep`、`error` 与紧凑树，`returnScreen:on_error` 可附单张截图。`commit` 只标记用户明确要求的外部副作用步骤，执行器不自动重试失败动作。
+
+`phonebridge_screen_session` 串行复用 `/v1/screen` 维护采样帧、语义状态、节点 diff、revision、取消和过期检查；同设备轮询、批次与流程共用串行锁，不并发读取/操控。`frameId` 每次采样递增，`stateId` 仅语义 UI 变化时递增；`basedOnFrame` 要求同一采样，`basedOnState` 允许无变化轮询但拒绝语义变化。帧还包含包名/Activity/方向/窗口的 `contextHash`，控制可用 `maxFrameAgeMs` 拒绝过旧观察。自适应轮询默认开启，稳定时降频、变化时加速、错误时退避，范围由 min/maxIntervalMs 限制。这些均为电脑端编排，未改变手机请求/响应 schema。
+
+所有模型侧快照入口支持 PC 端投影参数 `clickableOnly/includeWindows/nodes=changed`；changed 相对该设备上一次返回给模型的快照计算，附 `removedNodes` 和 `projection` 统计。会话内部仍保存完整原始树，条件匹配、context/state 与 diff 不使用裁剪树。`control/control_batch` 通过 `screenOptions` 同时设置采集与投影参数。
 
 ## 7. 设备自动发现（UDP 广播，已实现）
 
@@ -509,8 +515,11 @@ mDNS（`_phonebridge._tcp`）规划在后续版本。
 | `phonebridge_recent` | `root?`, `kind?`, `ext?`, `since?`, `limit?`, `device?` | 按修改时间倒序列文件 |
 | `phonebridge_tree` | `path?`, `depth?`, `limitPerDir?`, `maxDirs?`, `device?` | 递归目录概览（电脑端多次 `list_dir` 组装） |
 | `phonebridge_thumbnail` | `path`, `maxEdge?`, `device?` | 返回 MCP image 内容块（JPEG ≤300 KB）+ 元数据 |
-| `phonebridge_screen` | `includeImage?`, `maxEdge?`, `maxNodes?`, `device?` | 当前界面快照：MCP image 内容块（截图，独立 image 块）+ JSON 无障碍快照（前台包名/标题/窗口/节点）；`includeImage:false` 仅文本树；无截图权限或无障碍未开启见 `screen_disabled`/`errors` |
-| `phonebridge_control` | `action`, `x?`, `y?`, `x2?`, `y2?`, `durationMs?`, `key?`, `text?`, `device?` | 通过 MCP 执行 Android 点击/长按/滑动/系统按键/焦点输入框填字；条件参数同 §6.17；需 `capabilities.control=true`，否则返回 `control_disabled`/`control_unsupported` |
+| `phonebridge_screen` | `includeImage?`, `maxEdge?`, `maxNodes?`, `clickableOnly?`, `includeWindows?`, `nodes?`, `device?` | 当前界面快照：MCP image 内容块（截图，独立 image 块）+ JSON 无障碍快照（前台包名/标题/窗口/节点）；`includeImage:false` 仅文本树；无截图权限或无障碍未开启见 `screen_disabled`/`errors` |
+| `phonebridge_screen_session` | `action`, `sessionId?`, `intervalMs?`, `adaptive?`, `min/maxIntervalMs?`, `includeImage?`, 快照投影参数, `includeSnapshot?`, `historyLimit?`, `device?` | 常驻感知：缓存最新帧与最近 20 份 diff；`frameId` 按采样递增，`stateId` 按语义变化递增；`status` 不访问手机；支持取消/停止 |
+| `phonebridge_automate` | `steps[]`, `timeoutMs?`, `pollMs?`, `returnScreen?`, `returnSnapshot?`, `screenOptions?`, 会话/状态/上下文/帧年龄保护, `device?` | MCP 内闭环执行语义 UI 流程；目标解析、条件等待、断言、输入聚焦、紧凑结果；复用既有 screen/control 路由，控制步骤仅 Android |
+| `phonebridge_control` | 原控制参数 + `returnScreen?`, `settleMs?`, `waitFor?`, `screenOptions?`, 会话/状态/上下文/帧年龄/过期保护, `device?` | 执行 Android 控制；默认不取图；支持会话版本、旧采样/语义状态与过期保护 |
+| `phonebridge_control_batch` | `actions[]`, `returnScreen?`, `screenOptions?`, `stopOnError?`, `continueOnExpired?`, 会话/状态/上下文/帧年龄保护, `device?` | 一次调用串行执行 1..50 个已知 `/v1/control` 动作；最终/逐步/不取图；取消跳过未执行动作 |
 | `phonebridge_read_text` | `path`, `offset?`, `limit?`, `encoding?`, `lines?`, `device?` | 小文本内联返回，支持 GBK/UTF-16 与行范围；二进制或超大文件报错并提示 `phonebridge_fetch` |
 | `phonebridge_fetch` | `path?` 或 `paths[]`, `dest?`, `ifChanged?`, `device?` | 单文件或批量（≤20）流式下载到工作区；`ifChanged` 默认 true |
 | `phonebridge_fetch_many` | `paths[]`(1..20), `zip?`, `destDir?`, `ifChanged?`, `device?` | 批量下载；`zip:true` 时手机打包 zip 并解包到 `destDir`，返回逐文件 `{name,localPath,size,sha256}`；`zip:false` 时逐项结果 + 失败清单 |

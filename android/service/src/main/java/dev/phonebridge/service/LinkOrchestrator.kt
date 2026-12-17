@@ -71,13 +71,9 @@ class LinkOrchestrator(
 
         val settings = host.appSettings
         val specs = host.shareStore.loadRoots(context.contentResolver)
-        if (specs.isEmpty()) {
-            failStart("还没有选择共享目录")
-            return
-        }
         val opened = ServedRoots.open(context.contentResolver, specs)
         for (s in opened.skipped) log("跳过不可用的共享目录「${s.spec.name}」：${s.reason}")
-        if (opened.roots.isEmpty()) {
+        if (specs.isNotEmpty() && opened.roots.isEmpty()) {
             failStart("共享目录的访问授权已失效，请重新选择")
             return
         }
