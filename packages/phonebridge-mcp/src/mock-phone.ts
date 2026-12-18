@@ -209,6 +209,16 @@ interface MockContext {
   screenEnabled: boolean;
   controlEnabled: boolean;
   focusedNodeId: number | null;
+  /** Simulated accessibility UI event counter (bumped when a control action visibly changes state). */
+  uiEventCount: number;
+  lastUiEventAtMs: number | null;
+  lastUiEventType: string | null;
+}
+
+function recordMockUiEvent(ctx: MockContext, type: string): void {
+  ctx.uiEventCount += 1;
+  ctx.lastUiEventAtMs = Date.now();
+  ctx.lastUiEventType = type;
 }
 
 class ApiError extends Error {
@@ -1987,7 +1997,11 @@ function handleControl(ctx: MockContext, body: Record<string, unknown>): unknown
           node.editable && x >= node.bounds[0] && x <= node.bounds[2] &&
           y >= node.bounds[1] && y <= node.bounds[3]
         );
-        ctx.focusedNodeId = focused >= 0 ? focused : null;
+        const nextFocused = focused >= 0 ? focused : null;
+        if (ctx.focusedNodeId !== nextFocused) {
+          ctx.focusedNodeId = nextFocused;
+          recordMockUiEvent(ctx, "TYPE_WINDOW_CONTENT_CHANGED");
+        }
       }
       break;
     case "long_press":
@@ -2009,7 +2023,7 @@ function handleControl(ctx: MockContext, body: Record<string, unknown>): unknown
     default:
       throw new ApiError(400, "bad_request", "action must be one of: tap, long_press, swipe, key, set_text");
   }
-  return { ok: true, action, performedAtMs: Date.now() };
+  return { ok: true, action, performedAtMs: Date.now(), uiEventCount: ctx.uiEventCount };
 }
 
 function handleScreen(ctx: MockContext, params: URLSearchParams): unknown {
@@ -2070,6 +2084,12 @@ function handleScreen(ctx: MockContext, params: URLSearchParams): unknown {
     nodeCount,
     nodesTruncated: nodeCount > emitted.length,
     accessibility: { enabled: true, windowsIncluded: true },
+    uiEvents: {
+      count: ctx.uiEventCount,
+      ...(ctx.uiEventCount > 0
+        ? { lastAtMs: ctx.lastUiEventAtMs ?? Date.now(), lastType: ctx.lastUiEventType ?? "TYPE_WINDOW_CONTENT_CHANGED" }
+        : {}),
+    },
     screenshot: null,
   };
   if (includeImage) {
@@ -2523,6 +2543,9 @@ function main(): void {
     screenEnabled: opts.screenEnabled,
     controlEnabled: opts.controlEnabled,
     focusedNodeId: null,
+    uiEventCount: 0,
+    lastUiEventAtMs: null,
+    lastUiEventType: null,
   };
   const server = createMockServer(ctx, opts.token);
   let discoverySock: dgram.Socket | null = null;

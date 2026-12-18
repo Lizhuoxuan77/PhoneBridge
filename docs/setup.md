@@ -78,6 +78,24 @@ npm run mock-phone -- --root ./mock-root --port 8787 --token devtoken
 3. 新开一个对话，让 Agent 调 `phonebridge_status`；若返回 `pairing_required`，再调 `phonebridge_pair` 并在手机弹窗核对 6 位码后点「允许」。之后 `phonebridge_status` 返回设备信息和根列表即接入成功。
 4. 注意：**MCP 服务器不用手动启动**——WorkBuddy 在需要时自己用 stdio 拉起 `node dist/index.js` 并在会话结束时关掉；你真正要在后台跑的是「手机端服务」（真机 App，或 mock 手机）。
 
+## 安装配套 skill 到 Agent
+
+`skills/phonebridge-control` 是 `phonebridge-mcp` 的配套 Agent skill（操控手机时优先走短批次、少截图）。它的**源头**在仓库里，但**安装目标**是用户级 skill 目录——这样才与项目解耦、在任何项目和会话里都生效。推荐在配置完 MCP 之后装：
+
+```bash
+node skills/install-skill.mjs                      # 复制到 ~/.workbuddy/skills/phonebridge-control
+node skills/install-skill.mjs --link               # 开发期用：建目录链接指向仓库源，改源即时生效（Windows 为 junction，无需管理员权限）
+cd packages/phonebridge-mcp && npm run install:skill  # 等价入口
+```
+
+其他宿主：加 `--claude` 同时装到 `~/.claude/skills/`；加 `--target <skills根目录>` 装到任意位置（可重复）。改完 skill 后复制方式需重跑一次脚本，`--link` 方式不用。
+
+校验：
+
+```bash
+ls -l ~/.workbuddy/skills/phonebridge-control/SKILL.md   # 用户级目录里有这份文件
+```
+
 ## 手机端（Android）
 
 产物：`android/app/build/outputs/apk/debug/app-debug.apk`（minSdk 26 / targetSdk 36）。

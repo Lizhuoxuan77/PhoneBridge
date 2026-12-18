@@ -15,7 +15,8 @@
     "start": "node dist/index.js",
     "mock-phone": "node dist/mock-phone.js",
     "smoke": "node test/smoke.mjs",
-    "mock:dev": "node dist/mock-phone.js --root ./mock-root --port 8787 --token phonebridge-dev-token"
+    "mock:dev": "node dist/mock-phone.js --root ./mock-root --port 8787 --token phonebridge-dev-token",
+    "install:skill": "node ../../skills/install-skill.mjs"
   },
   "engines": {
     "node": ">=20"

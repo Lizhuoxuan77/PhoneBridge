@@ -7,7 +7,7 @@
 ### 功能边界
 
 - 常驻感知是 MCP 电脑端轮询与 diff，**不是手机推送/WebRTC 视频流**；取消以 `sessionId + planRevision` 关联为前提，且不能中止已经发出的手势或检测手机本地真实触摸。
-- **HarmonyOS 不提供 UI 树与手势注入**：鸿蒙商用版已对三方应用关闭无障碍节点树查询（`AccessibilityExtensionAbility` 自 API 12 起废弃，新接口为系统接口，需 `system_basic` 级权限），也没有对三方开放无障碍手势注入。故鸿蒙端 `/v1/screen` 仅返回截图，`accessibility.enabled` 恒为 `false`、`nodes` 为空；`capabilities.control=false`、`POST /v1/control` 返回 `403 control_unsupported`。UI 树与电脑操控仅 Android 可用。
+- **HarmonyOS 不提供 UI 树与手势注入**：鸿蒙商用版已对三方应用关闭无障碍节点树查询（`AccessibilityExtensionAbility` 自 API 12 起废弃，新接口为系统接口，需 `system_basic` 级权限），也没有对三方开放无障碍手势注入。故鸿蒙端 `/v1/screen` 仅返回截图，`accessibility.enabled` 恒为 `false`、`nodes` 为空；`capabilities.control=false`、`POST /v1/control` 返回 `403 control_unsupported`。UI 树与电脑操控仅 Android 可用。鸿蒙端也没有无障碍事件通道，`/v1/screen` 不带 `uiEvents`、`/v1/control` 不带 `uiEventCount`；电脑端把缺失该字段视为不支持，`finalSettle` 省略 `uiEventsSinceAction/noUiEventsSinceAction`，`wait_timeout` 诊断省略事件信息。
 - **配对**：两端弹窗均提供「拒绝 / 允许并记住」，暂未提供「仅本次」；二维码/扫码配对未实现。配对端点免鉴权，依赖单弹窗/队列上限/冷却/60 秒过期限流。
 - **只暴露 App 里选中的目录**（最多 20 个，每个一个虚拟根），不读相册库、短信、通讯录等；选父目录和子目录会各自成为一个根。Android 端写入仍为「按根可写开关 + 逐次审批」；删除进 `.phonebridge-trash/` 不直接擦除。
 - **缩略图**：HarmonyOS 端已实现 `/v1/fs/thumbnail`；更早版本曾缺失，现已补齐。
@@ -24,7 +24,7 @@
 
 ## 验证状态（哪些真跑过）
 
-- **电脑端**：`npm run smoke` 端到端 87 项断言通过（自起 mock 手机 + 真实 MCP stdio 客户端）。
+- **电脑端**：`npm run smoke` 端到端 95 项断言通过（自起 mock 手机 + 真实 MCP stdio 客户端）。
 - **Android 端**：已编译通过并跑通 33 项单测（ProtocolTest 17 + M2M3Test 7 + ControlCommandTest 3 + HomeModel 6）。**界面快照已在 Android 16（API 36）模拟器实测**：无障碍启用后 `capabilities.screen=true`、`/v1/screen` 返回 UI 树 + JPEG 截图，关闭后 `screen=false` 且返回 `403 screen_disabled`。`phonebridge_control`/`/v1/control` 已通过 JVM 参数校验测试、Android 编译与 MCP+mock 端到端测试，**真实手势注入尚待真机确认**；其余 M2/M3 运行时行为仍未经真机验证。
 - **HarmonyOS 端**：已在 6.1.1(24) 模拟器完成运行时验证：M1 弹窗配对全链路；M2/M3 全链路实测（配对 → 开启写入 → UTF-8/GBK/UTF-16 文件与 `read_text` 校验 → 索引 `search/recent` → `fetch_many zip` 解包 sha256 匹配 → `mkdir/move/delete` 与回收站 → 拒绝写入不落盘 → 收件箱清空 → 审计 → 临时共享 `sessionExpiresAtMs`）；界面快照与缩略图实测通过。BLE 广播/GATT 与 Wi-Fi P2P 只经过编译与降级路径验证，未在真机跑通。
 

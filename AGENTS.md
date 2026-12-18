@@ -10,6 +10,7 @@
 | `android/` | Android 伴侣 App，7 个 Gradle 模块：`:app` → `:feature:link` → `:service` → `:transport` → `:core:runtime` / `:core:storage` → `:core:protocol` | Kotlin / Compose / JUnit |
 | `harmony/` | HarmonyOS NEXT 伴侣 App（单模块 `entry`），协议逻辑为纯 ArkTS | ArkTS / hvigor |
 | `docs/` | 协议规范、架构、规划、HTML 原型 | Markdown / HTML |
+| `skills/` | 配套 Agent skill 源（`phonebridge-control`）+ 用户级安装脚本 `install-skill.mjs` | Node |
 
 三端实现同一套 HTTP `/v1` 协议：**改协议时必须同步** `docs/protocol.md`、`packages/phonebridge-mcp/src/`（含 `mock-phone.ts`）、`android/`、`harmony/`，并补对应测试。
 
@@ -24,7 +25,7 @@ cd packages/phonebridge-mcp
 npm install
 npm run build                 # tsc -> dist/
 npm run mock:dev              # 起模拟手机（端口 8787，令牌 phonebridge-dev-token，演示数据 mock-root）
-npm run smoke                 # 端到端验收（自起 mock 手机 + MCP stdio 客户端；当前 87 项断言）
+npm run smoke                 # 端到端验收（自起 mock 手机 + MCP stdio 客户端；当前 95 项断言）
 node test/e2e-device.mjs      # 对真实/模拟器设备做端到端（需手动配置地址）
 ```
 

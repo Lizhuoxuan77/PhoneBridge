@@ -6,9 +6,12 @@ import {
   type ScreenNode,
   type ScreenOptions,
   type ScreenSnapshot,
+  type ScreenUiEvents,
 } from "./link/link.js";
 import {
   conditionMatches,
+  describeUiEventActivity,
+  describeWaitMiss,
   runAgentFlow,
   semanticSignature,
   validateFlowCondition,
@@ -577,12 +580,20 @@ export class AgentSessionManager {
     const requiredFrames = condition.stableFrames ?? (condition.stable ? 2 : 1);
     let previousSignature: string | null = null;
     let matchingFrames = 0;
+    let lastObserved: ScreenSnapshot | null = null;
+    let firstEventCount: number | undefined;
+    let lastEvents: ScreenUiEvents | undefined;
     for (;;) {
       if (session) this.assertRevision(session, revision!);
       const snapshot = await this.transport.screen(device, { includeImage: false, maxNodes: 1000 });
       if (session) {
         this.assertRevision(session, revision!);
         this.recordSnapshot(session, snapshot);
+      }
+      lastObserved = snapshot;
+      if (snapshot.uiEvents) {
+        if (firstEventCount === undefined) firstEventCount = snapshot.uiEvents.count;
+        lastEvents = snapshot.uiEvents;
       }
       if (conditionMatches(snapshot, condition)) {
         const signature = semanticSignature(snapshot);
@@ -594,7 +605,11 @@ export class AgentSessionManager {
         matchingFrames = 0;
       }
       if (Date.now() >= deadline) {
-        throw new PhoneBridgeError("wait_timeout", "post-action condition was not met within " + timeoutMs + "ms");
+        throw new PhoneBridgeError(
+          "wait_timeout",
+          "post-action condition was not met within " + timeoutMs + "ms" +
+            describeWaitMiss(lastObserved, condition) + describeUiEventActivity(firstEventCount, lastEvents),
+        );
       }
       await this.wait(Math.max(0, Math.min(pollMs, deadline - Date.now())), session, revision);
     }

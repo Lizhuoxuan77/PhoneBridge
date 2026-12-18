@@ -5,6 +5,7 @@ import {
   type ScreenNode,
   type ScreenOptions,
   type ScreenSnapshot,
+  type ScreenUiEvents,
 } from "./link/link.js";
 
 /** Semantic node selector resolved against a fresh tree by the PC-side runner. */
@@ -47,6 +48,7 @@ export interface AgentFlowStep {
   stableFrames?: number;
   /** Optional condition to wait for after a control action. */
   waitFor?: FlowCondition;
+  /** waitFor timeout; for assert: bounded window in which the condition may still become true (default 300ms). */
   timeoutMs?: number;
   x?: number;
   y?: number;
@@ -212,6 +214,67 @@ function matchingNodes(snapshot: ScreenSnapshot, target: FlowTarget): ScreenNode
   return snapshot.nodes.filter((node) => matchesFlowTarget(node, target));
 }
 
+/**
+ * Explain why a target-shaped condition did not match: list nodes that still share
+ * the target's strongest identity field (viewId/text/desc) but differ in state.
+ * Lets the caller see a recycled container (same viewId, new desc) instead of guessing.
+ */
+function nearMissDiagnostic(snapshot: ScreenSnapshot, target: FlowTarget): string {
+  const anchors: Array<"viewId" | "text" | "desc"> = ["viewId", "text", "desc"];
+  for (const anchor of anchors) {
+    const expected = target[anchor];
+    if (expected === undefined) continue;
+    const hits = snapshot.nodes.filter((node) => node[anchor] === expected);
+    if (hits.length === 0) continue;
+    const brief = hits.slice(0, 3).map((node) => ({
+      id: node.id,
+      viewId: node.viewId,
+      text: node.text,
+      ...(node.hint !== undefined ? { hint: node.hint } : {}),
+      desc: node.desc,
+      bounds: node.bounds,
+      ...(node.clickable !== undefined ? { clickable: node.clickable } : {}),
+      ...(node.editable !== undefined ? { editable: node.editable } : {}),
+      ...(node.selected !== undefined ? { selected: node.selected } : {}),
+      ...(node.checked !== undefined ? { checked: node.checked } : {}),
+      ...(node.focused !== undefined ? { focused: node.focused } : {}),
+    }));
+    return `; ${hits.length} node(s) still match ${anchor}=${JSON.stringify(expected)} but not the full target: ${JSON.stringify(brief)}`;
+  }
+  return "";
+}
+
+/** True when an editable node still shares the target's strongest identity field. */
+function hasEditableNearMiss(snapshot: ScreenSnapshot, target: FlowTarget): boolean {
+  return snapshot.nodes.some((node) => node.editable === true && (
+    (target.viewId !== undefined && node.viewId === target.viewId) ||
+    (target.text !== undefined && node.text === target.text) ||
+    (target.desc !== undefined && node.desc === target.desc)
+  ));
+}
+
+/** Human-readable state snapshot appended to wait_timeout errors so one round-trip explains the miss. */
+export function describeWaitMiss(snapshot: ScreenSnapshot | null, condition: FlowCondition): string {
+  if (!snapshot) return "";
+  let detail = "";
+  const fg = `${snapshot.packageName}/${snapshot.activity ?? ""}`;
+  const fgMismatch = (condition.packageName !== undefined && snapshot.packageName !== condition.packageName) ||
+    (condition.activity !== undefined && snapshot.activity !== condition.activity) ||
+    (condition.activitySuffix !== undefined && !(snapshot.activity ?? "").endsWith(condition.activitySuffix));
+  if (fgMismatch) detail += `; foreground is ${fg}`;
+  if (condition.target) detail += nearMissDiagnostic(snapshot, condition.target);
+  if (snapshot.nodesTruncated) detail += `; tree truncated (${snapshot.nodes.length} of ${snapshot.nodeCount} nodes)`;
+  return detail;
+}
+
+/** Summarize accessibility UI events seen while waiting; empty when the phone does not report them. */
+export function describeUiEventActivity(firstCount: number | undefined, last: ScreenUiEvents | undefined): string {
+  if (last === undefined || firstCount === undefined) return "";
+  const during = last.count - firstCount;
+  if (during <= 0) return "; no UI events during wait";
+  return "; UI events during wait: " + during + (last.lastType ? " (last: " + last.lastType + ")" : "");
+}
+
 export function conditionMatches(snapshot: ScreenSnapshot, condition: FlowCondition): boolean {
   if (condition.packageName !== undefined && snapshot.packageName !== condition.packageName) return false;
   if (condition.activity !== undefined && snapshot.activity !== condition.activity) return false;
@@ -279,6 +342,12 @@ function finalSummary(snapshot: ScreenSnapshot | null) {
 }
 
 const DEFAULT_FINAL_SETTLE_MS = 800;
+/**
+ * Default bounded poll window for an `assert` step. A control action (e.g. set_text) returns
+ * before its UI refresh is visible in the accessibility tree; sampling exactly once right
+ * after it races the phone and reports a false assertion_failed.
+ */
+const DEFAULT_ASSERT_SETTLE_MS = 300;
 
 /** Execute a complete UI plan inside the MCP process without per-action model turns. */
 export async function runAgentFlow(
@@ -303,18 +372,39 @@ export async function runAgentFlow(
   let observationFresh = false;
   let completed = 0;
   let executed = 0;
+  const wantsFinalObservation = input.returnScreen === "final" || input.returnSnapshot !== "none";
+  const settleBudgetMs = input.finalSettleMs ?? DEFAULT_FINAL_SETTLE_MS;
+  // Semantic tree captured right before the latest control action. The final quiet-wait
+  // compares against it so "UI settled after reacting" can be told apart from
+  // "UI is still showing the pre-action screen because it has not reacted yet".
+  let baselineSignature: string | null = null;
+  // Accessibility event count at the pre-action baseline sample (Android only). Later samples
+  // compare against it so the runner can tell "no UI activity at all" from "UI is reacting".
+  let baselineEventCount: number | null = null;
+  const uiEventCountOf = (snapshot: ScreenSnapshot | null): number | null => snapshot?.uiEvents?.count ?? null;
 
+  // Effective per-sample node cap. Starts from the caller's maxNodes and only ever grows:
+  // a check must never draw a negative conclusion from a truncated tree.
+  let effectiveMaxNodes = input.maxNodes ?? 300;
   const capture = async (includeImage: boolean): Promise<ScreenSnapshot> => {
     hooks.assertActive();
     const snapshot = await transport.screen(input.device, {
       includeImage,
       maxEdge: input.maxEdge,
-      maxNodes: input.maxNodes ?? 300,
+      maxNodes: effectiveMaxNodes,
     });
     lastSnapshot = snapshot;
     observationFresh = true;
     hooks.onSnapshot(snapshot);
     return snapshot;
+  };
+  /** Re-sample once with a cap large enough for the whole tree when a sample was truncated. */
+  const captureComplete = async (snapshot: ScreenSnapshot): Promise<ScreenSnapshot> => {
+    if (!snapshot.nodesTruncated) return snapshot;
+    const wanted = Math.min(1000, Math.max(snapshot.nodeCount, effectiveMaxNodes));
+    if (wanted <= effectiveMaxNodes) return snapshot;
+    effectiveMaxNodes = wanted;
+    return capture(false);
   };
 
   const waitFor = async (condition: FlowCondition, timeoutMs?: number): Promise<ScreenSnapshot> => {
@@ -322,8 +412,15 @@ export async function runAgentFlow(
     const requiredFrames = condition.stableFrames ?? (condition.stable ? 2 : 1);
     let previousMatchSignature: string | null = null;
     let matchingFrames = 0;
+    let firstEventCount: number | undefined;
+    let lastEvents: ScreenUiEvents | undefined;
     for (;;) {
-      const snapshot = await capture(false);
+      let snapshot = await capture(false);
+      if (snapshot.nodesTruncated) snapshot = await captureComplete(snapshot);
+      if (snapshot.uiEvents) {
+        if (firstEventCount === undefined) firstEventCount = snapshot.uiEvents.count;
+        lastEvents = snapshot.uiEvents;
+      }
       if (conditionMatches(snapshot, condition)) {
         const signature = semanticSignature(snapshot);
         matchingFrames = signature === previousMatchSignature ? matchingFrames + 1 : 1;
@@ -334,16 +431,22 @@ export async function runAgentFlow(
         matchingFrames = 0;
       }
       if (Date.now() >= deadline) {
-        throw new PhoneBridgeError("wait_timeout", "condition was not met within " + (timeoutMs ?? 5_000) + "ms: " + JSON.stringify(condition));
+        const budget = timeoutMs ?? 5_000;
+        throw new PhoneBridgeError(
+          "wait_timeout",
+          "condition was not met within " + budget + "ms: " + JSON.stringify(condition) +
+            describeWaitMiss(snapshot, condition) + describeUiEventActivity(firstEventCount, lastEvents),
+        );
       }
       await pause(Math.max(0, Math.min(pollMs, deadline - Date.now())));
     }
   };
 
-  const control = async (command: ControlCommand): Promise<void> => {
+  const control = async (command: ControlCommand): Promise<ControlResult> => {
     hooks.assertActive();
-    await transport.control(input.device, command);
+    const result = await transport.control(input.device, command);
     observationFresh = false;
+    return result;
   };
 
   for (let index = 0; index < input.steps.length; index++) {
@@ -353,19 +456,45 @@ export async function runAgentFlow(
       if (step.action === "wait_for") {
         await waitFor(conditionFromStep(step), step.timeoutMs);
       } else if (step.action === "assert") {
-        const snapshot = await capture(false);
         const condition = conditionFromStep(step);
-        if (!conditionMatches(snapshot, condition)) {
-          const hint = snapshot.nodesTruncated
-            ? ` (UI tree truncated: ${snapshot.nodes.length} of ${snapshot.nodeCount} nodes returned; increase maxNodes)`
-            : "";
-          throw new PhoneBridgeError("assertion_failed", "screen assertion failed" + hint + ": " + JSON.stringify(condition));
+        // Poll for a short bounded window instead of sampling once: a control action in the
+        // previous step may still be rendering, so a single immediate sample races the UI tree.
+        const budgetMs = step.timeoutMs ?? DEFAULT_ASSERT_SETTLE_MS;
+        const assertDeadline = Math.min(globalDeadline, Date.now() + budgetMs);
+        for (;;) {
+          let snapshot = await capture(false);
+          if (snapshot.nodesTruncated) snapshot = await captureComplete(snapshot);
+          if (conditionMatches(snapshot, condition)) break;
+          if (Date.now() >= assertDeadline) {
+            const hint = snapshot.nodesTruncated
+              ? ` (UI tree still truncated: ${snapshot.nodes.length} of ${snapshot.nodeCount} nodes returned; raise maxNodes)`
+              : "";
+            throw new PhoneBridgeError(
+              "assertion_failed",
+              "screen assertion failed" + hint + ": " + JSON.stringify(condition) +
+                ` (foreground ${snapshot.packageName}/${snapshot.activity ?? ""})` +
+                describeWaitMiss(snapshot, condition) +
+                (condition.target && (condition.target.editable === true || hasEditableNearMiss(snapshot, condition.target))
+                  ? "; hint: editable text can lag ACTION_SET_TEXT or may not be exposed as text — assert a stable node (recipient/title) or use wait_for"
+                  : ""),
+            );
+          }
+          await pause(Math.max(0, Math.min(pollMs, assertDeadline - Date.now())));
         }
       } else {
         if (step.target) {
           const snapshot = await capture(false);
-          const node = resolveUniqueTarget(snapshot, step.target);
+          let node: ScreenNode;
+          try {
+            node = resolveUniqueTarget(snapshot, step.target);
+          } catch (err) {
+            const missing = err instanceof PhoneBridgeError && err.code === "target_not_found";
+            if (!missing || !snapshot.nodesTruncated) throw err;
+            node = resolveUniqueTarget(await captureComplete(snapshot), step.target);
+          }
           const center = nodeCenter(node);
+          baselineSignature = observationFresh && lastSnapshot ? semanticSignature(lastSnapshot) : null;
+          baselineEventCount = uiEventCountOf(lastSnapshot);
           if (step.action === "set_text") {
             if (!node.editable) throw new PhoneBridgeError("target_not_actionable", "node " + node.id + " is not editable");
             if (!node.focused) {
@@ -384,6 +513,13 @@ export async function runAgentFlow(
             throw new PhoneBridgeError("bad_request", "action=" + step.action + " does not accept target");
           }
         } else {
+          // Coordinate actions may start without a fresh sample; take one when a final
+          // observation is wanted so the settle wait has a pre-action baseline to compare with.
+          if (wantsFinalObservation && settleBudgetMs > 0 && !observationFresh) {
+            await capture(false);
+          }
+          baselineSignature = observationFresh && lastSnapshot ? semanticSignature(lastSnapshot) : null;
+          baselineEventCount = uiEventCountOf(lastSnapshot);
           await control({
             action: step.action,
             x: step.x,
@@ -426,11 +562,18 @@ export async function runAgentFlow(
   }
 
   let screenError: { code: string; message: string } | undefined;
-  let finalSettle: { waitedMs: number; budgetMs: number; quiet: boolean; samples: number } | undefined;
+  let finalSettle: {
+    waitedMs: number;
+    budgetMs: number;
+    quiet: boolean;
+    changed: boolean;
+    samples: number;
+    uiEventsSinceAction?: number;
+    noUiEventsSinceAction?: boolean;
+  } | undefined;
   let settleFailed = false;
-  const needsFinalObservation = input.returnScreen === "final" || input.returnSnapshot !== "none";
-  if (needsFinalObservation && !observationFresh && executed > 0) {
-    const budgetMs = input.finalSettleMs ?? DEFAULT_FINAL_SETTLE_MS;
+  if (wantsFinalObservation && !observationFresh && executed > 0) {
+    const budgetMs = settleBudgetMs;
     if (budgetMs > 0) {
       const settleStartedAtMs = Date.now();
       const deadline = Math.min(globalDeadline, settleStartedAtMs + budgetMs);
@@ -440,20 +583,45 @@ export async function runAgentFlow(
         let previousSignature: string | null = null;
         let samples = 0;
         let quiet = false;
+        // Without a pre-action baseline, stability is all we can check (legacy behaviour).
+        // With one, the screen must also have changed at least once: a slow UI that has not
+        // reacted yet would otherwise look "quiet" while still showing the old screen.
+        let changed = baselineSignature === null;
+        // Accessibility events are supporting evidence only: the tree comparison above stays
+        // authoritative, but events reveal "UI is reacting" / "no UI activity at all".
+        let eventsSupported = false;
+        let eventsSinceAction = 0;
         for (;;) {
           const snapshot = await capture(false);
           samples++;
           const signature = semanticSignature(snapshot);
+          if (baselineSignature !== null && signature !== baselineSignature) changed = true;
+          if (snapshot.uiEvents && baselineEventCount !== null) {
+            eventsSupported = true;
+            eventsSinceAction = Math.max(eventsSinceAction, snapshot.uiEvents.count - baselineEventCount);
+          }
           if (previousSignature !== null && signature === previousSignature) {
             quiet = true;
-            break;
+            if (changed) break;
           }
           previousSignature = signature;
           const remaining = deadline - Date.now();
           if (remaining <= 0) break;
           await pause(Math.max(0, Math.min(pollMs, remaining)));
         }
-        finalSettle = { waitedMs: Date.now() - settleStartedAtMs, budgetMs, quiet, samples };
+        finalSettle = {
+          waitedMs: Date.now() - settleStartedAtMs,
+          budgetMs,
+          quiet,
+          changed,
+          samples,
+          ...(eventsSupported
+            ? {
+                uiEventsSinceAction: eventsSinceAction,
+                ...(!changed && eventsSinceAction === 0 ? { noUiEventsSinceAction: true } : {}),
+              }
+            : {}),
+        };
       } catch (err) {
         screenError = errorInfo(err);
         settleFailed = true;
@@ -464,7 +632,7 @@ export async function runAgentFlow(
     if (!settleFailed) {
       const settledWithoutImage = finalSettle?.quiet === true && input.returnScreen !== "final";
       const needFinalCapture = input.returnScreen === "final" ||
-        (needsFinalObservation ? !settledWithoutImage : !observationFresh);
+        (wantsFinalObservation ? !settledWithoutImage : !observationFresh);
       if (needFinalCapture) {
         await capture(input.returnScreen === "final");
       }

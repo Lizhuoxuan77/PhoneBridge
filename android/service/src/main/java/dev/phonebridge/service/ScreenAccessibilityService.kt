@@ -45,8 +45,21 @@ class ScreenAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        val type = event.eventType
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        ) {
+            uiEventCount += 1L
+            lastUiEventAtMs = System.currentTimeMillis()
+            lastUiEventType = when (type) {
+                AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "TYPE_WINDOW_STATE_CHANGED"
+                AccessibilityEvent.TYPE_WINDOWS_CHANGED -> "TYPE_WINDOWS_CHANGED"
+                else -> "TYPE_WINDOW_CONTENT_CHANGED"
+            }
+        }
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            type == AccessibilityEvent.TYPE_WINDOWS_CHANGED
         ) {
             val pkg = event.packageName?.toString()
             val cls = event.className?.toString()
@@ -91,10 +104,34 @@ class ScreenAccessibilityService : AccessibilityService() {
         @Volatile
         private var lastClass: String? = null
 
+        /** 无障碍 UI 事件累计（状态/窗口/内容变化），供 /v1/screen 的 uiEvents 与 /v1/control 的 uiEventCount 判断界面有无动静。 */
+        @Volatile
+        private var uiEventCount: Long = 0L
+
+        @Volatile
+        private var lastUiEventAtMs: Long = 0L
+
+        @Volatile
+        private var lastUiEventType: String? = null
+
         private const val MAX_SCREENSHOT_BYTES = 300_000
         private const val TREE_TIMEOUT_MS = 2_500L
         private const val SHOT_TIMEOUT_MS = 4_500L
         private const val MAX_TRAVERSED_NODES = 4_000
+
+        /** 当前累计的无障碍 UI 事件计数（供 /v1/control 响应比对）。 */
+        fun uiEventCountSnapshot(): Long = uiEventCount
+
+        /** 累计计数 + 最近一次事件时间/类型；未收到过事件时只有 count=0。 */
+        private fun uiEventsJson(): JsonObject {
+            val count = uiEventCount
+            val out = jsonObject().put("count", count)
+            if (count > 0L) {
+                out.put("lastAtMs", lastUiEventAtMs)
+                lastUiEventType?.takeIf { it.isNotEmpty() }?.let { out.put("lastType", it) }
+            }
+            return out
+        }
 
         /** 无障碍服务进程存活且已连接（可立即提供快照）。 */
         fun connected(): ScreenAccessibilityService? = instance
@@ -371,6 +408,7 @@ class ScreenAccessibilityService : AccessibilityService() {
     fun captureSnapshot(includeImage: Boolean, maxEdge: Int, maxNodes: Int): JsonObject {
         synchronized(captureLock) {
             val startedAt = System.currentTimeMillis()
+            val uiEvents = uiEventsJson()
             val errors = jsonArray()
             val tree = captureTree(maxNodes)
             tree.error?.let { errors.add(it) }
@@ -415,6 +453,7 @@ class ScreenAccessibilityService : AccessibilityService() {
             out.put("nodeCount", tree.nodeCount)
             out.put("nodesTruncated", tree.truncated)
             out.put("accessibility", jsonObject().put("enabled", true).put("windowsIncluded", true))
+            out.put("uiEvents", uiEvents)
             out.put("screenshot", shotJson)
             if (errors.size > 0) out.put("errors", errors)
             return out

@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { AgentSessionManager, diffScreenSnapshots } from "../dist/agent-session.js";
+import { runAgentFlow } from "../dist/agent-flow.js";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TOKEN = "smoke-token-" + randomBytes(4).toString("hex");
@@ -535,10 +536,42 @@ async function main() {
     assert.equal(r.payload.ok, true, r.text);
     assert.equal(r.payload.finalSettle.budgetMs, 800);
     assert.equal(r.payload.finalSettle.quiet, true);
+    assert.equal(typeof r.payload.finalSettle.changed, "boolean");
     assert.ok(r.payload.finalSettle.samples >= 2, "final settle must sample until two identical trees");
     assert.ok(r.payload.finalSettle.waitedMs >= 50, "final settle must wait at least the initial poll interval");
     assert.equal(r.payload.screen.packageName, "com.example.notes");
     pass("phonebridge_automate: final screenshot/snapshot after control without waitFor waits for a quiet tree");
+
+    await call("phonebridge_automate", { steps: [{ action: "tap", x: 120, y: 120 }], returnScreen: "never" });
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "tap", x: 120, y: 120 }],
+      returnSnapshot: "compact",
+      pollMs: 50,
+      finalSettleMs: 200,
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true, r.text);
+    assert.equal(r.payload.finalSettle.changed, false, "a tap that leaves the tree untouched is not a visible change");
+    assert.equal(r.payload.finalSettle.quiet, true);
+    assert.ok(r.payload.finalSettle.samples >= 2);
+    assert.ok(r.payload.finalSettle.waitedMs >= 150, "unchanged screen must wait out the settle budget");
+    assert.equal(r.payload.finalSettle.uiEventsSinceAction, 0);
+    assert.equal(r.payload.finalSettle.noUiEventsSinceAction, true);
+    pass("phonebridge_automate: final quiet-wait reports changed=false + noUiEventsSinceAction when the screen never reacted");
+
+    await call("phonebridge_automate", { steps: [{ action: "tap", x: 120, y: 120 }], returnScreen: "never" });
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "tap", x: 120, y: 340 }],
+      returnSnapshot: "compact",
+      pollMs: 50,
+      finalSettleMs: 400,
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true, r.text);
+    assert.equal(r.payload.finalSettle.changed, true);
+    assert.ok(r.payload.finalSettle.uiEventsSinceAction >= 1, JSON.stringify(r.payload.finalSettle));
+    assert.equal(r.payload.finalSettle.noUiEventsSinceAction, undefined);
+    pass("phonebridge_automate: finalSettle reports accessibility uiEventsSinceAction for a reacting tap");
 
     r = await call("phonebridge_automate", {
       steps: [{ action: "tap", x: 120, y: 340 }],
@@ -552,6 +585,28 @@ async function main() {
     pass("phonebridge_automate: finalSettleMs=0 disables the quiet wait");
 
     r = await call("phonebridge_automate", {
+      steps: [{ action: "assert", target: { viewId: "com.example.notes:id/tab_all", selected: true } }],
+      maxNodes: 5,
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true, r.text);
+    assert.equal(r.payload.completed, 1);
+    assert.equal(r.payload.final.nodesTruncated, false);
+    pass("phonebridge_automate: assert sees a node beyond maxNodes after auto-expanding the truncated tree");
+
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "tap", target: { viewId: "com.example.notes:id/nav_me" } }],
+      maxNodes: 5,
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, true, r.text);
+    assert.equal(r.payload.executed, 1);
+    assert.equal(r.payload.final.nodesTruncated, false);
+    pass("phonebridge_automate: tap resolves a target beyond maxNodes after auto-expanding the truncated tree");
+
+    r = await call("phonebridge_automate", {
       steps: [{ action: "tap", x: 120, y: 340 }, { action: "assert", target: { viewId: "com.example.notes:id/missing" } }],
       maxNodes: 5,
       returnScreen: "never",
@@ -559,10 +614,10 @@ async function main() {
     assert.equal(r.isError, false, r.text);
     assert.equal(r.payload.ok, false);
     assert.equal(r.payload.error.code, "assertion_failed");
-    assert.ok(r.payload.error.message.includes("truncated"), r.payload.error.message);
-    assert.ok(r.payload.error.message.includes("increase maxNodes"), r.payload.error.message);
-    assert.equal(r.payload.final.nodesTruncated, true);
-    pass("phonebridge_automate: truncated tree surfaces hint on assertion failure and in final summary");
+    assert.ok(!r.payload.error.message.includes("truncated"), r.payload.error.message);
+    assert.ok(r.payload.error.message.includes("foreground com.example.notes/com.example.notes.MainActivity"), r.payload.error.message);
+    assert.equal(r.payload.final.nodesTruncated, false);
+    pass("phonebridge_automate: auto-expanded assert failure reports foreground without a stale truncation hint");
 
     r = await call("phonebridge_automate", {
       steps: [{ action: "tap", target: { viewId: "com.example.notes:id/missing" } }],
@@ -572,8 +627,141 @@ async function main() {
     assert.equal(r.isError, false, r.text);
     assert.equal(r.payload.ok, false);
     assert.equal(r.payload.error.code, "target_not_found");
-    assert.ok(r.payload.error.message.includes("increase maxNodes"), r.payload.error.message);
-    pass("phonebridge_automate: truncated tree surfaces hint on target_not_found");
+    assert.ok(!r.payload.error.message.includes("increase maxNodes"), r.payload.error.message);
+    assert.equal(r.payload.final.nodesTruncated, false);
+    pass("phonebridge_automate: auto-expanded target lookup declares target_not_found without truncation hint");
+
+    r = await call("phonebridge_automate", {
+      steps: [{ action: "wait_for", target: { viewId: "com.example.notes:id/tab_all" }, absent: true, timeoutMs: 150 }],
+      pollMs: 50,
+      returnScreen: "never",
+    });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.ok, false);
+    assert.equal(r.payload.error.code, "wait_timeout");
+    assert.ok(r.payload.error.message.includes('still match viewId="com.example.notes:id/tab_all"'), r.payload.error.message);
+    assert.ok(r.payload.error.message.includes('"selected":true'), r.payload.error.message);
+    assert.ok(r.payload.error.message.includes("no UI events during wait"), r.payload.error.message);
+    pass("phonebridge_automate: wait_timeout lists near-matching nodes, current state and UI-event activity");
+
+    // --- runAgentFlow assert: bounded settle window (an assert right after set_text must not race the tree refresh) ---
+    {
+      const makeChatTransport = ({ lagSamples = 0, exposeText = true } = {}) => {
+        const state = { typed: null, lag: 0 };
+        const calls = { screen: 0, control: 0 };
+        const tree = (stale) => {
+          const visible = state.typed !== null && exposeText && !stale;
+          return {
+            capturedAtMs: Date.now(),
+            platform: "android",
+            width: 1080,
+            height: 2400,
+            orientation: "portrait",
+            packageName: "com.example.chat",
+            activity: "com.example.chat.ChatActivity",
+            title: "Chat",
+            windows: [],
+            nodeCount: 1,
+            nodesTruncated: false,
+            screenshot: null,
+            nodes: [{
+              id: 0,
+              parent: null,
+              depth: 0,
+              viewId: "com.example.chat:id/compose",
+              cls: "android.widget.EditText",
+              pkg: "com.example.chat",
+              bounds: [40, 1800, 900, 1900],
+              editable: true,
+              focused: true,
+              clickable: true,
+              ...(visible ? { text: state.typed } : { hint: "Text message" }),
+            }],
+          };
+        };
+        return {
+          state,
+          calls,
+          transport: {
+            screen: async () => {
+              calls.screen++;
+              if (state.typed !== null && state.lag > 0) {
+                state.lag--;
+                return tree(true);
+              }
+              return tree(false);
+            },
+            control: async (_device, cmd) => {
+              calls.control++;
+              if (cmd.action === "set_text") {
+                state.typed = cmd.text;
+                state.lag = lagSamples;
+              }
+              return { ok: true, action: cmd.action, performedAtMs: Date.now() };
+            },
+          },
+        };
+      };
+      const flow = (steps, extra = {}) => ({
+        steps,
+        returnScreen: "never",
+        returnSnapshot: "none",
+        pollMs: 30,
+        ...extra,
+      });
+      const typeThenAssert = [
+        { action: "set_text", target: { viewId: "com.example.chat:id/compose", editable: true }, text: "阿斯加德卡号" },
+        { action: "assert", target: { viewId: "com.example.chat:id/compose", text: "阿斯加德卡号" } },
+      ];
+
+      // 1) tree only exposes the typed text two samples after set_text: the assert polls and passes
+      {
+        const fake = makeChatTransport({ lagSamples: 2 });
+        const res = await runAgentFlow(fake.transport, flow(typeThenAssert));
+        assert.equal(res.ok, true, JSON.stringify(res.error));
+        assert.equal(res.completed, 2);
+        assert.equal(res.executed, 1);
+        assert.equal(fake.calls.screen, 4, "1 target lookup + 3 assert samples (2 stale + 1 fresh)");
+        pass("runAgentFlow: assert polls through a lagging tree after set_text instead of failing on the first sample");
+      }
+
+      // 2) editable node never exposes the typed text: fails after the bounded window, with near-miss fields + hint
+      {
+        const fake = makeChatTransport({ exposeText: false });
+        const res = await runAgentFlow(fake.transport, flow(typeThenAssert));
+        assert.equal(res.ok, false);
+        assert.equal(res.error.code, "assertion_failed");
+        assert.ok(res.error.message.includes('still match viewId="com.example.chat:id/compose"'), res.error.message);
+        assert.ok(res.error.message.includes('"hint":"Text message"'), res.error.message);
+        assert.ok(res.error.message.includes('"editable":true'), res.error.message);
+        assert.ok(res.error.message.includes("editable text can lag ACTION_SET_TEXT"), res.error.message);
+        assert.ok(fake.calls.screen >= 3, "assert must poll more than once before failing");
+        assert.ok(res.durationMs >= 250 && res.durationMs < 1500, `bounded window expected, got ${res.durationMs}ms`);
+        assert.equal(res.executed, 1, "only set_text ran; the assert step failed");
+        pass("runAgentFlow: assert fails after a bounded poll window with near-miss fields and an editable-text hint");
+      }
+
+      // 3) timeoutMs bounds the assert window; non-editable failures carry no editable hint
+      {
+        const fake = makeChatTransport({ lagSamples: 5 });
+        const res = await runAgentFlow(fake.transport, flow([
+          { action: "set_text", target: { viewId: "com.example.chat:id/compose", editable: true }, text: "x" },
+          { action: "assert", target: { viewId: "com.example.chat:id/compose", text: "x" }, timeoutMs: 45 },
+        ]));
+        assert.equal(res.ok, false);
+        assert.equal(res.error.code, "assertion_failed");
+        assert.ok(res.durationMs < 400, `timeoutMs=45 should bound the window, got ${res.durationMs}ms`);
+
+        const fake2 = makeChatTransport();
+        const res2 = await runAgentFlow(fake2.transport, flow([
+          { action: "assert", target: { text: "does-not-exist" } },
+        ]));
+        assert.equal(res2.ok, false);
+        assert.equal(res2.error.code, "assertion_failed");
+        assert.ok(!res2.error.message.includes("editable text can lag ACTION_SET_TEXT"), res2.error.message);
+        pass("runAgentFlow: assert timeoutMs bounds the poll window; editable hint only appears for editable targets");
+      }
+    }
 
     r = await call("phonebridge_screen", { includeImage: false, clickableOnly: true, includeWindows: false, nodes: "all" });
     assert.equal(r.isError, false, r.text);
@@ -626,7 +814,9 @@ async function main() {
     assert.equal(r.payload.ok, false);
     assert.equal(r.payload.controlExecuted, true);
     assert.equal(r.payload.error.code, "wait_timeout");
-    pass("control batch waitFor: presence/absence/stableFrames + timeout reports executed action and stops chain");
+    assert.ok(r.payload.error.message.includes("foreground is com.example.notes/com.example.notes.MainActivity"), r.payload.error.message);
+    assert.ok(r.payload.error.message.includes("no UI events during wait"), r.payload.error.message);
+    pass("control batch waitFor: presence/absence/stableFrames + timeout reports executed action, diagnostics and stops chain");
 
     r = await call("phonebridge_screen_session", { action: "start", intervalMs: 100, includeImage: false, maxNodes: 5 });
     assert.equal(r.isError, false, r.text);

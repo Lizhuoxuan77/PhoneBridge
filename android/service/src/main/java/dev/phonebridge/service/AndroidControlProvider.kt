@@ -34,6 +34,7 @@ object AndroidControlProvider : ControlProvider {
             "ok" to true,
             "action" to command.action,
             "performedAtMs" to System.currentTimeMillis(),
+            "uiEventCount" to ScreenAccessibilityService.uiEventCountSnapshot(),
         )
     }
 

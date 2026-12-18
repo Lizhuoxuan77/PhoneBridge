@@ -44,7 +44,7 @@
 
 | 工具 | 说明 |
 |---|---|
-| `phonebridge_screen` | 当前界面快照：截图 + 无障碍 UI 树；`includeImage/maxEdge/maxNodes` 控制采集，`clickableOnly/includeWindows/nodes=changed` 控制 PC 端精简输出；只读，不点击不输入。Android 可用；HarmonyOS 仅截图（`nodes` 为空） |
+| `phonebridge_screen` | 当前界面快照：截图 + 无障碍 UI 树；`includeImage/maxEdge/maxNodes` 控制采集，`clickableOnly/includeWindows/nodes=changed` 控制 PC 端精简输出；Android/mock 快照另带 `uiEvents` 事件计数；只读，不点击不输入。Android 可用；HarmonyOS 仅截图（`nodes` 为空、无 `uiEvents`） |
 | `phonebridge_screen_session` | 常驻感知：`frameId/stateId/contextHash`、最新快照与 20 份 diff；默认自适应轮询，稳定降频/变化加速/错误退避；`status` 只读缓存；取消会中断关联等待 |
 | `phonebridge_control` | 通过 MCP 操控 Android：`tap`/`long_press`/`swipe`/`key`/`set_text`；默认不截图，`returnScreen:true` 合并结果截图；可带 `sessionId/planRevision/basedOnFrame/basedOnState/expiresAtMs`；HarmonyOS 报 `control_unsupported` |
 | `phonebridge_control_batch` | 一次调用串行执行 1..50 个已知 Android 动作；`returnScreen: never\|final\|each`，支持 `stopOnError`、逐动作 `settleMs`/有效期、revision、帧与语义状态检查；取消跳过未执行动作 |
@@ -73,7 +73,7 @@
 
 `phonebridge_control` 由 MCP 服务器内部调用手机 `/v1/control`，不需要也不应绕过 MCP 直连。协议细节见 [`protocol.md`](protocol.md) §6.17。此功能仅 Android 可用；HarmonyOS 返回 `control_unsupported`。
 
-Agent 操控手机时建议加载配套 skill：[`.agents/skills/phonebridge-control/SKILL.md`](../.agents/skills/phonebridge-control/SKILL.md)，它会按确定性/动态场景选择短批次、减少逐步截图，并用帧号、revision 和动作有效期约束预测。
+Agent 操控手机时建议加载配套 skill：[`skills/phonebridge-control/SKILL.md`](../skills/phonebridge-control/SKILL.md)（用 `npm run install:skill` 装到用户级 skill 目录，见 [`setup.md`](setup.md#安装配套-skill-到-agent)），它会按确定性/动态场景选择短批次、减少逐步截图，并用帧号、revision 和动作有效期约束预测。
 
 ### 编排工具示例
 
@@ -85,8 +85,7 @@ Agent 操控手机时建议加载配套 skill：[`.agents/skills/phonebridge-con
   "steps":[
     {"action":"tap","target":{"desc":"Phone"}},
     {"action":"tap","target":{"desc":"Keypad"},"waitFor":{"target":{"viewId":"com.google.android.dialer:id/digits","editable":true}}},
-    {"action":"set_text","target":{"viewId":"com.google.android.dialer:id/digits"},"text":"1111112299"},
-    {"action":"assert","target":{"viewId":"com.google.android.dialer:id/digits","text":"1111112299"}},
+    {"action":"set_text","target":{"viewId":"com.google.android.dialer:id/digits"},"text":"1111112299","waitFor":{"target":{"viewId":"com.google.android.dialer:id/digits","text":"1111112299"},"timeoutMs":1500}},
     {"action":"tap","target":{"viewId":"com.google.android.dialer:id/dialpad_voice_call_button"},"commit":true,"waitFor":{"activitySuffix":".InCallActivity"}}
   ],
   "returnScreen":"never",
@@ -140,8 +139,10 @@ Agent 操控手机时建议加载配套 skill：[`.agents/skills/phonebridge-con
 
 - `phonebridge_automate` 支持 `tap/long_press/swipe/key/set_text/wait_for/assert`。语义目标可按 `viewId/text/desc/hint/pkg/cls` 与可点击、可编辑、启用、可见、聚焦、选中状态组合匹配；动作目标必须唯一，执行时基于最新 UI 树计算坐标。
 - `wait_for` 和动作后的 `waitFor` 默认每 120ms 轮询纯 UI 树，`stable:true` 要求连续两次匹配且语义树一致，`stableFrames` 可指定 1..20 个连续稳定样本；`target + absent:true` 用于等待节点消失；`set_text` 会自动点击目标并等待输入焦点。
-- 成功默认只返回完成数和最终页面摘要；执行失败返回 `ok:false`、`failedStep`、错误和紧凑 UI 树，`returnScreen:on_error` 可附一张失败截图。`commit` 用于标记用户明确要求的外部副作用动作，流程不会自动重试失败动作。最后一个控制步骤没有 `waitFor` 且请求了最终截图/快照时，执行器在最终采样前等待 UI 树安静（连续两次语义一致，默认最多 800ms，`finalSettleMs:0` 关闭）并在结果里给出 `finalSettle`；树被截断时 `target_not_found`/`assertion_failed` 的错误信息会提示提高 `maxNodes`，`final` 摘要带 `nodesTruncated`。
-- 批次/单动作可带 `settleMs`（0..10000）与通用 `waitFor`：后者支持 package/activity/activitySuffix、目标存在或消失、连续稳定帧及独立 timeout/poll。两者均在电脑端执行且可被会话 `cancel/stop` 即时中断；如果控制已发出而后条件失败或被取消，结果会明确 `controlExecuted:true`，不会误报为未执行。`settleMs` 不改变手势本身的 `durationMs`，这些字段均不进入手机协议。
+- 条件超时（`wait_timeout`）不只是报时限：错误信息附带当前状态诊断——仍共享 `viewId/text/desc` 但状态不符的近似节点（`text/desc/bounds/selected/checked/focused`），以及前台 `package/activity` 不一致时的实际前台，还有等待期间的无障碍事件情况（快照带 `uiEvents` 时附 `UI events during wait: N (last: TYPE)` 或 `no UI events during wait`——全无事件更像点空/没受理，有事件但树未匹配更像反应中或等错了字段）。对常驻并被复用的容器（如发送键变麦克风键）等 `absent` 永不成立时，能凭这一条直接看出该换「翻转字段」还是动作本身没生效。
+- `assert` 是提交前的身份断言：在有限窗口内轮询 UI 树直到条件成立，默认最多等 300ms（step 的 `timeoutMs` 可调），超时才报 `assertion_failed`——避免 `set_text` 后紧跟断言时输给无障碍树刷新延迟。失败信息与 `wait_timeout` 同样附带近似节点诊断（`text/desc/hint/editable/bounds/selected/checked/focused`）；近似节点为可编辑控件时额外提示文本可能滞后或不暴露为 `text`。不要用 `assert` 校验刚写入的输入框内容：确认写入用 `waitFor`，内容校验放到发送后的消息节点上，提交前断言收件人/会话标题/开关状态这类稳定节点。
+- 成功默认只返回完成数和最终页面摘要；执行失败返回 `ok:false`、`failedStep`、错误和紧凑 UI 树，`returnScreen:on_error` 可附一张失败截图。`commit` 用于标记用户明确要求的外部副作用动作，流程不会自动重试失败动作。最后一个控制步骤没有 `waitFor` 且请求了最终截图/快照时，执行器在最终采样前等待 UI 树安静（连续两次语义一致，默认最多 800ms，`finalSettleMs:0` 关闭）并在结果里给出 `finalSettle`：`quiet` 表示画面已稳定，`changed` 表示当前树相对该动作前的基线树确实变化过；有基线时只有「已变化且已稳定」才提前结束，预算耗尽仍是 `changed:false` 说明画面到采样结束都没响应（动作未生效或来晚了），不要把那一帧当作动作后的终态——可再取一次快照或检查目标是否点中；手机上报无障碍事件时（Android/mock）还附 `uiEventsSinceAction`（相对动作前基线的新增 UI 事件数），「树未变且没有任何新事件」标 `noUiEventsSinceAction:true`（比 `changed:false` 更硬的没反应信号；事件只是辅助证据，树比较仍为准）。任何检查（`assert`/`wait_for`/控制步骤解析目标）落在被截断的树上时，执行器会先用覆盖全树的 `maxNodes` 重采样一次再下结论，不会因 `maxNodes` 偏小而误报缺失或失败；`maxNodes` 在本次流程内只升不降，只有全树仍超上限时错误信息才提示截断，`final` 摘要带 `nodesTruncated`。
+- 批次/单动作可带 `settleMs`（0..10000）与通用 `waitFor`：后者支持 package/activity/activitySuffix、目标存在或消失、连续稳定帧及独立 timeout/poll；超时同样附带上述近似节点/前台诊断。两者均在电脑端执行且可被会话 `cancel/stop` 即时中断；如果控制已发出而后条件失败或被取消，结果会明确 `controlExecuted:true`，不会误报为未执行。`settleMs` 不改变手势本身的 `durationMs`，这些字段均不进入手机协议。
 - 预测保护包括 `basedOnFrame`（严格同一采样）、`basedOnState`（允许无变化采样）、`contextHash`（包名/Activity/方向/窗口上下文）和 `maxFrameAgeMs`。`action_expired` 默认停止后续预测链，即使 `stopOnError:false`；只有显式 `continueOnExpired:true` 才继续。`stale_frame/stale_state/context_changed/plan_stale` 始终停止。
 - PC 端精简投影：`phonebridge_screen`、`control/control_batch` 的 `screenOptions`、`screen_session` 和 `automate` 返回快照支持 `clickableOnly` 只返回可动作节点，`includeWindows:false` 省略窗口，`nodes:"changed"` 只返回相对该设备上一次**返回给模型**的快照所新增/变化的节点及 `removedNodes`。会话内部仍保存完整原始树，条件匹配和状态判断不受投影影响。
 - `phonebridge_screen_session` 在电脑端串行轮询既有 `/v1/screen`，与同一设备的批次/流程执行共用串行锁；缓存最新帧和最近 20 份节点/窗口 diff，`status` 不访问手机。`frameId` 每次采样递增，`stateId` 仅语义 UI 变化时递增。操作后的结果截图会立即推进会话帧，较旧的轮询结果不会覆盖新帧。`cancel` 无法撤回已经发出的 HTTP 手势，但会立即中断电脑端 settle/条件等待并取消关联批次/流程中尚未执行的步骤。自适应轮询默认开启：画面稳定时逐步降频，语义变化时加速，截图失败时指数退避；`intervalMs/minIntervalMs/maxIntervalMs` 与状态中的 `stableSamples/consecutiveErrors` 可观测该过程。它是低轮询开销的感知会话，**不是视频流，也尚不能检测用户真实触摸抢控**。Android 与 HarmonyOS 都可按各自既有截屏能力使用；批量手势与 UI 流程的控制步骤仍仅 Android 支持。

@@ -69,7 +69,7 @@ PhoneBridge/
 │  ├─ src/link/                发现、配对、HTTP 链路
 │  ├─ src/workspace.ts         本地落盘、sha256、边界检查
 │  ├─ src/mock-phone.ts        模拟手机（同协议的参考实现）
-│  ├─ test/smoke.mjs           端到端 87 项断言
+│  ├─ test/smoke.mjs           端到端 95 项断言
 │  └─ tools/*.ps1              Windows BLE / Wi-Fi Direct 辅助脚本
 ├─ android/                    手机端：Android（Kotlin / Compose）
 │  ├─ app/                     装配壳：Application、AppGraph、资源与 Manifest
@@ -82,8 +82,8 @@ PhoneBridge/
 ├─ harmony/                    手机端：HarmonyOS NEXT（ArkTS）
 │  ├─ entry/src/main/ets/phonebridge/protocol/   纯逻辑协议内核 + Node 单测
 │  └─ entry/src/main/ets/phonebridge/{lan,nearby,service,storage,model,ui}/
-├─ docs/                       协议规范、架构、安装接入、工具参考、限制
-└─ .agents/skills/             给 Agent 用的操控手机 skill
+├─ skills/                    配套 Agent skill 源（phonebridge-control）与安装脚本
+└─ docs/                      协议规范、架构、安装接入、工具参考、限制
 ```
 
 Android 依赖方向（只允许自上而下，无环）：
@@ -103,7 +103,7 @@ cd packages/phonebridge-mcp
 npm install
 npm run build
 npm run mock:dev    # 起模拟手机：127.0.0.1:8787，演示数据 mock-root
-npm run smoke       # 端到端验收（自起 mock 手机 + 真实 MCP stdio 客户端，87 项断言）
+npm run smoke       # 端到端验收（自起 mock 手机 + 真实 MCP stdio 客户端，95 项断言）
 ```
 
 模拟手机实现了同一份协议（配对、索引、zip、收件箱、写入审批、审计、快照、操控），`--pair-mode approve|deny|manual`、`--writes on|off` 等参数可切换行为。

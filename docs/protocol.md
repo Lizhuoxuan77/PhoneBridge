@@ -411,6 +411,7 @@ HTTP/1.1 202 Accepted
   "nodeCount": 23,
   "nodesTruncated": false,
   "accessibility": { "enabled": true, "windowsIncluded": true },
+  "uiEvents": { "count": 42, "lastAtMs": 1765780000123, "lastType": "TYPE_WINDOW_CONTENT_CHANGED" },
   "screenshot": {
     "mime": "image/jpeg",
     "width": 540,
@@ -426,6 +427,7 @@ HTTP/1.1 202 Accepted
 - `nodeCount`：遍历到的有意义节点总数；`nodes.length` 受 `maxNodes` 限制，`nodesTruncated=true` 表示有节点被截断（或遍历达到保护上限/超时）。
 - `windows`：当前交互窗口列表（`type`: `application` | `input_method` | `system` | `accessibility_overlay` | …），`focused`/`active` 为 true 时出现；`bounds` 同节点坐标。
 - `activity` / `title`：前台窗口的 Activity 类名（若收到事件）与应用标题/窗口标题，可能省略。
+- `uiEvents`（Android 与 mock；HarmonyOS 等没有无障碍事件能力的端省略此字段）：无障碍服务累计收到的 UI 事件计数——`TYPE_WINDOW_STATE_CHANGED`、`TYPE_WINDOWS_CHANGED`、`TYPE_WINDOW_CONTENT_CHANGED` 每次 +1，`count` 单调递增；`lastAtMs` / `lastType` 是最近一次事件的时间与类型（`count=0` 时省略）。计数在本次快照采样开始前读取，不随 `includeImage`/`maxEdge`/`maxNodes` 变化。它只是「界面有没有动静」的**辅助证据**：动画或局部刷新可能只发事件不改语义树，部分应用也会少发事件；**语义是否变化仍以 `nodes` 树比较为准**。PC 端用它区分「界面完全没反应」与「正在反应」：`/v1/control` 返回动作完成时的 `uiEventCount`，之后快照的 `uiEvents.count` 减它即该动作后新增的事件数。
 - `screenshot`：`includeImage` 且截图成功时为 `{mime, width, height, bytes, data(base64)}`；否则 `null`。Android 端输出 JPEG（`maxEdge` 限制长边、≤ ~300 KB）；mock 输出 PNG。截图失败（如 Android 11 以下、系统拒绝、超时）仍返回 `200` + UI 树，并把原因放进 `errors[]`（如 `screenshot_requires_android_11`、`screenshot_failed_<code>`、`screenshot_timeout`）；树采集失败同样记入 `errors[]`。
 - 快照本身只读；点击/输入/手势注入走独立的 `POST /v1/control`（§6.17），且需另行开启「允许电脑操控」。
 - **Android 端**通过 `AccessibilityService` 实现（`canRetrieveWindowContent` + `flagRetrieveInteractiveWindows` + `canTakeScreenshot`），机主在系统无障碍设置启用「PhoneBridge 界面与操控」后才生效，关闭后立即返回 `403 screen_disabled`；UI 树（节点/窗口/前台包名）与截图均来自无障碍服务。
@@ -455,14 +457,14 @@ Content-Type: application/json
 {"action":"tap","x":540,"y":1200}
 ```
 
-成功 `200`：`{"ok":true,"action":"tap","performedAtMs":1765780000000}`。参数错误为 `400 bad_request`；手势被系统拒绝/取消或输入框拒绝写入为 `409 control_failed`；无焦点输入框为 `409 no_focused_input`；系统回调超时为 `504 control_timeout`。执行结果按 `control.<action>` 写入审计日志，不记录输入文字或令牌。
+成功 `200`：`{"ok":true,"action":"tap","performedAtMs":1765780000000,"uiEventCount":42}`。`uiEventCount` 为动作完成时手机端累计的无障碍 UI 事件计数（Android；无此能力的端省略），客户端可用之后 `/v1/screen` 的 `uiEvents.count` 与之比较判断动作是否带来新的界面动静。参数错误为 `400 bad_request`；手势被系统拒绝/取消或输入框拒绝写入为 `409 control_failed`；无焦点输入框为 `409 no_focused_input`；系统回调超时为 `504 control_timeout`。执行结果按 `control.<action>` 写入审计日志，不记录输入文字或令牌。
 
 - **Android**：通过 `AccessibilityService.dispatchGesture`、`performGlobalAction` 与 `AccessibilityNodeInfo.ACTION_SET_TEXT` 实现；同一时刻只执行一个操控命令。该能力可操作前台任意应用，只应在可信局域网内对可信电脑开启。
 - **HarmonyOS**：三方应用没有无障碍手势注入 API，`capabilities.control` 恒为 `false`，路由明确返回 `403 control_unsupported`，不静默忽略。
 
 电脑端通过 `phonebridge_control` MCP 工具使用本路由。典型流程为 `phonebridge_screen` 获取节点坐标 → `phonebridge_control` 执行；确定性动作不再强制逐步截图，`returnScreen:true` 可在同一 MCP 调用中执行并取结果图。`phonebridge_control_batch` 在电脑端串行复用本路由，一次 MCP 调用执行 1..50 个动作并按 `never/final/each` 取图；逐动作 `settleMs`（0..10000）与 `waitFor` 均在电脑端实现，不进入 `/v1/control` 请求。`waitFor` 复用通用 package/activity/activitySuffix/target 条件，支持 `absent`、`stableFrames`、timeout 和 poll。settle/条件等待可被 cancel/stop 即时中断；控制已发出时返回 `controlExecuted:true`。过期动作默认终止后续预测链，只有显式 `continueOnExpired:true` 才继续。
 
-`phonebridge_automate` 是 MCP 进程内的闭环流程执行器：一次接收 1..50 步 `tap/long_press/swipe/key/set_text/wait_for/assert`，在每步需要目标时读取最新 `/v1/screen`，按 `viewId/text/desc/hint/pkg/cls` 和状态标志解析唯一节点并计算坐标，再调用原有 `/v1/control`。`wait_for` 与控制步骤的 `waitFor` 默认每 120ms 轮询纯 UI 树，支持 package/activity/activitySuffix/target 和连续两次一致匹配；`stableFrames` 可指定 1..20 帧，`absent:true` 可等待目标消失；目标输入会先点击并等待聚焦。成功默认仅返回完成数和页面摘要，失败返回 `ok:false`、`failedStep`、`error` 与紧凑树，`returnScreen:on_error` 可附单张截图。`commit` 只标记用户明确要求的外部副作用步骤，执行器不自动重试失败动作。最后一个控制步骤没有 `waitFor` 且请求最终观测时，PC 端先等待 UI 树安静（连续两次语义一致，默认上限 `finalSettleMs=800`，0 关闭）再取最终截图/快照，结果附 `finalSettle`；`nodesTruncated=true` 时 `target_not_found`/`assertion_failed` 的错误信息附带提高 `maxNodes` 的提示。
+`phonebridge_automate` 是 MCP 进程内的闭环流程执行器：一次接收 1..50 步 `tap/long_press/swipe/key/set_text/wait_for/assert`，在每步需要目标时读取最新 `/v1/screen`，按 `viewId/text/desc/hint/pkg/cls` 和状态标志解析唯一节点并计算坐标，再调用原有 `/v1/control`。`wait_for` 与控制步骤的 `waitFor` 默认每 120ms 轮询纯 UI 树，支持 package/activity/activitySuffix/target 和连续两次一致匹配；`stableFrames` 可指定 1..20 帧，`absent:true` 可等待目标消失；目标输入会先点击并等待聚焦。成功默认仅返回完成数和页面摘要，失败返回 `ok:false`、`failedStep`、`error` 与紧凑树，`returnScreen:on_error` 可附单张截图。`commit` 只标记用户明确要求的外部副作用步骤，执行器不自动重试失败动作。最后一个控制步骤没有 `waitFor` 且请求最终观测时，PC 端先等待 UI 树安静（连续两次语义一致，默认上限 `finalSettleMs=800`，0 关闭）再取最终截图/快照，结果附 `finalSettle`；`nodesTruncated=true` 时 `target_not_found`/`assertion_failed` 的错误信息附带提高 `maxNodes` 的提示。Android 端快照带 `uiEvents` 时，`finalSettle` 另给 `uiEventsSinceAction`（相对动作前基线的累计新增事件数），「树未变且无任何新事件」时标 `noUiEventsSinceAction:true`；`wait_timeout` 诊断追加等待期间的事件信息（`UI events during wait: N (last: TYPE)` 或 `no UI events during wait`）；事件仅作辅助证据，变化判定仍以树比较为准。
 
 `phonebridge_screen_session` 串行复用 `/v1/screen` 维护采样帧、语义状态、节点 diff、revision、取消和过期检查；同设备轮询、批次与流程共用串行锁，不并发读取/操控。`frameId` 每次采样递增，`stateId` 仅语义 UI 变化时递增；`basedOnFrame` 要求同一采样，`basedOnState` 允许无变化轮询但拒绝语义变化。帧还包含包名/Activity/方向/窗口的 `contextHash`，控制可用 `maxFrameAgeMs` 拒绝过旧观察。自适应轮询默认开启，稳定时降频、变化时加速、错误时退避，范围由 min/maxIntervalMs 限制。这些均为电脑端编排，未改变手机请求/响应 schema。
 

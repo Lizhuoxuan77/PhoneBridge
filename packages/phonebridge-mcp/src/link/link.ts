@@ -181,6 +181,14 @@ export interface ScreenScreenshot {
   data?: string;
 }
 
+/** Accessibility UI event counter reported by phones that expose an accessibility tree (Android). */
+export interface ScreenUiEvents {
+  /** Monotonic count of window state / content change events seen by the phone so far. */
+  count: number;
+  lastAtMs?: number;
+  lastType?: string;
+}
+
 export interface ScreenSnapshot {
   capturedAtMs: number;
   platform: string;
@@ -196,6 +204,8 @@ export interface ScreenSnapshot {
   nodeCount: number;
   nodesTruncated: boolean;
   accessibility?: { enabled: boolean; windowsIncluded?: boolean };
+  /** Absent on phones without accessibility events (HarmonyOS, older builds). */
+  uiEvents?: ScreenUiEvents;
   screenshot: ScreenScreenshot | null;
   errors?: string[];
 }
@@ -223,6 +233,8 @@ export interface ControlResult {
   ok: boolean;
   action: ControlAction;
   performedAtMs: number;
+  /** uiEvents.count as of action completion (Android only): compare with later snapshots to detect UI activity. */
+  uiEventCount?: number;
 }
 
 export interface ReadTextOptions {
