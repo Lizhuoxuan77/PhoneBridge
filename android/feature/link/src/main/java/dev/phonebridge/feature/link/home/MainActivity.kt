@@ -4,6 +4,7 @@ import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import dev.phonebridge.feature.link.kit.PhoneBridgeTheme
 import dev.phonebridge.feature.link.kit.applyPhoneBridgeEdgeToEdge
@@ -18,7 +19,7 @@ import dev.phonebridge.service.LinkHost
 class MainActivity : ComponentActivity() {
 
     private val host: LinkHost get() = application as LinkHost
-    private val castRequest = mutableStateOf(0)
+    private val castRequest = mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

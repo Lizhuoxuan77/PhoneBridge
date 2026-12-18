@@ -19,13 +19,16 @@ data class WriteApprovalInfo(
     val createdAtMs: Long,
     val expiresAtMs: Long,
 ) {
+    val isRead: Boolean get() = action.startsWith("read.")
+
     val title: String
-        get() = when (action) {
-            "write.put" -> "允许写入文件？"
-            "write.mkdir" -> "允许创建文件夹？"
-            "write.move" -> "允许移动 / 重命名？"
-            "write.delete" -> "允许删除（移入回收站）？"
-            "inbox.clear" -> "允许清空收件箱？"
+        get() = when {
+            isRead -> "允许电脑读取文件？"
+            action == "write.put" -> "允许写入文件？"
+            action == "write.mkdir" -> "允许创建文件夹？"
+            action == "write.move" -> "允许移动 / 重命名？"
+            action == "write.delete" -> "允许删除（移入回收站）？"
+            action == "inbox.clear" -> "允许清空收件箱？"
             else -> "允许电脑操作手机文件？"
         }
 
@@ -47,8 +50,9 @@ data class WriteApprovalInfo(
 /**
  * Phone-side write approval state machine (protocol v0.3 §6.10).
  *
- * Every write/mkdir/move/delete/inbox-clear request is validated by the HTTP transport first,
- * then queued here as a pending [WriteApprovalInfo] (60 s TTL). The UI approves or denies;
+ * Overwrite/move/delete/inbox-clear requests are validated by the HTTP transport first,
+ * then queued here as a pending [WriteApprovalInfo] (60 s TTL). New files/directories bypass
+ * this queue. The UI approves or denies;
  * approval runs the supplied closure on the caller's thread and stores either its JSON result
  * or the failure. The PC polls `/v1/fs/approval` until a terminal state. Pure JVM, unit-tested.
  */

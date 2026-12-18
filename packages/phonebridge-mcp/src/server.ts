@@ -188,7 +188,7 @@ function hintFor(code: string): string | undefined {
     case "invalid_dest":
       return "Use virtual absolute paths like /camera/DCIM/Camera/IMG_0001.jpg (see phonebridge_status roots). For fetch, dest/destDir must stay inside the workspace.";
     case "write_disabled":
-      return "Writes are disabled on the phone. Enable 「允许电脑写入」 in the app's 高级 (Advanced) section, then retry. Read-only tools keep working.";
+      return "The phone approval channel is unavailable. Open PhoneBridge and retry, or change the matching file rule from 「询问」 to 「允许」 in 安全中心 → 文件安全.";
     case "not_writable":
       return "This shared root is read-only on the phone. Enable 「允许写入」 for that folder in the app, or copy into a writable root such as /downloads.";
     case "already_exists":
@@ -507,8 +507,8 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     return projected;
   };
   /**
-   * Submit one write request and wait for the phone's decision (202 pending →
-   * poll /v1/fs/approval until approved/denied/expired/failed).
+   * Submit one write request: 200 is an immediate create/allowed write; 202 requires
+   * polling /v1/fs/approval until approved/denied/expired/failed.
    */
   const performWrite = async (link: PhoneBridgeClient, submit: () => Promise<WriteSubmitResult>): Promise<WriteOutcome> => {
     const first = await submit();
@@ -1657,7 +1657,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     {
       title: "Copy a local file to the phone",
       description:
-        "Upload a local file (absolute path, or relative to the workspace) to a virtual path on the phone, e.g. path='/downloads/report.pdf'. Writes must be enabled in the phone app and allowed on that root; the phone shows an approval dialog/notification and only then writes the file (returns { ok:true, status:'approved', result:{path,size,sha256,...} }). If the user denies or does not answer, returns { ok:false, status:'denied'|'expired' } without changing anything. Existing targets need overwrite:true (otherwise error already_exists).",
+        "Upload a local file (absolute path, or relative to the workspace) to any subdirectory of a writable shared root on the phone, e.g. path='/downloads/report.pdf'. Writable roots run immediately without approval by default; a matching 安全中心 rule may require approval or deny access. Overwriting an existing file requires overwrite:true. Returns { ok:true, status:'approved', result:{path,size,sha256,...} }; denied/expired modifications leave the phone unchanged.",
       inputSchema: {
         localPath: z.string().min(1).describe("Local file to upload: absolute path, or relative to the workspace"),
         path: z.string().min(1).describe("Destination virtual path on the phone including file name, e.g. '/downloads/photo.jpg'"),
@@ -1690,7 +1690,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     {
       title: "Create a directory on the phone",
       description:
-        "Create a directory at a virtual path on the phone (e.g. '/downloads/Invoices'). Requires writes enabled and a writable root; the phone asks the owner for approval before creating it. parents defaults to true (create missing parents).",
+        "Create a directory at any virtual path inside a writable shared root (e.g. '/downloads/Invoices/2026'). Runs immediately unless a matching 安全中心 rule is 「询问」. parents defaults to true (create missing parents).",
       inputSchema: {
         path: z.string().min(1).describe("Virtual directory path to create"),
         parents: z.boolean().optional().describe("Create missing parent directories (default true)"),
@@ -1713,7 +1713,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     {
       title: "Move or rename a path on the phone",
       description:
-        "Move/rename a file or directory inside the same shared root on the phone (virtual paths, e.g. from='/downloads/a.pdf', to='/downloads/2026/a.pdf'). Requires writes enabled + writable root + phone approval. Existing destinations need overwrite:true.",
+        "Move/rename a file or directory inside the same writable shared root on the phone (virtual paths, e.g. from='/downloads/a.pdf', to='/downloads/2026/a.pdf'). Runs immediately by default; a matching 安全中心 rule may require approval or deny access. Existing destinations need overwrite:true.",
       inputSchema: {
         from: z.string().min(1).describe("Source virtual path"),
         to: z.string().min(1).describe("Destination virtual path"),
@@ -1737,7 +1737,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     {
       title: "Move a phone file or directory to the trash",
       description:
-        "Delete a file or directory on the phone by moving it into the hidden .phonebridge-trash/<timestamp>/ folder inside the same root (recoverable manually, not shown in listings). Requires writes enabled + writable root; the phone asks the owner for approval. Non-empty directories need recursive:true (otherwise error not_empty). Shared roots themselves cannot be deleted.",
+        "Delete a file or directory on the phone by moving it into the hidden .phonebridge-trash/<timestamp>/ folder inside the same writable root (recoverable manually, not shown in listings). Runs immediately by default; a matching 安全中心 delete rule may require approval or deny access. Non-empty directories need recursive:true (otherwise error not_empty). Shared roots themselves cannot be deleted.",
       inputSchema: {
         path: z.string().min(1).describe("Virtual path to remove"),
         recursive: z.boolean().optional().describe("Allow removing a non-empty directory (default false)"),

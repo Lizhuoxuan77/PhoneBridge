@@ -8,6 +8,7 @@ import dev.phonebridge.service.LinkHost
 import dev.phonebridge.service.PairingController
 import dev.phonebridge.service.WriteApprovalController
 import dev.phonebridge.storage.AppSettings
+import dev.phonebridge.storage.FileSecurityStore
 import dev.phonebridge.storage.ShareStore
 
 /**
@@ -26,6 +27,7 @@ class PhoneBridgeApp : Application(), LinkHost {
     override val linkLog: LinkLog get() = graph.linkLog
     override val appSettings: AppSettings get() = graph.appSettings
     override val shareStore: ShareStore get() = graph.shareStore
+    override val fileSecurity: FileSecurityStore get() = graph.fileSecurity
     override val pairing: PairingController get() = graph.pairing
     override val writeApprovals: WriteApprovalController get() = graph.writeApprovals
     override val audit: AuditLog get() = graph.audit

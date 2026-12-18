@@ -21,7 +21,7 @@
 | 档位 | 读取（列表/读取/下载/搜索） | 写入（上传/新建/移动/删除） |
 |---|---|---|
 | 允许 | 直接放行 | 直接执行，不弹窗 |
-| 询问 | 首次访问手机弹窗确认，允许后同一电脑 2 分钟内免重复询问 | 每次写入都在手机弹窗/通知确认（60 秒过期） |
+| 询问 | 首次访问手机弹窗确认，允许后同一电脑 2 分钟内免重复询问 | 新建文件/目录免审批；覆盖、移动/重命名、删除在手机弹窗/通知确认（60 秒过期） |
 | 禁止 | `403 read_denied`（也不出现在根列表与全局搜索里） | `403 write_denied` |
 
 - 新添加的文件夹默认 **读取：允许 / 写入：禁止**；在文件夹卡片上点分段控件即可随时修改，服务运行中立即生效。
@@ -79,7 +79,7 @@ harmony/
 │  │        ├─ LinkStatus.ets  StatusStore.ets  LinkLog.ets  Net.ets
 │  │        └─ ui/Theme.ets
 └─ tests/
-   ├─ protocol.test.ts               # 39 项 Node 单测（配对/过滤/recent/编码/索引/zip/inbox/写入审批/审计）
+   ├─ protocol.test.ts               # 40 项 Node 单测（配对/过滤/recent/编码/索引/zip/inbox/写入审批/审计/文件安全）
    └─ run-tests.mjs                  # 复制纯逻辑 .ets → .ts，用 DevEco 自带 tsc 编译后 node --test
 ```
 
@@ -109,7 +109,7 @@ node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
 
 ```bash
 cd harmony
-node tests/run-tests.mjs      # 39 项协议/模型/权限/配对/编码/索引/写入/审计单测，全通过
+node tests/run-tests.mjs      # 40 项协议/模型/权限/配对/编码/索引/写入/审计/文件安全单测，全通过
 
 # PC MCP ↔ 运行中的手机/模拟器 端到端（先启动 App 服务，并把手机 8787 映射到本机）
 #   hdc fport tcp:18787 tcp:8787
@@ -140,7 +140,7 @@ read_text / fetch` 并核对 sha256 与只读错误。
 | 事项 | Android 端 | HarmonyOS 端 |
 |---|---|---|
 | 共享来源 | SAF 目录树，App 内浏览并多选子目录 | 系统文件夹选择器（`DocumentSelectMode.FOLDER`，API 26 起 Phone 支持）选 1 个文件夹 → 持久授权后暴露实时内容；旧版导入副本迁移为 `/files` |
-| 文件夹权限 | 每根 可写 开关 + 逐次写入审批 | 每根独立的 读取/写入 三档：允许 / 询问 / 禁止（§6.14）；写入「允许」不弹窗、「询问」逐次审批 |
+| 文件夹权限 | 每根可写开关，可写默认全部免审批 | 每根独立的读取/写入三档：允许 / 询问 / 禁止（§6.14）；两端均有「安全中心 → 文件安全」有序路径规则，可写默认免审批，命中「询问」才审批 |
 | 目录授权持久化 | `takePersistableUriPermission` | `fileShare.persistPermission`（读/写/新建/删除/重命名），移除文件夹时 `revokePermission` |
 | 文件读取 | `ContentResolver` 流（SAF MIME） | `fileIo` 同步 API（`listFileSync/lstatSync/openSync/readSync`），MIME 按扩展名推断 |
 | 后台保活 | 前台服务 + `PARTIAL_WAKE_LOCK` + `WifiLock` | 长时任务 `backgroundTaskManager.startBackgroundRunning(DATA_TRANSFER)` |
@@ -183,7 +183,7 @@ read_text / fetch` 并核对 sha256 与只读错误。
 
 ## 限制（诚实清单）
 
-- 同 Android 端 P0：明文 HTTP + Bearer 令牌，仅限同一可信局域网；写入默认关闭、逐次审批；未做 TLS/mDNS/扫码配对。
+- 同 Android 端 P0：明文 HTTP + Bearer 令牌，仅限同一可信局域网；可写目录默认免审批，安全中心路径规则可设置允许/询问/禁止；未做 TLS/mDNS/扫码配对。
 - `/v1/fs/thumbnail` 已实现（`@ohos.image` 解码压缩 JPEG ≤300KB，模拟器实测通过）；界面快照仅截图（`nodes` 为空，三方应用无无障碍节点树与手势注入）。
 - `/v1/cast/stream` 与 Native H.264 编码库已编译，39 项 Node 单测通过；真实授权弹窗、持续帧率、横竖屏和资源释放仍需在设备上做运行时验证，不能把编译通过视为真流已验证。
 - 手机上通常只有你添加的可访问文件夹根（或迁移来的旧 `/files`）；之前导入副本的做法已改为「文件夹选择器 + 持久授权 + 实时访问」。

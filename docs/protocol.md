@@ -31,7 +31,7 @@
 - 绝对路径，`/` 分隔，必须 `GET` 参数里的 `path` 已 URL 解码（查询串用 `encodeURIComponent`）。
 - `/` 代表「根列表」：`list` 返回全部根（每个根是一个 `kind=dir` 条目，`name`/`path` 为 `/<alias>`）。
 - 第一段必须是已授权的根别名（如 `camera`、`downloads`、`docs`、`files`、`inbox`），之后是根目录内的相对路径（按显示名逐级匹配）。
-- 机主可同时授权多个目录（上限 20 个），每个目录是一个独立根；每个文件夹的**读取 / 写入权限**各自为 `allow`（允许）/ `ask`（询问）/ `deny`（禁止），语义见 §6.14。`/v1/info.roots` 返回全部根（含权限档位）。`inbox` 是应用私有收件箱根（始终存在，`readMode=allow`、`writeMode=deny`）；`inbox` 之上允许的写入仅限 §6.12 的清空收件箱。
+- 机主可同时授权多个目录（上限 20 个），每个目录是一个独立根；**根下所有层级的子目录与文件都继承该根权限并可访问**，不是只开放第一层。每个文件夹的**读取 / 写入权限**各自为 `allow`（允许）/ `ask`（询问）/ `deny`（禁止），语义见 §6.14。`/v1/info.roots` 返回全部根（含权限档位）。`inbox` 是应用私有收件箱根（始终存在，`readMode=allow`、`writeMode=deny`）；`inbox` 之上允许的写入仅限 §6.12 的清空收件箱。
 - 保留目录 `.phonebridge-trash`：每个可写根内的隐藏回收站（`<root>/.phonebridge-trash/<tsMillis>/...`）。**任何读路径**（list/stat/search/recent/tree/read_text/content/thumbnail/zip/写入目标）遇到该段都按不存在处理（读 404，写 400 `invalid_path`）；列表/搜索/索引自动隐藏它。
 - 任何段不得为空、不得是 `.` / `..`，不得含 `\`、NUL。违规返回 `400 invalid_path`；不存在返回 `404 not_found`。
 - 机主只通过 SAF（Android）、应用沙箱（HarmonyOS/mock）或启动参数授权根，**范围外一律不可达**，不存在任意文件系统浏览接口。
@@ -138,7 +138,7 @@
 
 - `platform`：`mock` | `android` | `harmony`。
 - `roots[].status`：`ok` | `missing` | `denied`（授权失效的根不再被静默吞掉）。
-- `roots[].writable`：兼容字段，等价于 `writeMode != "deny"`（`writeMode="ask"` 时仍为 `true`，但每次写入需手机确认）。
+- `roots[].writable`：兼容字段，等价于 `writeMode != "deny"`。可写根默认所有写入直接执行；只有根档位或安全中心路径规则为 `ask` 时才进入审批。
 - `roots[].readMode` / `roots[].writeMode`：文件夹权限档位 `allow` | `ask` | `deny`（§6.14）。inbox 恒为 `allow` / `deny`。
 - `capabilities.index` 反映搜索索引是否开启。
 - `capabilities.screen`：当前能否提供 `/v1/screen` 界面快照（Android 端无障碍服务已启用且已连接时为 `true`；mock 由 `--screen on|off` 控制；HarmonyOS 端已授予截屏权限时为 `true`）。
@@ -282,7 +282,7 @@
 
 ### 6.13 写入与审批（M3）
 
-**按根的写入权限决定**（§6.14）：`writeMode=allow` 时写入**直接执行**，返回 `200` + 结果对象；`writeMode=ask` 时先做完整校验（方法、权限、路径、冲突），通过后**入队等待机主在手机弹窗/高优先级通知点「允许」**，立即返回 `202`；`writeMode=deny` 返回 `403 write_denied`。即旧版语义「`writable=true` 且开启允许电脑写入 → 逐次审批」对应 `writeMode=ask`。
+**由共享根权限与安全中心路径规则共同决定**（§6.14）。`allow` 直接执行并返回 `200` + 结果对象；`ask` 进入手机审批并返回 `202`；`deny` 返回 `403 write_denied`。可写根（含旧版 `writable=true`）默认映射为 `writeMode=allow`，**上传、覆盖、新建、移动和删除均不再默认审批**。根档位为 `ask` 时保留兼容行为：新建直接执行，覆盖/移动/删除询问。安全中心命中规则后按该规则的 `read/write/delete` 动作独立决策，不再区分新建或覆盖。
 
 ```json
 HTTP/1.1 202 Accepted
@@ -295,13 +295,13 @@ HTTP/1.1 202 Accepted
 
 | 端点 | 请求 | 说明 |
 |---|---|---|
-| `PUT /v1/fs/content?path=&overwrite=1` | 原始字节 body（≤ `limits.maxWriteBytes`） | 创建/覆盖文件（原子替换）；已存在且未 `overwrite` → `409 already_exists`；目标是目录 → `400 not_a_file`；父目录必须存在 |
-| `POST /v1/fs/mkdir` | `{path, parents?: true}` | 创建目录；`parents=false` 且父目录不存在 → `404 not_found`；已存在 → `409 already_exists` |
-| `POST /v1/fs/move` | `{from, to, overwrite?: false}` | 同根移动/重命名；跨根 → `400 cross_root`；目标是共享根 → `400 bad_request`；目录移入自身 → `400 bad_request`；目标存在且未 overwrite → `409 already_exists` |
+| `PUT /v1/fs/content?path=&overwrite=1` | 原始字节 body（≤ `limits.maxWriteBytes`） | 创建/覆盖文件（原子替换）；最终写入模式为 `allow` 直接 `200`，`ask` 审批；已存在且未 `overwrite` → `409 already_exists`；目标是目录 → `400 not_a_file`；父目录必须存在 |
+| `POST /v1/fs/mkdir` | `{path, parents?: true}` | 创建目录；最终写入模式为 `allow` 直接 `200`，`ask` 审批；`parents=false` 且父目录不存在 → `404 not_found`；已存在 → `409 already_exists` |
+| `POST /v1/fs/move` | `{from, to, overwrite?: false}` | 同根移动/重命名，源和目标分别匹配写入规则，任一 `deny` 则拒绝、任一 `ask` 则审批；跨根 → `400 cross_root`；目标是共享根 → `400 bad_request`；目录移入自身 → `400 bad_request`；目标存在且未 overwrite → `409 already_exists` |
 | `POST /v1/fs/delete` | `{path, recursive?: false}` | 移入回收站；根路径 → `400 cannot_delete_root`；非空目录且未 recursive → `409 not_empty`；结果 `{path, trashedTo}` |
 | `POST /v1/inbox/clear` | `{}` 或空 | 清空 `/inbox`（见 §6.12）；结果 `{removed, trashedTo}` |
 
-常见失败：根写权限为「禁止」→ `403 write_denied`；根写权限为「询问」但未配置审批队列 → `403 write_disabled`；路径含 `.phonebridge-trash` → `400 invalid_path`。
+常见失败：根写权限为「禁止」→ `403 write_denied`；根写权限为「询问」且修改/删除所需的审批队列不可用 → `403 write_disabled`（新建不依赖审批队列）；路径含 `.phonebridge-trash` → `400 invalid_path`。
 
 #### 6.13.2 审批状态 `GET /v1/fs/approval`（鉴权）
 
@@ -324,13 +324,13 @@ HTTP/1.1 202 Accepted
 
 ### 6.14 文件夹权限：读 / 写 × 允许 / 询问 / 禁止
 
-每个根带两个独立档位 `readMode`、`writeMode` ∈ `allow` | `ask` | `deny`（HarmonyOS 端实现；Android / mock 默认 `readMode=allow`，`writeMode` 由旧 `writable` 映射为 `ask` / `deny`）。
+每个根带两个独立档位 `readMode`、`writeMode` ∈ `allow` | `ask` | `deny`。Android / mock 默认 `readMode=allow`，旧 `writable` 映射为 `allow` / `deny`；HarmonyOS 保留每根三档设置。安全中心的路径规则在此基础上进一步细化，根级 `deny` 仍是硬边界，不能被路径规则重新放开。
 
-| 档位 | 读取（list / stat / search / recent / read_text / content / thumbnail / zip） | 写入（PUT content / mkdir / move / delete） |
-|---|---|---|
-| `allow` | 直接放行 | 直接执行，`200` + 结果对象 |
-| `ask` | 首次返回 `202 {status:"pending", approvalId, action:"read.*"}`，机主在手机点「允许」后该电脑在 **120 秒租约**内对该文件夹免再询问；拒绝/60 秒超时保持拒绝，重试会重新弹窗 | 每次操作弹窗确认（`202` + 轮询 `/v1/fs/approval`，其余同 §6.13） |
-| `deny` | `403 read_denied` | `403 write_denied` |
+| 档位 | 读取（list / stat / search / recent / read_text / content / thumbnail / zip） | 新建（PUT 新文件 / mkdir） | 修改与删除（PUT 覆盖 / move / delete / inbox.clear） |
+|---|---|---|---|
+| `allow` | 直接放行 | 直接执行，`200` + 结果对象 | 直接执行，`200` + 结果对象 |
+| `ask` | 首次返回 `202 {status:"pending", approvalId, action:"read.*"}`，机主在手机点「允许」后该电脑在 **120 秒租约**内对该文件夹及全部子目录免再询问；拒绝/60 秒超时保持拒绝，重试会重新弹窗 | 直接执行，`200`，不弹窗 | 每次操作弹窗确认（`202` + 轮询 `/v1/fs/approval`，其余同 §6.13） |
+| `deny` | `403 read_denied` | `403 write_denied` | `403 write_denied` |
 
 读取「询问」的完整流程（电脑端 `phonebridge-mcp` 已透明处理，对上层工具无感）：
 
@@ -344,6 +344,15 @@ HTTP/1.1 202 Accepted
 - `search` / `recent`：显式带 `root` 时按该根权限审批；不带 `root` 时只覆盖 `readMode=allow` 的根（「询问」的根需显式指定并获批，「禁止」永不参与）。
 - `zip` 跨多个根时按路径顺序逐个根过网关，缺租约的根每次返回一条 `202`，全部获批后才会打包返回。
 - 搜索索引只为 `readMode=allow` 的根构建（「询问」的根不提前扫描，获批后走现场遍历）。
+
+#### 6.14.1 安全中心：文件安全路径规则
+
+Android 与 HarmonyOS 均提供「安全 → 文件安全」，机主可添加共享虚拟路径（如 `/downloads/private` 或 `/`），分别设置 `read` / `write` / `delete` 为 `allow` / `ask` / `deny`。路径既可直接输入，也可通过「选择目录 / 文件」在**已经授权的共享根内**逐级浏览，选择当前目录或某个文件；选择器不会申请新的存储权限。规则持久化在手机本地，最多 100 条，运行时立即生效，无需重启服务。
+
+- 路径按段匹配：命中该文件/目录本身及其全部后代；`/` 匹配所有共享根。规则从上到下匹配，**首条命中后停止**，新规则默认添加到顶部且三项均为 `ask`；界面支持修改、删除和上下移动。
+- 未命中时使用所在根的权限。根级读取/写入 `deny` 不可被路径规则越过；规则只能细化已共享根内的访问。
+- `read=ask` 获批后，同一电脑对命中规则获得 120 秒读取租约；`write/delete=ask` 每次操作单独审批。列表、搜索和最近文件会隐藏 `deny` 及尚未获得租约的 `ask` 路径，避免泄露名称和元数据。
+- 删除规则独立于写入规则；移动同时检查源和目标的写入规则。回收站行为不变。
 
 ### 6.15 审计日志（M3）
 
@@ -569,10 +578,10 @@ mDNS（`_phonebridge._tcp`）规划在后续版本。
 | `phonebridge_fetch` | `path?` 或 `paths[]`, `dest?`, `ifChanged?`, `device?` | 单文件或批量（≤20）流式下载到工作区；`ifChanged` 默认 true |
 | `phonebridge_fetch_many` | `paths[]`(1..20), `zip?`, `destDir?`, `ifChanged?`, `device?` | 批量下载；`zip:true` 时手机打包 zip 并解包到 `destDir`，返回逐文件 `{name,localPath,size,sha256}`；`zip:false` 时逐项结果 + 失败清单 |
 | `phonebridge_inbox` | `action: list\|fetch\|clear`, `path?`, `limit?`, `device?` | 列/取/清空收件箱；`clear` 需手机确认，返回 `{ok,status,result}`（`denied`/`expired` 表示未改动） |
-| `phonebridge_push` | `localPath`, `path`, `overwrite?`, `device?` | 上传本地文件到手机（≤64 MiB，手机确认后执行）；返回 `{ok,status,result?:{…entry,sha256,overwritten}}` |
-| `phonebridge_mkdir` | `path`, `parents?`, `device?` | 在手机创建目录（需手机确认） |
-| `phonebridge_move` | `from`, `to`, `overwrite?`, `device?` | 同根移动/重命名（需手机确认） |
-| `phonebridge_delete` | `path`, `recursive?`, `device?` | 移入回收站（需手机确认；返回 `trashedTo`） |
+| `phonebridge_push` | `localPath`, `path`, `overwrite?`, `device?` | 上传本地文件到可写共享根任意子目录（≤64 MiB）；默认直接执行，命中「询问」规则才审批；返回 `{ok,status,result?:{…entry,sha256,overwritten}}` |
+| `phonebridge_mkdir` | `path`, `parents?`, `device?` | 在手机可写根创建目录（默认直接执行） |
+| `phonebridge_move` | `from`, `to`, `overwrite?`, `device?` | 同根移动/重命名（默认直接执行，命中「询问」规则才审批） |
+| `phonebridge_delete` | `path`, `recursive?`, `device?` | 移入回收站（默认直接执行，命中「询问」删除规则才审批；返回 `trashedTo`） |
 | `phonebridge_audit` | `limit?`, `since?`, `action?`, `device?` | 读取手机审计日志（倒序） |
 
 约定：

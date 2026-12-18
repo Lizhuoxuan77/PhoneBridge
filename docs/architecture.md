@@ -88,6 +88,7 @@ dev.phonebridge.protocol
 ├─ Protocol.kt          PROTO_VERSION, DEFAULT_PORT, DISCOVERY_PORT, 各限额常量
 ├─ VirtualPath.kt       parsePath(raw): List<String> / join / validateSegment
 ├─ ProtocolError.kt     data class ProtocolError(status, code, message, headers)
+├─ FileSecurityRule.kt  安全中心有序路径规则、动作匹配与源/目标权限合并
 ├─ Json.kt              Json.obj/arr/str/num/bool → String（UTF-8 安全转义）
 ├─ dto/                 EntryDto, InfoDto, ListDto, StatDto, SearchDto, ReadTextDto, ErrorDto
 ├─ HttpRange.kt         sealed RangeResult { Full, Partial(start,end), Unsatisfiable } + parseRange(header, size)
@@ -107,6 +108,7 @@ dev.phonebridge.protocol
 dev.phonebridge.storage
 ├─ SafFs.kt             实现 RootFs（SafFs.Node 即 FsNode 实现），构造 (resolver, treeUri, rootDocIdOverride)
 ├─ ShareStore.kt        共享目录 + 已授权存储位置持久化、旧配置迁移、allocateAlias
+├─ FileSecurityStore.kt 文件安全规则持久化、排序与三动作权限编辑
 ├─ AppSettings.kt       token（首次自动生成）/ port / 访问与索引设置 —— 唯一读写 "phonebridge" prefs 的地方
 ├─ DirectoryBrowser.kt  loadTreeRoot(tree, cb) / loadChildren(tree, docId, cb)：内部 IO 执行器 + 主线程回调 + close()
 └─ ServedRoots.kt       open(specs): ServedRootsResult(roots: List<ServedRoot>, skipped: List<SkippedRoot>) —— 校验目录存在/是目录/权限有效
@@ -335,7 +337,7 @@ dev.phonebridge.app
 
 ### 9.2 与 Android 端的架构取舍
 
-- **共享来源（2026-12-17 起改为可访问的文件夹）**：`LinkController.pickAndAddFolder()` 调系统文件夹选择器（`DocumentSelectMode.FOLDER`，API 26 起 Phone 支持）→ `fileShare.persistPermission` 持久授权（`module.json5` 声明 `ohos.permission.FILE_ACCESS_PERSIST`，normal/system_grant）→ 持久化为 `SharedRootEntry{uri,name,alias,readMode,writeMode}`；`LinkOrchestrator.buildRoots()` 按 `readMode/writeMode` 组装 `ServedRoot`，失效文件夹跳过并记日志。`ProtocolRouter` 执行读/写网关：读 `deny` → 403 `read_denied`，读 `ask` → 202 审批 + 获批后 120 秒租约（按 电脑×根）；写 `allow` → 200 立即执行，写 `ask` → 202 审批，写 `deny` → 403 `write_denied`。旧版 `<filesDir>/shared` 导入副本首次启动迁移为 `/files`。
+- **共享来源（2026-12-17 起改为可访问的文件夹）**：`LinkController.pickAndAddFolder()` 调系统文件夹选择器（`DocumentSelectMode.FOLDER`，API 26 起 Phone 支持）→ `fileShare.persistPermission` 持久授权（`module.json5` 声明 `ohos.permission.FILE_ACCESS_PERSIST`，normal/system_grant）→ 持久化为 `SharedRootEntry{uri,name,alias,readMode,writeMode}`；`LinkOrchestrator.buildRoots()` 按 `readMode/writeMode` 组装 `ServedRoot`，失效文件夹跳过并记日志。`ProtocolRouter` 执行读/写网关：读 `deny` → 403 `read_denied`，读 `ask` → 202 审批 + 获批后 120 秒租约（按 电脑×根）；写 `allow` → 200 立即执行，写 `ask` → 新建 200 直接执行、覆盖/移动/删除 202 审批，写 `deny` → 403 `write_denied`。旧版 `<filesDir>/shared` 导入副本首次启动迁移为 `/files`。
 - **后台保活**：`PARTIAL_WAKE_LOCK` → 长时任务 `backgroundTaskManager.startBackgroundRunning(ctx, BackgroundMode.DATA_TRANSFER, wantAgent)`（`module.json5` 声明 `backgroundModes: ["dataTransfer"]`、`KEEP_BACKGROUND_RUNNING`）。
 - **通知**：`notificationManager.publish`（`SERVICE_INFORMATION`，`isOngoing`）+ `actionButtons: [{ title: '断开连接', wantAgent }]`；WantAgent 以 `want.parameters.pbAction='stop'` 拉起 `EntryAbility`，`EntryAbility.onCreate/onNewWant` + `LinkController.handleWant` 执行停止。系统另显示一条长时任务自身通知。
 - **HTTP 栈**：HarmonyOS 无内置 HTTP 服务端，`TCPSocketServer` 仅给 TCP 连接；`PhoneHttpServer` 负责请求头累积/解析（≤16 KiB，对应 Android 16 KiB 行上限）、`Connection: close` 响应封帧、`Content-Length` UTF-8 字节长度、文件按 64 KiB 分块 `RootFs.readRange` 写出。`TCPSocketServer.close()` 自 API 20 起提供，故 `compatibleSdkVersion=6.0.0(20)`。

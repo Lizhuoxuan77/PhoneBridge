@@ -58,6 +58,7 @@ function startMockPhone(rootDir, discoveryPort, opts = {}) {
   if (opts.writable) args.push("--writable");
   if (opts.writeMode) args.push("--write-mode", opts.writeMode);
   if (opts.readMode) args.push("--read-mode", opts.readMode);
+  if (opts.securityRules) args.push("--security-rules", JSON.stringify(opts.securityRules));
   if (opts.index) args.push("--index", opts.index);
   if (opts.ttlMinutes) args.push("--ttl-minutes", String(opts.ttlMinutes));
   if (opts.screen) args.push("--screen", opts.screen);
@@ -185,8 +186,8 @@ async function main() {
       body: Buffer.from("nope"),
     });
     assert.equal(writeAttempt.status, 403);
-    assert.equal((await writeAttempt.json()).error.code, "write_disabled");
-    pass("write attempt with writes disabled -> 403 write_disabled");
+    assert.equal((await writeAttempt.json()).error.code, "not_writable");
+    pass("write attempt on read-only root -> 403 not_writable");
 
     const rangeRes = await fetch(`${mock.url}/v1/fs/content?path=/downloads/report.pdf`, {
       headers: { Authorization: `Bearer ${TOKEN}`, Range: "bytes=100-199" },
@@ -1814,6 +1815,7 @@ async function main() {
       writes: "on",
       writable: true,
       writeMode: "approve",
+      securityRules: [{ path: "/downloads/Policy", read: "allow", write: "ask", delete: "ask" }],
       index: "on",
     });
     const featTransport = new StdioClientTransport({
@@ -1845,6 +1847,53 @@ async function main() {
       return { res, payload, text, isError: res.isError === true, content: res.content };
     };
     try {
+      // --- unmatched writes are immediate; a matched ask rule also covers new files/dirs
+      const rawHeaders = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
+      const immediateMkdir = await fetch(`${featMock.url}/v1/fs/mkdir`, {
+        method: "POST", headers: rawHeaders, body: JSON.stringify({ path: "/downloads/Immediate" }),
+      });
+      assert.equal(immediateMkdir.status, 200);
+      const mkdirPolicy = await fetch(`${featMock.url}/v1/fs/mkdir`, {
+        method: "POST", headers: rawHeaders, body: JSON.stringify({ path: "/downloads/Policy/Deep" }),
+      });
+      assert.equal(mkdirPolicy.status, 202);
+      const mkdirApprovalId = (await mkdirPolicy.json()).approvalId;
+      await waitFor(async () => {
+        const r = await fetch(`${featMock.url}/v1/fs/approval?approvalId=${mkdirApprovalId}`, { headers: rawHeaders });
+        return (await r.json()).status === "approved";
+      }, 5000, "mkdir approval");
+      const putPolicy = await fetch(`${featMock.url}/v1/fs/content?path=/downloads/Policy/Deep/note.txt`, {
+        method: "PUT", headers: rawHeaders, body: "nested",
+      });
+      assert.equal(putPolicy.status, 202);
+      const putApprovalId = (await putPolicy.json()).approvalId;
+      await waitFor(async () => {
+        const r = await fetch(`${featMock.url}/v1/fs/approval?approvalId=${putApprovalId}`, { headers: rawHeaders });
+        return (await r.json()).status === "approved";
+      }, 5000, "create approval");
+      const nestedRead = await fetch(`${featMock.url}/v1/fs/read_text?path=/downloads/Policy/Deep/note.txt`, { headers: rawHeaders });
+      assert.equal(nestedRead.status, 200);
+      assert.equal((await nestedRead.json()).text, "nested");
+      const overwritePolicy = await fetch(`${featMock.url}/v1/fs/content?path=/downloads/Policy/Deep/note.txt&overwrite=1`, {
+        method: "PUT", headers: rawHeaders, body: "modified",
+      });
+      assert.equal(overwritePolicy.status, 202);
+      const policyApprovalId = (await overwritePolicy.json()).approvalId;
+      await waitFor(async () => {
+        const r = await fetch(`${featMock.url}/v1/fs/approval?approvalId=${policyApprovalId}`, { headers: rawHeaders });
+        return (await r.json()).status === "approved";
+      }, 5000, "overwrite approval");
+      const movePolicy = await fetch(`${featMock.url}/v1/fs/move`, {
+        method: "POST", headers: rawHeaders,
+        body: JSON.stringify({ from: "/downloads/Policy/Deep/note.txt", to: "/downloads/Policy/Deep/moved.txt" }),
+      });
+      assert.equal(movePolicy.status, 202);
+      const deletePolicy = await fetch(`${featMock.url}/v1/fs/delete`, {
+        method: "POST", headers: rawHeaders, body: JSON.stringify({ path: "/downloads/Policy/Deep/note.txt" }),
+      });
+      assert.equal(deletePolicy.status, 202);
+      pass("file security: unmatched mkdir is immediate; matched ask rule requires approval for create/overwrite/move/delete");
+
       // --- status capabilities + index status
       let fr = await fcall("phonebridge_status", { details: true });
       assert.equal(fr.isError, false, fr.text);
@@ -2014,7 +2063,7 @@ async function main() {
       fr = await fcall("phonebridge_push", { localPath: "push-src/missing.txt", path: "/docs/x.txt" });
       assert.equal(fr.isError, true);
       assert.equal(fr.payload.error.code, "not_found");
-      pass("M3 push: approval, sha256, overwrite guard, read-only root rejected, missing source");
+      pass("M3 push: writable root needs no approval, sha256, overwrite guard, read-only root rejected, missing source");
 
       fr = await fcall("phonebridge_mkdir", { path: "/downloads/NewDir/Sub" });
       assert.equal(fr.isError, false, fr.text);
@@ -2090,12 +2139,19 @@ async function main() {
       // --- write denial (phone rejects) keeps the phone unchanged
       const denyRoot = path.join(featBase, "deny-phone");
       await fsp.mkdir(path.join(denyRoot, "Documents"), { recursive: true });
+      await fsp.writeFile(path.join(denyRoot, "Documents", "denied.txt"), "keep me");
+      await fsp.writeFile(path.join(denyRoot, "Documents", "blocked.txt"), "blocked");
       const denyDisc = await freeUdpPort();
       const denyWriteMock = await startMockPhone(denyRoot, denyDisc, {
         name: "Deny Write Phone",
         writes: "on",
         writable: true,
         writeMode: "deny",
+        securityRules: [
+          { path: "/docs/denied.txt", read: "allow", write: "allow", delete: "ask" },
+          { path: "/docs/blocked.txt", read: "deny", write: "deny", delete: "deny" },
+          { path: "/", read: "allow", write: "allow", delete: "allow" },
+        ],
         noDiscovery: true,
       });
       const denyHome2 = path.join(featBase, "deny-home");
@@ -2117,16 +2173,28 @@ async function main() {
       const dwClient = new Client({ name: "phonebridge-smoke-write-deny", version: "0.3.0" });
       await dwClient.connect(dwTransport);
       try {
+        const blockedRead = await fetch(`${denyWriteMock.url}/v1/fs/read_text?path=/docs/blocked.txt`, {
+          headers: { Authorization: `Bearer ${TOKEN}` },
+        });
+        assert.equal(blockedRead.status, 403);
+        assert.equal((await blockedRead.json()).error.code, "read_denied");
+        const blockedDelete = await fetch(`${denyWriteMock.url}/v1/fs/delete`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ path: "/docs/blocked.txt" }),
+        });
+        assert.equal(blockedDelete.status, 403);
+        assert.equal((await blockedDelete.json()).error.code, "write_denied");
         const dwRes = await dwClient.callTool({
-          name: "phonebridge_push",
-          arguments: { localPath: "push-src/hello.txt", path: "/docs/denied.txt" },
+          name: "phonebridge_delete",
+          arguments: { path: "/docs/denied.txt" },
         });
         const dwPayload = JSON.parse(dwRes.content[0].text);
         assert.equal(dwRes.isError, undefined);
         assert.equal(dwPayload.ok, false, JSON.stringify(dwPayload));
         assert.equal(dwPayload.status, "denied");
-        assert.equal(fs.existsSync(path.join(denyRoot, "Documents", "denied.txt")), false);
-        const dwAudit = await dwClient.callTool({ name: "phonebridge_audit", arguments: { action: "write.put.denied" } });
+        assert.equal(await fsp.readFile(path.join(denyRoot, "Documents", "denied.txt"), "utf8"), "keep me");
+        const dwAudit = await dwClient.callTool({ name: "phonebridge_audit", arguments: { action: "write.delete.denied" } });
         const dwAuditBody = JSON.parse(dwAudit.content[0].text);
         assert.equal(dwAuditBody.entries.length, 1);
         assert.equal(dwAuditBody.entries[0].ok, false);
@@ -2134,7 +2202,7 @@ async function main() {
         await dwClient.close();
         denyWriteMock.child.kill();
       }
-      pass("M3 write denied on phone: ok=false status=denied, no file created, audit write.put.denied");
+      pass("file security: deny rules reject read/delete; ask denial leaves file unchanged + audit");
 
       // --- multi-device: two credentials with saved URLs, selectable by deviceId/name/index
       const multiHome = path.join(featBase, "multi-home");
@@ -2286,12 +2354,12 @@ async function main() {
         });
         const wdPayload = JSON.parse(wdRes.content[0].text);
         assert.equal(wdRes.isError, true);
-        assert.equal(wdPayload.error.code, "write_disabled");
-        assert.match(wdPayload.error.hint, /允许电脑写入/);
+        assert.equal(wdPayload.error.code, "not_writable");
+        assert.match(wdPayload.error.hint, /read-only|允许写入/);
       } finally {
         await wdClient.close();
       }
-      pass("M3 push against writes-disabled phone -> write_disabled with hint");
+      pass("M3 push against read-only root -> not_writable with hint");
 
       // --- folder permission modes: read ask (202 → phone approval → retry) / deny
       const permRoot = path.join(featBase, "perm-phone");

@@ -4,6 +4,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import dev.phonebridge.protocol.AuditLog
 import dev.phonebridge.protocol.ControlCommand
+import dev.phonebridge.protocol.FileSecurityAction
+import dev.phonebridge.protocol.FileSecurityRule
+import dev.phonebridge.protocol.FileSecurityRules
 import dev.phonebridge.protocol.CastProtocol
 import dev.phonebridge.protocol.CastVideoConfig
 import dev.phonebridge.protocol.HttpRange
@@ -56,8 +59,8 @@ import java.util.zip.ZipOutputStream
 
 /** Extra runtime configuration for the LAN HTTP server (wired by LinkOrchestrator). */
 data class HttpOptions(
-    val writesEnabled: Boolean = false,
     val indexEnabled: Boolean = true,
+    val securityRules: () -> List<FileSecurityRule> = { emptyList() },
     val approval: WriteApprovalServer? = null,
     val audit: AuditLog? = null,
     val clientResolver: ((String) -> LinkClient?)? = null,
@@ -146,6 +149,9 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
     @Volatile
     private var indexDirty: Boolean = true
 
+    /** Approved read rules get a short lease so the PC can retry the original request. */
+    private val readGrants = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     override fun start(
         port: Int,
         roots: List<ServedRoot>,
@@ -182,6 +188,7 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         this.options = options
         this.builtIndex = null
         this.indexDirty = true
+        this.readGrants.clear()
 
         // Binding failure is fatal: the service cannot serve at all.
         val ss = bindServer(port)
@@ -585,27 +592,27 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
                 return
             }
             path == "/v1/fs/content" && req.method == "PUT" -> {
-                sendJson(resp, 202, handlePutContent(req))
+                sendWrite(resp, handlePutContent(req))
                 return
             }
             path == "/v1/fs/mkdir" -> {
                 if (req.method != "POST") throw ProtocolError(405, "method_not_allowed", "method not allowed: ${req.method}")
-                sendJson(resp, 202, handleMkdir(req))
+                sendWrite(resp, handleMkdir(req))
                 return
             }
             path == "/v1/fs/move" -> {
                 if (req.method != "POST") throw ProtocolError(405, "method_not_allowed", "method not allowed: ${req.method}")
-                sendJson(resp, 202, handleMove(req))
+                sendWrite(resp, handleMove(req))
                 return
             }
             path == "/v1/fs/delete" -> {
                 if (req.method != "POST") throw ProtocolError(405, "method_not_allowed", "method not allowed: ${req.method}")
-                sendJson(resp, 202, handleDelete(req))
+                sendWrite(resp, handleDelete(req))
                 return
             }
             path == "/v1/inbox/clear" -> {
                 if (req.method != "POST") throw ProtocolError(405, "method_not_allowed", "method not allowed: ${req.method}")
-                sendJson(resp, 202, handleInboxClear(req))
+                sendWrite(resp, handleInboxClear(req))
                 return
             }
             path == "/v1/fs/zip" -> {
@@ -644,13 +651,37 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         when (path) {
             "/v1/info" -> sendJson(resp, 200, jsonInfo(req.query))
             "/v1/index/status" -> sendJson(resp, 200, indexStatusJson(null))
-            "/v1/fs/list" -> sendJson(resp, 200, jsonList(req.query))
-            "/v1/fs/stat" -> sendJson(resp, 200, jsonStat(req.query))
-            "/v1/fs/search" -> sendJson(resp, 200, jsonSearch(req.query))
-            "/v1/fs/recent" -> sendJson(resp, 200, jsonRecent(req.query))
-            "/v1/fs/thumbnail" -> streamThumbnail(req.query, resp)
-            "/v1/fs/read_text" -> sendJson(resp, 200, jsonReadText(req.query))
-            "/v1/fs/content" -> streamContent(req, resp)
+            "/v1/fs/list" -> {
+                val pending = gateRead(req, "read.list")
+                if (pending != null) sendJson(resp, 202, pending)
+                else sendJson(resp, 200, jsonList(req.query, clientFor(req.headers["authorization"])))
+            }
+            "/v1/fs/stat" -> {
+                val pending = gateRead(req, "read.stat")
+                if (pending != null) sendJson(resp, 202, pending) else sendJson(resp, 200, jsonStat(req.query))
+            }
+            "/v1/fs/search" -> {
+                val pending = gateRead(req, "read.search", "root")
+                if (pending != null) sendJson(resp, 202, pending)
+                else sendJson(resp, 200, jsonSearch(req.query, clientFor(req.headers["authorization"])))
+            }
+            "/v1/fs/recent" -> {
+                val pending = gateRead(req, "read.recent", "root")
+                if (pending != null) sendJson(resp, 202, pending)
+                else sendJson(resp, 200, jsonRecent(req.query, clientFor(req.headers["authorization"])))
+            }
+            "/v1/fs/thumbnail" -> {
+                val pending = gateRead(req, "read.content")
+                if (pending != null) sendJson(resp, 202, pending) else streamThumbnail(req.query, resp)
+            }
+            "/v1/fs/read_text" -> {
+                val pending = gateRead(req, "read.read_text")
+                if (pending != null) sendJson(resp, 202, pending) else sendJson(resp, 200, jsonReadText(req.query))
+            }
+            "/v1/fs/content" -> {
+                val pending = gateRead(req, "read.content")
+                if (pending != null) sendJson(resp, 202, pending) else streamContent(req, resp)
+            }
             else -> throw ProtocolError(404, "not_found", "unknown route: $path")
         }
     }
@@ -694,6 +725,48 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
 
     private fun rootFor(alias: String): ServedRoot =
         roots.firstOrNull { it.alias == alias } ?: throw ProtocolError(404, "not_found", "unknown root: /$alias")
+
+    private fun securityRules(): List<FileSecurityRule> = runCatching { options.securityRules() }.getOrDefault(emptyList())
+
+    private fun readGrantValid(client: LinkClient, scope: String): Boolean =
+        (readGrants["${client.clientId}|$scope"] ?: 0L) > System.currentTimeMillis()
+
+    /** Path rules refine reads inside shared roots. Approval grants a 120 s lease for PC retry. */
+    private fun gateRead(req: Request, action: String, key: String = "path"): JsonObject? {
+        val raw = req.query[key]
+        if (raw.isNullOrEmpty() || raw == "/") return null
+        val segs = parsePathParam(req.query, key)
+        if (segs.isEmpty()) return null
+        val vpath = VirtualPath.join(segs)
+        val client = clientFor(req.headers["authorization"])
+        val rule = FileSecurityRules.firstMatch(securityRules(), vpath) ?: return null
+        val mode = FileSecurityRules.mode(rule, FileSecurityAction.READ)
+        if (mode == "allow") return null
+        if (mode == "deny") {
+            throw ProtocolError(403, "read_denied", "读取 $vpath 已被安全中心的文件规则禁止")
+        }
+        if (readGrantValid(client, rule.id)) return null
+        val server = options.approval
+            ?: throw ProtocolError(403, "read_needs_approval", "读取 $vpath 需要手机确认，但审批通道不可用")
+        return server.submit(action, vpath, null, null, client) {
+            val expiresAtMs = System.currentTimeMillis() + 120_000L
+            readGrants["${client.clientId}|${rule.id}"] = expiresAtMs
+            jsonObjectOf("root" to segs[0], "ruleId" to rule.id, "expiresAtMs" to expiresAtMs)
+        }
+    }
+
+    /** Directory listings/search hide denied or not-yet-approved paths instead of leaking metadata. */
+    private fun readVisible(vpath: String, client: LinkClient): Boolean {
+        val rule = FileSecurityRules.firstMatch(securityRules(), vpath) ?: return true
+        return when (FileSecurityRules.mode(rule, FileSecurityAction.READ)) {
+            "allow" -> true
+            "ask" -> readGrantValid(client, rule.id)
+            else -> false
+        }
+    }
+
+    private fun writeMode(vpath: String, action: FileSecurityAction, fallback: String = "allow"): String =
+        FileSecurityRules.modeFor(securityRules(), vpath, action, fallback)
 
     /** Validate root alias and resolve segments to an existing node. */
     private fun resolveNode(segs: List<String>, vpath: String): FsNode {
@@ -831,7 +904,7 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
 
     private class Listed(val vpath: String, val name: String, val node: FsNode)
 
-    private fun jsonList(query: Map<String, String>): JsonObject {
+    private fun jsonList(query: Map<String, String>, client: LinkClient): JsonObject {
         val segs = parsePathParam(query)
         val offset = intParam(query, "offset", 0L, 0L, Int.MAX_VALUE.toLong()).toInt()
         val limit = intParam(query, "limit", Protocol.DEFAULT_LIST_LIMIT.toLong(), 1L, Protocol.MAX_LIST_LIMIT.toLong()).toInt()
@@ -839,14 +912,17 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
 
         val all = ArrayList<Listed>()
         if (segs.isEmpty()) {
-            for (root in roots) all.add(Listed("/${root.alias}", root.alias, root.fs.rootNode()))
+            for (root in roots) {
+                if (readVisible("/${root.alias}", client)) all.add(Listed("/${root.alias}", root.alias, root.fs.rootNode()))
+            }
         } else {
             val node = resolveNode(segs, vpath)
             if (!node.isDir) throw ProtocolError(400, "not_a_directory", "not a directory: $vpath")
             val root = rootFor(segs[0])
             for (child in root.fs.children(node.docId)) {
                 if (child.name == Protocol.TRASH_DIR) continue
-                all.add(Listed("$vpath/${child.name}", child.name, child))
+                val childPath = "$vpath/${child.name}"
+                if (readVisible(childPath, client)) all.add(Listed(childPath, child.name, child))
             }
             all.sortWith(compareBy<Listed> { if (it.node.isDir) 0 else 1 }.thenBy { it.name.lowercase() })
         }
@@ -953,7 +1029,7 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
      * Shared bounded traversal for search and recent. `requireName=true` requires `q` and
      * matches it as a case-insensitive substring; recent matches on filters alone.
      */
-    private fun walk(query: Map<String, String>, defaultKind: String, requireName: Boolean): WalkOut {
+    private fun walk(query: Map<String, String>, defaultKind: String, requireName: Boolean, client: LinkClient): WalkOut {
         val q = if (requireName) {
             (query["q"] ?: "").lowercase().ifEmpty { throw ProtocolError(400, "bad_request", "missing query parameter: q") }
         } else {
@@ -965,7 +1041,9 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
 
         val starts = ArrayList<DirRef>()
         if (rootSegs.isEmpty()) {
-            for (root in roots) starts.add(DirRef("/${root.alias}", root.fs.rootNode(), root.fs))
+            for (root in roots) {
+                if (readVisible("/${root.alias}", client)) starts.add(DirRef("/${root.alias}", root.fs.rootNode(), root.fs))
+            }
         } else {
             val vpath = VirtualPath.join(rootSegs)
             val node = resolveNode(rootSegs, vpath)
@@ -1002,6 +1080,7 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
                 }
                 visited++
                 val childV = "${cur.vpath}/${child.name}"
+                if (!readVisible(childV, client)) continue
                 val nameOk = !requireName || child.name.lowercase().contains(q)
                 if (nameOk && nodeMatches(child.name, child, filter)) {
                     hits.add(Hit(childV, child.name, child))
@@ -1020,7 +1099,7 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         return WalkOut(hits, truncated, visited)
     }
 
-    private fun jsonSearch(query: Map<String, String>): JsonObject {
+    private fun jsonSearch(query: Map<String, String>, client: LinkClient): JsonObject {
         val sort = query["sort"]
         if (!sort.isNullOrEmpty() && sort != "name" && sort != "mtime" && sort != "size") {
             throw ProtocolError(400, "bad_request", "sort must be name, mtime or size")
@@ -1033,11 +1112,11 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         val idx = ensureIndex()
         if (idx != null) {
             val res = idx.query(prefix, qLower, { name, node -> nodeMatches(name, node, filter) }, sort, limit)
-            val items = res.hits.map { entryJson(it.vpath, it.name, it.node) }
+            val items = res.hits.filter { readVisible(it.vpath, client) }.map { entryJson(it.vpath, it.name, it.node) }
             return searchJson(items, res.truncated, res.visited, res.total, "index")
         }
 
-        val out = walk(query, "any", requireName = true)
+        val out = walk(query, "any", requireName = true, client)
         val ordered = out.hits.toMutableList()
         when (sort) {
             null, "" -> Unit
@@ -1051,7 +1130,7 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         return searchJson(items, out.truncated || total > page.size, out.visited, total, "walk")
     }
 
-    private fun jsonRecent(query: Map<String, String>): JsonObject {
+    private fun jsonRecent(query: Map<String, String>, client: LinkClient): JsonObject {
         val limit = intParam(query, "limit", Protocol.DEFAULT_RECENT_LIMIT.toLong(), 1L, Protocol.MAX_RECENT_LIMIT.toLong()).toInt()
         val filter = parseFilter(query, "file")
         val prefix = rootPrefix(query, "recent")
@@ -1059,11 +1138,11 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         val idx = ensureIndex()
         if (idx != null) {
             val res = idx.query(prefix, null, { name, node -> nodeMatches(name, node, filter) }, "mtime", limit)
-            val items = res.hits.map { entryJson(it.vpath, it.name, it.node) }
+            val items = res.hits.filter { readVisible(it.vpath, client) }.map { entryJson(it.vpath, it.name, it.node) }
             return searchJson(items, res.truncated, res.visited, res.total, "index")
         }
 
-        val out = walk(query, "file", requireName = false)
+        val out = walk(query, "file", requireName = false, client)
         val ordered = out.hits.sortedWith(
             compareByDescending<Hit> { it.node.lastModifiedMs ?: 0L }.thenBy { it.vpath },
         )
@@ -1311,6 +1390,12 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         var totalSize = 0L
         for (raw in rawPaths) {
             if (raw !is String) throw ProtocolError(400, "bad_request", "paths must be strings")
+            val gateReq = Request(req.method, req.path, mapOf("path" to raw), req.headers, req.body)
+            val pending = gateRead(gateReq, "read.zip")
+            if (pending != null) {
+                sendJson(resp, 202, pending)
+                return
+            }
             val segs = parsePathParam(mapOf("path" to raw))
             if (segs.isEmpty()) throw ProtocolError(400, "not_a_file", "not a file: /")
             val vpath = VirtualPath.join(segs)
@@ -1362,10 +1447,10 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
     // M3 writes: validation here, execution after phone approval
     // ---------------------------------------------------------------------
 
-    private fun requireWriteEnabled() {
-        if (!options.writesEnabled || options.approval == null) {
-            throw ProtocolError(403, "write_disabled", "writes are disabled on the phone; enable 「允许电脑写入」 in the app")
-        }
+    private class WriteHttpResult(val status: Int, val body: JsonObject)
+
+    private fun sendWrite(resp: Resp, result: WriteHttpResult) {
+        sendJson(resp, result.status, result.body)
     }
 
     private fun writableRoot(alias: String): ServedRoot {
@@ -1402,21 +1487,34 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         }
     }
 
-    private fun submitApproval(
+    private fun submitWrite(
         action: String,
         path: String?,
         targetPath: String?,
         bytes: Long?,
         client: LinkClient,
+        mode: String,
         run: () -> JsonObject,
-    ): JsonObject {
-        requireWriteEnabled()
-        val server = options.approval ?: throw ProtocolError(403, "write_disabled", "writes are disabled on the phone")
-        return server.submit(action, path, targetPath, bytes, client, run)
+    ): WriteHttpResult {
+        if (mode == "deny") {
+            throw ProtocolError(403, "write_denied", "操作 ${path ?: targetPath ?: ""} 已被安全中心的文件规则禁止")
+        }
+        if (mode == "allow") {
+            try {
+                val result = run()
+                options.audit?.log(action, client.clientId, client.clientName, path, targetPath, ok = true)
+                return WriteHttpResult(200, result)
+            } catch (e: Exception) {
+                options.audit?.log(action, client.clientId, client.clientName, path, targetPath,
+                    ok = false, detail = e.message ?: e.javaClass.simpleName)
+                throw e
+            }
+        }
+        val server = options.approval ?: throw ProtocolError(403, "write_disabled", "modifications require the phone approval channel")
+        return WriteHttpResult(202, server.submit(action, path, targetPath, bytes, client, run))
     }
 
-    private fun handlePutContent(req: Request): JsonObject {
-        requireWriteEnabled()
+    private fun handlePutContent(req: Request): WriteHttpResult {
         val segs = parseWritePath(req.query["path"])
         if (segs.size < 2) throw ProtocolError(400, "bad_request", "cannot write to a shared root")
         val root = writableRoot(segs[0])
@@ -1439,7 +1537,8 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         }
         val sha = sha256Hex(bytes)
         val client = clientFor(req.headers["authorization"])
-        return submitApproval("write.put", vpath, null, bytes.size.toLong(), client) {
+        return submitWrite("write.put", vpath, null, bytes.size.toLong(), client,
+            writeMode(vpath, FileSecurityAction.WRITE)) {
             val node = root.fs.writeFile(rel, ByteArrayInputStream(bytes), bytes.size.toLong(), overwrite)
             val entry = entryJson(vpath, node.name.ifEmpty { name }, node)
             entry.put("sha256", sha)
@@ -1449,8 +1548,7 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         }
     }
 
-    private fun handleMkdir(req: Request): JsonObject {
-        requireWriteEnabled()
+    private fun handleMkdir(req: Request): WriteHttpResult {
         val body = parseJsonBody(req)
         val segs = parseWritePath(stringField(body, "path"))
         val parents = boolField(body, "parents", true)
@@ -1465,15 +1563,15 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
             throw ProtocolError(404, "not_found", "parent directory not found: $vpath")
         }
         val client = clientFor(req.headers["authorization"])
-        return submitApproval("write.mkdir", vpath, null, null, client) {
+        return submitWrite("write.mkdir", vpath, null, null, client,
+            writeMode(vpath, FileSecurityAction.WRITE)) {
             val node = root.fs.mkdir(rel, parents)
             markIndexDirty()
             entryJson(vpath, node.name.ifEmpty { rel.last() }, node)
         }
     }
 
-    private fun handleMove(req: Request): JsonObject {
-        requireWriteEnabled()
+    private fun handleMove(req: Request): WriteHttpResult {
         val body = parseJsonBody(req)
         val fromSegs = parseWritePath(stringField(body, "from"))
         val toSegs = parseWritePath(stringField(body, "to"))
@@ -1500,7 +1598,11 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
             throw ProtocolError(409, "already_exists", "destination already exists: $toVpath")
         }
         val client = clientFor(req.headers["authorization"])
-        return submitApproval("write.move", fromVpath, toVpath, null, client) {
+        val mode = FileSecurityRules.strictest(
+            writeMode(fromVpath, FileSecurityAction.WRITE),
+            writeMode(toVpath, FileSecurityAction.WRITE),
+        )
+        return submitWrite("write.move", fromVpath, toVpath, null, client, mode) {
             val node = root.fs.move(fromRel, toRel, overwrite)
             markIndexDirty()
             entryJson(toVpath, node.name.ifEmpty { toRel.last() }, node)
@@ -1515,8 +1617,7 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         }
     }
 
-    private fun handleDelete(req: Request): JsonObject {
-        requireWriteEnabled()
+    private fun handleDelete(req: Request): WriteHttpResult {
         val body = parseJsonBody(req)
         val segs = parseWritePath(stringField(body, "path"))
         val recursive = boolField(body, "recursive", false)
@@ -1532,7 +1633,8 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
             }
         }
         val client = clientFor(req.headers["authorization"])
-        return submitApproval("write.delete", vpath, null, null, client) {
+        return submitWrite("write.delete", vpath, null, null, client,
+            writeMode(vpath, FileSecurityAction.DELETE)) {
             val ts = System.currentTimeMillis().toString()
             val trashParent = listOf(Protocol.TRASH_DIR, ts) + rel.dropLast(1)
             ensureDir(root.fs, trashParent)
@@ -1546,12 +1648,12 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
         }
     }
 
-    private fun handleInboxClear(req: Request): JsonObject {
-        requireWriteEnabled()
+    private fun handleInboxClear(req: Request): WriteHttpResult {
         val root = roots.firstOrNull { it.alias == "inbox" }
             ?: throw ProtocolError(404, "not_found", "inbox is not available on this phone")
         val client = clientFor(req.headers["authorization"])
-        return submitApproval("inbox.clear", "/inbox", null, null, client) {
+        return submitWrite("inbox.clear", "/inbox", null, null, client,
+            writeMode("/inbox", FileSecurityAction.DELETE, fallback = "ask")) {
             val kids = root.fs.children(root.fs.rootNode().docId).filter { it.name != Protocol.TRASH_DIR }
             if (kids.isEmpty()) {
                 jsonObjectOf("removed" to 0, "trashedTo" to null)

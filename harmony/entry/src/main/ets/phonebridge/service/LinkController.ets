@@ -23,6 +23,15 @@ import { StatusStore } from './StatusStore';
 import { PairedDeviceInfo, PairRequestInfo, PairingManager } from './PairingManager';
 import { WriteApprovalInfo, WriteApprovalManager } from './WriteApprovalManager';
 import { AuditEntry, AuditLog } from '../protocol/AuditLog';
+import { VirtualPath } from '../protocol/VirtualPath';
+import {
+  FileSecurityAction,
+  FileSecurityRule,
+  SecurityBrowserEntry,
+  normalizeSecurityPath,
+  parseFileSecurityRules,
+  serializeFileSecurityRules
+} from '../protocol/FileSecurityRule';
 import { isScreenCaptureGranted, requestScreenCapture } from '../media/HarmonyScreenShot';
 import { HarmonyCastHandler } from '../media/HarmonyCastHandler';
 
@@ -154,6 +163,97 @@ export class LinkController {
 
   getToken(): string {
     return this.settings !== null ? this.settings.token() : '';
+  }
+
+  getFileSecurityRules(): FileSecurityRule[] {
+    return this.settings === null ? [] : parseFileSecurityRules(this.settings.fileSecurityRulesJson());
+  }
+
+  /** 仅在机主已授权的共享根内浏览，供安全规则选择文件/文件夹。 */
+  browseSecurityPath(alias: string, path: string): SecurityBrowserEntry[] {
+    const root = this.getSharedRoots().find((item: SharedRootEntry): boolean => item.alias === alias);
+    if (root === undefined) {
+      return [];
+    }
+    const segs = VirtualPath.parse(path, 'path');
+    if (segs.length === 0 || segs[0] !== alias) {
+      return [];
+    }
+    const relative = segs.slice(1);
+    const fs = new HarmonyRootFs(root.uri);
+    const node = relative.length === 0 ? fs.rootNode() : fs.resolve(relative);
+    if (node === null || !node.isDir) {
+      return [];
+    }
+    const out: SecurityBrowserEntry[] = [];
+    for (const child of fs.children(node)) {
+      if (child.name === '.phonebridge-trash') {
+        continue;
+      }
+      out.push(new SecurityBrowserEntry(child.name, path.replace(/\/$/, '') + '/' + child.name, child.isDir));
+    }
+    out.sort((a: SecurityBrowserEntry, b: SecurityBrowserEntry): number => {
+      if (a.isDir !== b.isDir) {
+        return a.isDir ? -1 : 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+    return out;
+  }
+
+  private saveFileSecurityRules(rules: FileSecurityRule[]): FileSecurityRule[] {
+    const saved = rules.slice(0, 100);
+    this.settings?.setFileSecurityRulesJson(serializeFileSecurityRules(saved));
+    this.notifyUi();
+    return saved;
+  }
+
+  addFileSecurityRule(path: string): FileSecurityRule[] {
+    const normalized = normalizeSecurityPath(path);
+    const rules = this.getFileSecurityRules();
+    const id = Date.now().toString(36) + '-' + Math.floor(Math.random() * 0x7fffffff).toString(36);
+    rules.unshift(new FileSecurityRule(id, normalized));
+    this.log.log('已添加文件安全规则：' + normalized);
+    return this.saveFileSecurityRules(rules);
+  }
+
+  setFileSecurityMode(id: string, action: FileSecurityAction, mode: PermissionMode): FileSecurityRule[] {
+    if (mode !== 'allow' && mode !== 'ask' && mode !== 'deny') {
+      return this.getFileSecurityRules();
+    }
+    const rules = this.getFileSecurityRules();
+    for (const rule of rules) {
+      if (rule.id !== id) {
+        continue;
+      }
+      if (action === 'read') {
+        rule.read = mode;
+      } else if (action === 'write') {
+        rule.write = mode;
+      } else {
+        rule.delete = mode;
+      }
+      break;
+    }
+    return this.saveFileSecurityRules(rules);
+  }
+
+  removeFileSecurityRule(id: string): FileSecurityRule[] {
+    return this.saveFileSecurityRules(this.getFileSecurityRules().filter((r: FileSecurityRule): boolean => r.id !== id));
+  }
+
+  moveFileSecurityRule(id: string, delta: number): FileSecurityRule[] {
+    const rules = this.getFileSecurityRules();
+    const from = rules.findIndex((r: FileSecurityRule): boolean => r.id === id);
+    if (from < 0) {
+      return rules;
+    }
+    const to = Math.max(0, Math.min(rules.length - 1, from + delta));
+    if (from !== to) {
+      const rule = rules.splice(from, 1)[0];
+      rules.splice(to, 0, rule);
+    }
+    return this.saveFileSecurityRules(rules);
   }
 
   /** 截屏权限（CUSTOM_SCREEN_CAPTURE）是否已授予（供设置页显示状态） */

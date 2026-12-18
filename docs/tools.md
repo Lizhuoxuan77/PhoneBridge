@@ -35,7 +35,7 @@
 
 | 工具 | 说明 |
 |---|---|
-| `phonebridge_push` / `phonebridge_mkdir` / `phonebridge_move` / `phonebridge_delete` | 写入工具：默认关闭，仅根 `writable=true` 可写；提交后手机弹窗/通知审批（60 s），允许才执行；删除/清空移入 `.phonebridge-trash/<ts>/`。拒绝/超时返回 `{ok:false,status:"denied"\|"expired",message}` |
+| `phonebridge_push` / `phonebridge_mkdir` / `phonebridge_move` / `phonebridge_delete` | 写入工具：仅根 `writable=true` 可写，根下所有子目录均可访问；上传、覆盖、新建、移动和删除默认直接执行，命中安全中心「询问」规则才需手机审批（60 s），「禁止」返回 `write_denied`；删除/清空移入 `.phonebridge-trash/<ts>/`。拒绝/超时返回 `{ok:false,status:"denied"\|"expired",message}` |
 | `phonebridge_audit` | 手机端审计日志（配对、写入、删除、收件箱清空、拒绝等；内存环形 500 条，倒序，支持 `action` 前缀/`limit`） |
 
 写工具若被手机拒绝/超时返回非错误结果 `{ok:false,status,message}`，不改变手机文件。

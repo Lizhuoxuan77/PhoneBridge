@@ -7,6 +7,7 @@ import dev.phonebridge.runtime.StatusStore
 import dev.phonebridge.service.PairingController
 import dev.phonebridge.service.WriteApprovalController
 import dev.phonebridge.storage.AppSettings
+import dev.phonebridge.storage.FileSecurityStore
 import dev.phonebridge.storage.PairedDevicesStore
 import dev.phonebridge.storage.ShareStore
 
@@ -14,6 +15,7 @@ import dev.phonebridge.storage.ShareStore
 class AppGraph(context: Context) {
     val appSettings: AppSettings = AppSettings.open(context)
     val shareStore: ShareStore = ShareStore(context.getSharedPreferences(AppSettings.PREFS, Context.MODE_PRIVATE))
+    val fileSecurity: FileSecurityStore = FileSecurityStore(context.getSharedPreferences(AppSettings.PREFS, Context.MODE_PRIVATE))
     val pairedDevices: PairedDevicesStore =
         PairedDevicesStore.open(context.getSharedPreferences(AppSettings.PREFS, Context.MODE_PRIVATE))
     val linkLog: LinkLog = LinkLog()

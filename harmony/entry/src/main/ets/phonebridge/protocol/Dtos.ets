@@ -16,7 +16,7 @@ export interface RootInfoJson {
   name: string;
   path: string;
   status: string;
-  /** 兼容旧客户端：写入权限不是「禁止」即为 true（「询问」仍需手机逐次确认） */
+  /** 兼容旧客户端：写入权限不是「禁止」即为 true；可写根默认免审批，安全规则为「询问」时才确认 */
   writable: boolean;
   /** 读取权限：allow / ask / deny */
   readMode: PermissionMode;

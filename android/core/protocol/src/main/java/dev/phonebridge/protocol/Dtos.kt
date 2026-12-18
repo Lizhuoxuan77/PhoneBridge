@@ -19,7 +19,10 @@ fun errorJson(code: String, message: String): JsonObject =
     jsonObjectOf("error" to jsonObjectOf("code" to code, "message" to message))
 
 fun rootInfoJson(alias: String, name: String, status: String = "ok", writable: Boolean = false): JsonObject =
-    jsonObjectOf("alias" to alias, "name" to name, "path" to "/$alias", "status" to status, "writable" to writable)
+    jsonObjectOf(
+        "alias" to alias, "name" to name, "path" to "/$alias", "status" to status,
+        "writable" to writable, "readMode" to "allow", "writeMode" to if (writable) "allow" else "deny",
+    )
 
 fun capabilitiesJson(
     indexEnabled: Boolean = true,

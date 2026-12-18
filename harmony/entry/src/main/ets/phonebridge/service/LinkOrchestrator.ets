@@ -11,6 +11,7 @@ import { HarmonyRootFs } from '../storage/HarmonyFs';
 import { ClientInfo, DEFAULT_PORT, DISCOVERY_PORT, RouterOptions } from '../protocol/ProtocolRouter';
 import { AuditLog } from '../protocol/AuditLog';
 import { ServedRoot } from '../protocol/Types';
+import { FileSecurityRule, parseFileSecurityRules } from '../protocol/FileSecurityRule';
 import { SharedRootEntry, parseSharedRoots } from '../storage/SharedRoots';
 import { listLocalIPv4, preferredLanIPv4 } from './Net';
 import { PairingManager } from './PairingManager';
@@ -180,6 +181,7 @@ export class LinkOrchestrator {
       const expiry = this.settings.tempShareUntilMs();
       const options: RouterOptions = {
         indexEnabled: this.settings.indexEnabled(),
+        securityRules: (): FileSecurityRule[] => parseFileSecurityRules(this.settings.fileSecurityRulesJson()),
         approval: this.writeApproval,
         audit: this.audit,
         clientResolver: (token: string): ClientInfo | null => {

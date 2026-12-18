@@ -16,7 +16,7 @@ npm run mock-phone -- --root ./mock-root --port 8787 --token devtoken
 
 - 根映射：`/camera` → `<root>/DCIM/Camera`，`/downloads` → `<root>/Download`，`/docs` → `<root>/Documents`；仓库自带演示数据在 `mock-root/`。
 - 配对行为：`--pair-mode approve|deny|manual`（`manual` 时手机端一直 pending，不会自动批准）。
-- M2/M3：`--writes on|off`（默认 off）、`--writable camera,downloads`（根级可写）、`--write-mode approve|deny|manual`、`--index on|off`、`--ttl-minutes N`（到时自动停止服务）。
+- M2/M3：`--writable`（全部普通根可写，默认免审批）、`--security-rules '<JSON数组>'`（路径规则，如 `[{"path":"/docs/private","read":"allow","write":"ask","delete":"deny"}]`）、`--write-mode approve|deny|manual`（模拟询问审批结果）、`--index on|off`、`--ttl-minutes N`（到时自动停止服务）。
 - 界面与操控：`--screen on|off`（默认 on；off 时 `capabilities.screen=false`，`/v1/screen` 返回 403 `screen_disabled`）；`--control on|off`（默认 on；off 时 `capabilities.control=false`，`/v1/control` 返回 403 `control_disabled`）；`--cast on|off`（默认 on；off 时 `capabilities.cast=false`，`/v1/cast/stream` 返回 403 `cast_disabled`）。
 
 ## 电脑端配置到 MCP 宿主
@@ -104,7 +104,7 @@ ls -l ~/.workbuddy/skills/phonebridge-control/SKILL.md   # 用户级目录里有
 ```bash
 cd android
 ./gradlew assembleDebug          # 需要 JDK 17+ 与 Android SDK（ANDROID_HOME 或 local.properties）
-./gradlew :core:protocol:test    # 协议内核 JVM 单测（ProtocolTest 17 项 + M2M3Test 7 项 + ControlCommandTest 3 项 + CastProtocolTest 2 项）
+./gradlew :core:protocol:test    # 协议内核 JVM 单测（ProtocolTest 17 + M2M3Test 7 + ControlCommandTest 3 + CastProtocolTest 2 + FileSecurityRuleTest 2，共 31 项）
 ./gradlew :feature:link:testDebugUnitTest   # HomeModel 单测（6 项）
 ```
 
@@ -116,10 +116,11 @@ cd android
    - **实时投屏（可选）**：App「设置 → 电脑访问权限 → 实时投屏」是持久功能允许开关，打开时不会弹权限或开始采集。Agent 调 `phonebridge_cast_start` 后才触发 MediaProjection 授权并等待用户同意，随后通过 `MediaProjection → MediaCodec H.264` 出流；关闭功能开关会停止当前投屏并令 `capabilities.cast=false`。
    - **界面快照与电脑操控（可选）**：App「设置 → 电脑访问权限 → 界面快照（无障碍）→ 去开启」跳到系统无障碍设置，启用「PhoneBridge 界面与操控」；返回后 `capabilities.screen=true` 即可用 `phonebridge_screen`。快照只读；若需电脑直接点击/滑动/输入，再单独打开「允许电脑操控」（默认关闭），通过 MCP 调用 `phonebridge_control`（内部走 `/v1/control`）。关闭任一项后 `capabilities.control=false`。
 2. 打开 PhoneBridge → 点「＋ 添加目录」：首次会让你授权一个存储位置（系统文件选择器，如内部存储或 SD 卡），之后在应用内的目录选择页里**勾选一个或多个目录**（点目录进入下一级，点右侧圆圈多选；「当前目录」也可直接勾选），右上角「完成」保存。可反复「＋ 添加目录」增减或换位置，已共享的目录在列表里可直接「移除」→ **启动服务**。也可以不添加任何目录直接启动，此时仅开放应用私有 `/inbox` 收件箱；运行中移除最后一个目录不会停止服务。
-3. 手机与电脑连同一个 Wi-Fi（或电脑连手机热点）时可直接用。App 底部四个标签：
+3. 手机与电脑连同一个 Wi-Fi（或电脑连手机热点）时可直接用。App 底部五个标签：
    - **概览**：服务状态、主按钮与两个汇总入口；
-   - **共享**：管理共享目录与按根切换可写；
+   - **共享**：管理共享目录与按根切换可写，可写目录默认免审批；
    - **电脑**：已配对电脑与解除配对；
+   - **安全**：按共享虚拟路径配置读取 / 写入 / 删除规则，首条命中，支持允许 / 询问 / 禁止；可通过「选择目录 / 文件」在已共享目录内逐级浏览并选择当前目录或具体文件；
    - **设置**：常用访问权限、文件搜索加速、临时共享 1 小时，以及开发者选项入口。
    系统分享面板可「分享到 PhoneBridge」→ 落 `/inbox` 根。连接地址、LAN/UDP/BLE/P2P 状态、设备信息、运行日志与审计集中在「设置 → 开发者选项」；可复制地址、当前日志或脱敏诊断信息。旧全局令牌收在「设置 → 开发者选项 → 手动连接与设备」，默认遮罩，仅用于旧版/mock/排障。
    - **不想连同一 Wi-Fi**：无需打开任何应用内开关。服务启动时自动准备 P2P（旧版保存的关闭状态不再生效）。电脑优先走同一局域网的 UDP/HTTP；UDP 发现不到时自动尝试 P2P：电脑有蓝牙 → 手机 BLE 广播 + GATT 提供连接信息（`link.via = ble-p2p`）；电脑没蓝牙 → 直接扫 P2P 加入（`link.via = p2p`）。系统 Wi-Fi/蓝牙与附近设备权限仍是平台必需条件，失败会在运行日志记录原因，不影响局域网连接。
@@ -136,7 +137,7 @@ cd android
 
 ```bash
 cd harmony
-node tests/run-tests.mjs                    # 39 项协议/模型/权限单测
+node tests/run-tests.mjs                    # 40 项协议/模型/权限/文件安全单测
 # 构建 HAP（DevEco 实际安装路径通常为 C:/Program Files/Huawei/DevEco Studio）
 node "C:/Program Files/Huawei/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
   --mode module -p product=default -p module=entry@default -p buildMode=debug --no-daemon
@@ -145,7 +146,7 @@ node "C:/Program Files/Huawei/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembl
 要点（细节、差异表与验证记录见 [`harmony/README.md`](../harmony/README.md)）：
 
 - **可访问范围**：共享标签 =「可访问的文件夹」——系统文件夹选择器（`DocumentSelectMode.FOLDER`，API 26 起 Phone 支持）添加文件夹并 `fileShare.persistPermission` 持久授权，电脑访问实时内容（不复制副本）。每个文件夹独立设置 **读取 / 写入** 权限：`允许 / 询问 / 禁止`（`allow / ask / deny`，协议 §6.14）。旧版「导入文件」留下的沙箱副本首次启动自动迁移为普通可访问文件夹 `/files`（读取允许、写入禁止），收件箱 `/inbox` 保留。
-- **权限语义**：读「询问」= 首次访问手机弹窗确认，允许后同一电脑 2 分钟内免重复询问；写「询问」= 每次写入弹窗确认（60 秒过期）；「禁止」直接 403（`read_denied` / `write_denied`）。电脑端 `phonebridge-mcp` 对读请求的 `202` 待审批做透明轮询与重试，上层工具无感。
+- **权限语义**：共享根下所有层级的子目录继承同一权限。读「询问」= 首次访问手机弹窗确认，允许后同一电脑 2 分钟内免重复询问；写「允许」默认全部免审批，写「询问」保留新建免审批、覆盖/移动/删除询问的兼容行为。「安全 → 文件安全」的路径规则优先于目录默认档位，命中后按读取/写入/删除各自决策；根级禁止不可被路径规则越过。电脑端 `phonebridge-mcp` 对读请求的 `202` 待审批做透明轮询与重试，上层工具无感。
 - **构建/安装**：API 24 SDK 编译通过，`compatibleSdkVersion 6.0.0(20)`（`TCPSocketServer.close` 需 API 20）；投屏包含 C++ Native 库 `libphonebridge_cast.so`，构建需 SDK Native/CMake 组件。命令行产物为 unsigned HAP，模拟器可直接安装，真机用 DevEco 自动签名或自备证书。安装：`hdc install -r`（若报 `sign info inconsistent` 先卸载旧包）。
 - **实时投屏**：Native `AVScreenCapture + Surface VideoEncoder` 连续输出 H.264，启动采集时由系统请求授权；不调用截图接口。电脑 Viewer 与 Android 相同，但 HarmonyOS 不提供画面内手势操控。当前仅完成编译与协议单测，真实视频流需在设备上验证。
 - **后台保活**：长时任务 `DATA_TRANSFER` + 常驻通知（`SERVICE_INFORMATION`，展开后有「断开连接」按钮，WantAgent 带 `pbAction=stop` 拉起 EntryAbility 处理）。

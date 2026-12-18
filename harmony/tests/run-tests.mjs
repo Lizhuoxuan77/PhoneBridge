@@ -33,6 +33,7 @@ const PURE_MODULES = [
   'phonebridge/protocol/TextCodec.ets',
   'phonebridge/protocol/StoreZip.ets',
   'phonebridge/protocol/FileIndex.ets',
+  'phonebridge/protocol/FileSecurityRule.ets',
   'phonebridge/protocol/ProtocolRouter.ets',
   'phonebridge/service/WriteApprovalManager.ets',
   'phonebridge/service/LinkStatus.ets',

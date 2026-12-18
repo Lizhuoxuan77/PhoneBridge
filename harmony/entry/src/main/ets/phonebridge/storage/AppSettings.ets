@@ -11,6 +11,7 @@ const KEY_SHARED_ROOTS: string = 'shared_roots_v1';
 const KEY_INDEX: string = 'index_enabled';
 const KEY_CAST: string = 'cast_enabled';
 const KEY_TEMP_UNTIL: string = 'temp_share_until';
+const KEY_FILE_SECURITY_RULES: string = 'file_security_rules_v1';
 
 function randomHex(bytes: number): string {
   const rnd = cryptoFramework.createRandom();
@@ -102,6 +103,16 @@ export class AppSettings {
 
   setTempShareUntilMs(untilMs: number): void {
     this.prefs.putSync(KEY_TEMP_UNTIL, untilMs);
+    this.flushQuietly();
+  }
+
+  /** 安全中心 → 文件安全的有序路径规则（JSON 数组） */
+  fileSecurityRulesJson(): string {
+    return this.prefs.getSync(KEY_FILE_SECURITY_RULES, '[]') as string;
+  }
+
+  setFileSecurityRulesJson(json: string): void {
+    this.prefs.putSync(KEY_FILE_SECURITY_RULES, json);
     this.flushQuietly();
   }
 

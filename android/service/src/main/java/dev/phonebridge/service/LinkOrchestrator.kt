@@ -87,8 +87,8 @@ class LinkOrchestrator(
         val expiryAt = settings.tempShareUntilMs.takeIf { it > System.currentTimeMillis() }
         AndroidCastProvider.initialize(context)
         val options = HttpOptions(
-            writesEnabled = settings.writesEnabled,
             indexEnabled = settings.indexEnabled,
+            securityRules = { host.fileSecurity.load() },
             approval = host.writeApprovals.server,
             audit = host.audit,
             clientResolver = { presented ->
@@ -130,7 +130,7 @@ class LinkOrchestrator(
         if (expiryAt != null) {
             log("临时共享模式：将在 ${java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date(expiryAt))} 自动停止")
         }
-        if (settings.writesEnabled) log("允许电脑写入已开启（每次写入/删除仍需在手机上确认）")
+        if (host.fileSecurity.load().isNotEmpty()) log("文件安全规则已生效：按路径首条匹配，可写目录默认免确认")
 
         // 2) BLE rendezvous (advert + GATT). Non-fatal.
         val bleNode = BleRendezvousNode(context, log)

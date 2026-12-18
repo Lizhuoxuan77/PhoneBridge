@@ -72,7 +72,7 @@ export class ServedRoot {
     this.writeMode = writeMode;
   }
 
-  /** 兼容旧字段：写入权限不是「禁止」即视为可写（「询问」仍需手机逐次确认） */
+  /** 兼容旧字段：写入权限不是「禁止」即视为可写；可写根默认免审批，安全规则为「询问」时才确认 */
   isWritable(): boolean {
     return this.writeMode !== 'deny';
   }

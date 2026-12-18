@@ -13,6 +13,8 @@ import { AuditEntry } from '../phonebridge/protocol/AuditLog';
 import { WriteApprovalInfo } from '../phonebridge/service/WriteApprovalManager';
 import { listLocalIPv4 } from '../phonebridge/service/Net';
 import { Pb } from '../phonebridge/ui/Theme';
+import { SecurityView } from '../phonebridge/ui/SecurityView';
+import { FileSecurityAction, FileSecurityRule, SecurityBrowserEntry } from '../phonebridge/protocol/FileSecurityRule';
 
 function platformLabel(raw: string): string {
   const v = raw.toLowerCase();
@@ -78,6 +80,7 @@ struct Index {
   @State tempShareActive: boolean = false;
   @State screenCaptureGranted: boolean = false;
   @State auditText: string = '';
+  @State securityRules: FileSecurityRule[] = [];
 
   private ctrl: LinkController = LinkController.get();
   private timer: number = -1;
@@ -242,6 +245,7 @@ struct Index {
     this.auditText = this.buildAuditText();
     this.indexEnabled = this.ctrl.getIndexEnabled();
     this.castEnabled = this.ctrl.getCastEnabled();
+    this.securityRules = this.ctrl.getFileSecurityRules();
     this.tempShareActive = this.ctrl.getTempShareUntilMs() > Date.now();
     this.refreshPairing();
     this.refreshWrite();
@@ -1082,7 +1086,7 @@ struct Index {
       }, (item: SharedRootEntry) => item.alias + '|' + item.readMode + '|' + item.writeMode + '|' + item.itemCount)
     }
 
-    Text('「询问」需手机确认；「禁止」拒绝访问。')
+    Text('目录权限是默认回退；可在「安全」页按路径细化读取、写入和删除规则。')
       .fontSize(12)
       .lineHeight(18)
       .fontColor(Pb.Faint)
@@ -1274,7 +1278,8 @@ struct Index {
         this.NavItem('概览', 0)
         this.NavItem('共享', 1)
         this.NavItem('电脑', 2)
-        this.NavItem('设置', 3)
+        this.NavItem('安全', 3)
+        this.NavItem('设置', 4)
       }
       .width('100%')
       .padding({ left: 14, right: 14, top: 8, bottom: 8 })
@@ -1317,6 +1322,26 @@ struct Index {
           this.ShareTab()
         } else if (this.activeTab === 2) {
           this.DevicesTab()
+        } else if (this.activeTab === 3) {
+          SecurityView({
+            rules: this.securityRules,
+            folders: this.folders,
+            onBrowse: (alias: string, path: string): SecurityBrowserEntry[] => {
+              return this.ctrl.browseSecurityPath(alias, path);
+            },
+            onAdd: (path: string) => {
+              this.securityRules = this.ctrl.addFileSecurityRule(path);
+            },
+            onSetMode: (id: string, action: FileSecurityAction, mode: PermissionMode) => {
+              this.securityRules = this.ctrl.setFileSecurityMode(id, action, mode);
+            },
+            onRemove: (id: string) => {
+              this.securityRules = this.ctrl.removeFileSecurityRule(id);
+            },
+            onMove: (id: string, delta: number) => {
+              this.securityRules = this.ctrl.moveFileSecurityRule(id, delta);
+            }
+          })
         } else {
           this.SettingsTab()
         }

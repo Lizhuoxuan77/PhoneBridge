@@ -52,6 +52,14 @@ import { buildHomeModel, ServicePhase } from '../entry/src/main/ets/phonebridge/
 import { buildDeveloperModel, buildDiagnostics, DeveloperTone } from '../entry/src/main/ets/phonebridge/model/DeveloperModel';
 import { dedupeFileName, sanitizeFileName, splitExtension } from '../entry/src/main/ets/phonebridge/storage/FileNaming';
 import { encodeCastFrame, parseCastConfig, CAST_FLAG_KEY_FRAME } from '../entry/src/main/ets/phonebridge/protocol/CastProtocol';
+import {
+  FileSecurityRule,
+  firstSecurityRule,
+  normalizeSecurityPath,
+  parseFileSecurityRules,
+  securityModeFor,
+  serializeFileSecurityRules
+} from '../entry/src/main/ets/phonebridge/protocol/FileSecurityRule';
 
 // ---------------------------------------------------------------------------
 // 内存目录树：实现 RootFs，行为与 HarmonyRootFs 一致
@@ -1115,12 +1123,11 @@ test('M2 index: search/recent use index, rebuild + invalidation', () => {
   const rebuilt = parseBody(send(router, 'POST', '/v1/index/rebuild', encodeUtf8('{}'),
     { 'content-type': 'application/json' }).body);
   assert.equal(rebuilt.ok, true);
-  // write via PUT+approval invalidates index
+  // 新建文件直接执行并令索引失效，不产生审批
   const put = send(router, 'PUT', '/v1/fs/content?path=/files/fresh.txt', encodeUtf8('fresh'));
-  assert.equal(put.status, 202);
-  const pending = parseBody(put.body);
-  assert.equal(pending.status, 'pending');
-  assert.equal(approval.approve(pending.approvalId), true);
+  assert.equal(put.status, 200);
+  assert.equal(parseBody(put.body).path, '/files/fresh.txt');
+  assert.equal(approval.pendingSnapshot().length, 0);
   r = parseBody(get(router, '/v1/fs/search?q=fresh').body);
   assert.equal(r.source, 'index');
   assert.equal(r.matches.length, 1);
@@ -1152,18 +1159,15 @@ test('M2 zip: store zip structure and validation', () => {
 
 test('M3 writes: approval queue, validation errors, trash, inbox clear, audit', () => {
   const { router, fs, approval, audit } = makeMemRouter(true);
-  // PUT -> 202 pending, approve -> file written
+  // 新建 PUT -> 200 直接写入，不产生审批
   let res = send(router, 'PUT', '/v1/fs/content?path=/files/new.txt', encodeUtf8('hello'));
-  assert.equal(res.status, 202);
-  let pending = parseBody(res.body);
-  assert.equal(pending.status, 'pending');
-  assert.equal(pending.action, 'write.put');
-  assert.equal(approval.pendingSnapshot().length, 1);
-  assert.equal(approval.approve(pending.approvalId), true);
-  let st = parseBody(get(router, '/v1/fs/approval?approvalId=' + pending.approvalId).body);
-  assert.equal(st.status, 'approved');
-  assert.equal(st.result.size, 5);
+  assert.equal(res.status, 200);
+  assert.equal(parseBody(res.body).size, 5);
+  assert.equal(parseBody(res.body).overwritten, false);
+  assert.equal(approval.pendingSnapshot().length, 0);
   assert.equal(decodeUtf8(fs.readRange(fs.resolve(['new.txt']) as FsNode, 0, 100)), 'hello');
+  let pending: any;
+  let st: any;
   // conflict without overwrite
   res = send(router, 'PUT', '/v1/fs/content?path=/files/new.txt', encodeUtf8('x'));
   assert.equal(res.status, 409);
@@ -1174,19 +1178,14 @@ test('M3 writes: approval queue, validation errors, trash, inbox clear, audit', 
   assert.equal(approval.approve(pending.approvalId), true);
   st = parseBody(get(router, '/v1/fs/approval?approvalId=' + pending.approvalId).body);
   assert.equal(st.result.overwritten, true);
-  // deny keeps phone unchanged
+  // 新建目录同样直接执行，支持共享根下的多级子目录
   res = send(router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/files/NewDir/Sub' })));
-  assert.equal(res.status, 202);
-  pending = parseBody(res.body);
-  assert.equal(approval.deny(pending.approvalId), true);
-  st = parseBody(get(router, '/v1/fs/approval?approvalId=' + pending.approvalId).body);
-  assert.equal(st.status, 'denied');
-  assert.equal(fs.resolve(['NewDir']), null);
-  // mkdir approve
-  res = send(router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/files/NewDir/Sub' })));
-  pending = parseBody(res.body);
-  assert.equal(approval.approve(pending.approvalId), true);
+  assert.equal(res.status, 200);
+  assert.equal(approval.pendingSnapshot().length, 0);
   assert.notEqual(fs.resolve(['NewDir', 'Sub']), null);
+  const nested = send(router, 'PUT', '/v1/fs/content?path=/files/NewDir/Sub/deep.txt', encodeUtf8('deep'));
+  assert.equal(nested.status, 200);
+  assert.equal(parseBody(get(router, '/v1/fs/read_text?path=/files/NewDir/Sub/deep.txt').body).text, 'deep');
   // move cross root + rename + overwrite
   res = send(router, 'POST', '/v1/fs/move', encodeUtf8(JSON.stringify({ from: '/files/new.txt', to: '/inbox/new.txt' })));
   assert.equal(res.status, 400);
@@ -1228,9 +1227,9 @@ test('M3 writes: approval queue, validation errors, trash, inbox clear, audit', 
   assert.deepEqual(inboxList.entries, []);
   // audit
   const auditBody = parseBody(get(router, '/v1/audit?limit=100').body);
-  assert.equal(auditBody.total >= 7, true);
+  assert.equal(auditBody.total >= 6, true);
   const actions = auditBody.entries.map((e: any) => e.action);
-  for (const need of ['write.put', 'write.mkdir', 'write.move', 'write.delete', 'inbox.clear', 'write.mkdir.denied']) {
+  for (const need of ['write.put', 'write.mkdir', 'write.move', 'write.delete', 'inbox.clear']) {
     assert.ok(actions.includes(need), 'missing audit action ' + need + ' in ' + actions.join(','));
   }
   assert.equal(audit.snapshot().length, auditBody.total);
@@ -1246,11 +1245,14 @@ test('M3 writes: deny → write_denied, ask without queue → write_disabled, in
   const put = send(router, 'PUT', '/v1/fs/content?path=/files/x.txt', encodeUtf8('x'));
   assert.equal(put.status, 403);
   assert.equal(parseBody(put.body).error.code, 'write_denied');
-  // 根的写入权限是「询问」但没有审批队列 → write_disabled
+  // 「询问」档新建不依赖审批队列；修改已有文件仍必须有审批通道
   const noQueue = makeMemRouter(false, 'ask');
   const putNoQueue = send(noQueue.router, 'PUT', '/v1/fs/content?path=/files/x.txt', encodeUtf8('x'));
-  assert.equal(putNoQueue.status, 403);
-  assert.equal(parseBody(putNoQueue.body).error.code, 'write_disabled');
+  assert.equal(putNoQueue.status, 200);
+  assert.equal(parseBody(putNoQueue.body).path, '/files/x.txt');
+  const modifyNoQueue = send(noQueue.router, 'PUT', '/v1/fs/content?path=/files/lines.txt&overwrite=1', encodeUtf8('x'));
+  assert.equal(modifyNoQueue.status, 403);
+  assert.equal(parseBody(modifyNoQueue.body).error.code, 'write_disabled');
   const withWrites = makeMemRouter(true);
   const mkInbox = send(withWrites.router, 'POST', '/v1/fs/mkdir', encodeUtf8(JSON.stringify({ path: '/inbox/dir' })));
   assert.equal(mkInbox.status, 403);
@@ -1337,7 +1339,7 @@ test('permissions: read deny/ask/allow gate, lease reuse, cross-client isolation
   assert.equal(retryOther.status, 202);
 });
 
-test('permissions: write allow executes immediately (200), ask → 202 approval, change takes effect', () => {
+test('permissions: write allow runs all; ask only approves overwrite/move/delete', () => {
   const allow = makeMemRouter(true, 'allow');
   const put = send(allow.router, 'PUT', '/v1/fs/content?path=%2Ffiles%2Fnew.txt', encodeUtf8('hello'));
   assert.equal(put.status, 200);
@@ -1354,10 +1356,20 @@ test('permissions: write allow executes immediately (200), ask → 202 approval,
   assert.equal(del.status, 200);
   assert.equal(parseBody(del.body).trashedTo.startsWith('/files/.phonebridge-trash/'), true);
 
-  // 询问：写入仍需审批
+  // 询问：新建直接执行；覆盖、移动/重命名、删除仍需逐次审批
   const ask = makeMemRouter(true, 'ask');
-  const putAsk = send(ask.router, 'PUT', '/v1/fs/content?path=%2Ffiles%2Fy.txt', encodeUtf8('y'));
-  assert.equal(putAsk.status, 202);
+  const putAsk = send(ask.router, 'PUT', '/v1/fs/content?path=%2Ffiles%2Fsub%2Fy.txt', encodeUtf8('y'));
+  assert.equal(putAsk.status, 200);
+  assert.equal(ask.approval.pendingSnapshot().length, 0);
+  const overwriteAsk = send(ask.router, 'PUT', '/v1/fs/content?path=%2Ffiles%2Fsub%2Fy.txt&overwrite=1', encodeUtf8('yy'));
+  assert.equal(overwriteAsk.status, 202);
+  assert.equal(ask.approval.approve(parseBody(overwriteAsk.body).approvalId), true);
+  const moveAsk = send(ask.router, 'POST', '/v1/fs/move', encodeUtf8(JSON.stringify({ from: '/files/sub/y.txt', to: '/files/sub/z.txt' })));
+  assert.equal(moveAsk.status, 202);
+  assert.equal(ask.approval.approve(parseBody(moveAsk.body).approvalId), true);
+  const deleteAsk = send(ask.router, 'POST', '/v1/fs/delete', encodeUtf8(JSON.stringify({ path: '/files/sub/z.txt' })));
+  assert.equal(deleteAsk.status, 202);
+  assert.equal(ask.approval.approve(parseBody(deleteAsk.body).approvalId), true);
   const info = parseBody(get(ask.router, '/v1/info').body);
   assert.equal(info.roots[0].writable, true);
   assert.equal(info.roots[0].readMode, 'allow');
@@ -1488,4 +1500,29 @@ test('M3 WriteApprovalManager: expiry + service stop denies pending', () => {
   assert.equal(pSt.status, 'denied');
   // unknown id 404
   expectProtocolError(() => mgr.handleStatus('nope', 0), 404, 'not_found');
+});
+
+test('file security rules: ordered path matching, persistence and router enforcement', () => {
+  const rules = [
+    new FileSecurityRule('private', '/files/private', 'deny', 'ask', 'deny'),
+    new FileSecurityRule('root', '/files', 'allow', 'allow', 'allow')
+  ];
+  assert.equal(normalizeSecurityPath('files/private/'), '/files/private');
+  assert.equal(firstSecurityRule(rules, '/files/private/a.txt')?.id, 'private');
+  assert.equal(firstSecurityRule(rules, '/files/public/a.txt')?.id, 'root');
+  assert.equal(securityModeFor(rules, '/files/private/a.txt', 'write', 'allow'), 'ask');
+  assert.equal(securityModeFor(rules, '/other/a.txt', 'write', 'allow'), 'allow');
+  assert.equal(parseFileSecurityRules(serializeFileSecurityRules(rules)).length, 2);
+
+  const env = makeMemRouter(true, 'allow');
+  (env.router as any).options.securityRules = () => [
+    new FileSecurityRule('ask-new', '/files/security-new.txt', 'allow', 'ask', 'allow'),
+    new FileSecurityRule('deny-lines', '/files/lines.txt', 'deny', 'allow', 'allow')
+  ];
+  const denied = get(env.router, '/v1/fs/read_text?path=/files/lines.txt');
+  assert.equal(denied.status, 403);
+  assert.equal(parseBody(denied.body).error.code, 'read_denied');
+  const ask = send(env.router, 'PUT', '/v1/fs/content?path=/files/security-new.txt', encodeUtf8('x'));
+  assert.equal(ask.status, 202);
+  assert.equal(env.approval.pendingSnapshot().length, 1);
 });

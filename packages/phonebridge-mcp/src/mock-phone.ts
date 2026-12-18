@@ -10,7 +10,7 @@
  * and pairing.
  *
  *   node dist/mock-phone.js --root ./fixture --port 8787 --token devtoken \
- *     [--writes on] [--writable] [--write-mode approve|deny|manual] \
+ *     [--writable] [--security-rules '<JSON数组>'] [--write-mode approve|deny|manual] \
  *     [--index on|off] [--ttl-minutes 60] [--pair-mode approve|deny|manual]
  */
 import {
@@ -102,6 +102,15 @@ interface RootDef {
 type PairMode = "approve" | "deny" | "manual";
 type WriteMode = "approve" | "deny" | "manual";
 type ReadMode = "allow" | "ask" | "deny";
+type SecurityAction = "read" | "write" | "delete";
+
+interface FileSecurityRule {
+  id: string;
+  path: string;
+  read: ReadMode;
+  write: ReadMode;
+  delete: ReadMode;
+}
 
 interface CliOptions {
   root: string;
@@ -113,10 +122,10 @@ interface CliOptions {
   discoveryPort: number;
   noDiscovery: boolean;
   pairMode: PairMode;
-  writesEnabled: boolean;
   writable: boolean;
   writeMode: WriteMode;
   readMode: ReadMode;
+  securityRules: FileSecurityRule[];
   indexEnabled: boolean;
   ttlMinutes: number;
   screenEnabled: boolean;
@@ -208,9 +217,9 @@ interface MockContext {
   index: IndexState;
   writes: WriteState;
   audit: AuditEntry[];
-  writesEnabled: boolean;
   readMode: ReadMode;
-  /** 读取权限「询问」获批后的放行租约：clientId → 到期毫秒 */
+  securityRules: FileSecurityRule[];
+  /** 读取权限「询问」获批后的放行租约：clientId|scope → 到期毫秒 */
   readLease: Map<string, number>;
   expiresAtMs: number | null;
   screenEnabled: boolean;
@@ -785,7 +794,7 @@ function handleInfo(ctx: MockContext, params: URLSearchParams): unknown {
         status: "ok",
         writable: r.writable,
         readMode: ctx.readMode,
-        writeMode: r.writable ? "ask" : "deny",
+        writeMode: r.writable ? "allow" : "deny",
       };
       if (details) Object.assign(base, countRoot(r));
       return base;
@@ -806,7 +815,7 @@ function handleInfo(ctx: MockContext, params: URLSearchParams): unknown {
   return info;
 }
 
-function handleList(ctx: MockContext, params: URLSearchParams): unknown {
+function handleList(ctx: MockContext, params: URLSearchParams, client: { clientId: string; clientName: string }): unknown {
   const segs = parseVirtualPath(params.get("path"));
   const offset = parseIntParam(params.get("offset"), "offset", 0, 0, Number.MAX_SAFE_INTEGER);
   const limit = parseIntParam(params.get("limit"), "limit", DEFAULT_LIST_LIMIT, 1, MAX_LIST_LIMIT);
@@ -844,6 +853,7 @@ function handleList(ctx: MockContext, params: URLSearchParams): unknown {
     entries = all;
   }
 
+  entries = entries.filter((e) => securityReadVisible(ctx, e.path, client));
   const page = entries.slice(offset, offset + limit);
   const nextOffset = offset + page.length < entries.length ? offset + page.length : null;
   return { path: vpath, entries: page, nextOffset };
@@ -874,7 +884,7 @@ function rootPrefix(ctx: MockContext, params: URLSearchParams, what: string): st
   return resolved.vpath;
 }
 
-function handleSearch(ctx: MockContext, params: URLSearchParams): unknown {
+function handleSearch(ctx: MockContext, params: URLSearchParams, client: { clientId: string; clientName: string }): unknown {
   const query = (params.get("q") ?? "").toLowerCase();
   if (query.length === 0) throw new ApiError(400, "bad_request", "missing query parameter: q");
   const filter = parseEntryFilter(params, "any");
@@ -890,6 +900,7 @@ function handleSearch(ctx: MockContext, params: URLSearchParams): unknown {
       (e) =>
         (prefix === "" || e.path === prefix || e.path.startsWith(prefix + "/")) &&
         e.path !== prefix &&
+        securityReadVisible(ctx, e.path, client) &&
         e.name.toLowerCase().includes(query) &&
         entryMatches(e, filter),
     );
@@ -914,7 +925,7 @@ function handleSearch(ctx: MockContext, params: URLSearchParams): unknown {
   }
   let starts: Start[];
   if (rootSegs.length === 0) {
-    starts = ctx.roots.map((r) => ({ real: r.dir, vpath: `/${r.alias}` }));
+    starts = ctx.roots.filter((r) => securityReadVisible(ctx, `/${r.alias}`, client)).map((r) => ({ real: r.dir, vpath: `/${r.alias}` }));
   } else {
     const resolved = resolveExisting(ctx, rootSegs);
     if (!resolved.st.isDirectory()) {
@@ -964,6 +975,7 @@ function handleSearch(ctx: MockContext, params: URLSearchParams): unknown {
         continue;
       }
       const childV = `${cur.vpath}/${d.name}`;
+      if (!securityReadVisible(ctx, childV, client)) continue;
       const entry = makeEntry(childV, d.name, st, childReal);
       if (d.name.toLowerCase().includes(query) && entryMatches(entry, filter)) {
         candidates.push(entry);
@@ -979,7 +991,7 @@ function handleSearch(ctx: MockContext, params: URLSearchParams): unknown {
   return { matches, truncated, visited, total, source: "walk" };
 }
 
-function handleRecent(ctx: MockContext, params: URLSearchParams): unknown {
+function handleRecent(ctx: MockContext, params: URLSearchParams, client: { clientId: string; clientName: string }): unknown {
   const filter = parseEntryFilter(params, "file");
   const limit = parseIntParam(params.get("limit"), "limit", DEFAULT_RECENT_LIMIT, 1, MAX_RECENT_LIMIT);
   const prefix = rootPrefix(ctx, params, "recent");
@@ -989,6 +1001,7 @@ function handleRecent(ctx: MockContext, params: URLSearchParams): unknown {
       (e) =>
         (prefix === "" || e.path === prefix || e.path.startsWith(prefix + "/")) &&
         e.path !== prefix &&
+        securityReadVisible(ctx, e.path, client) &&
         entryMatches(e, filter),
     );
     matched.sort((a, b) => b.mtimeMs - a.mtimeMs || a.path.localeCompare(b.path));
@@ -1011,7 +1024,7 @@ function handleRecent(ctx: MockContext, params: URLSearchParams): unknown {
   }
   let starts: Start[];
   if (rootSegs.length === 0) {
-    starts = ctx.roots.map((r) => ({ real: r.dir, vpath: `/${r.alias}` }));
+    starts = ctx.roots.filter((r) => securityReadVisible(ctx, `/${r.alias}`, client)).map((r) => ({ real: r.dir, vpath: `/${r.alias}` }));
   } else {
     const resolved = resolveExisting(ctx, rootSegs);
     if (!resolved.st.isDirectory()) {
@@ -1058,6 +1071,7 @@ function handleRecent(ctx: MockContext, params: URLSearchParams): unknown {
         continue;
       }
       const childV = `${cur.vpath}/${d.name}`;
+      if (!securityReadVisible(ctx, childV, client)) continue;
       const entry = makeEntry(childV, d.name, st, childReal);
       if (entryMatches(entry, filter)) candidates.push(entry);
       if (st.isDirectory()) stack.push({ real: childReal, vpath: childV });
@@ -1359,10 +1373,22 @@ function clientOf(ctx: MockContext, legacyToken: string, authHeader: string | un
   return { clientId: "unknown", clientName: "未知设备" };
 }
 
+function securityModeFor(ctx: MockContext, vpath: string, action: SecurityAction, fallback: ReadMode): ReadMode {
+  const rule = ctx.securityRules.find((r) => r.path === "/" || vpath === r.path || vpath.startsWith(r.path + "/"));
+  return rule?.[action] ?? fallback;
+}
+
+function requireSecurityMode(mode: ReadMode, vpath: string): ReadMode {
+  if (mode === "deny") throw new ApiError(403, "write_denied", `operation is denied by a file security rule: ${vpath}`);
+  return mode;
+}
+
+function strictestSecurityMode(a: ReadMode, b: ReadMode): ReadMode {
+  if (a === "deny" || b === "deny") return "deny";
+  return a === "ask" || b === "ask" ? "ask" : "allow";
+}
+
 function requireWritableRoot(ctx: MockContext, segs: string[]): RootDef {
-  if (!ctx.writesEnabled) {
-    throw new ApiError(403, "write_disabled", "writes are disabled on the phone; enable 「允许电脑写入」 in the app");
-  }
   if (segs.length === 0) throw new ApiError(400, "bad_request", "a virtual path is required");
   if (segs.some((s) => s === TRASH_DIR)) {
     throw new ApiError(400, "invalid_path", `reserved path segment: ${TRASH_DIR}`);
@@ -1517,10 +1543,12 @@ function applyApproval(ctx: MockContext, rec: ApprovalRecord, approve: boolean):
   return true;
 }
 
+type ApprovalOperation = Omit<ApprovalRecord, "approvalId" | "createdAtMs" | "expiresAtMs" | "decision" | "clientId" | "clientName">;
+
 function submitApproval(
   ctx: MockContext,
   client: { clientId: string; clientName: string },
-  op: Omit<ApprovalRecord, "approvalId" | "createdAtMs" | "expiresAtMs" | "decision" | "clientId" | "clientName">,
+  op: ApprovalOperation,
 ): Record<string, unknown> {
   pruneApprovals(ctx);
   const now = Date.now();
@@ -1557,6 +1585,42 @@ function submitApproval(
   if (rec.targetPath !== undefined) reply.targetPath = rec.targetPath;
   if (rec.bytes !== undefined) reply.bytes = rec.bytes;
   return reply;
+}
+
+/** New files/directories run immediately; modifications and deletions still require approval. */
+function submitWrite(
+  ctx: MockContext,
+  client: { clientId: string; clientName: string },
+  op: ApprovalOperation,
+  needsApproval: boolean,
+): Record<string, unknown> {
+  if (needsApproval) return submitApproval(ctx, client, op);
+  try {
+    const result = op.run();
+    markIndexDirty(ctx);
+    auditLog(ctx, {
+      action: op.action,
+      clientId: client.clientId,
+      clientName: client.clientName,
+      path: op.path,
+      targetPath: op.targetPath,
+      ok: true,
+    });
+    return result;
+  } catch (err) {
+    const code = err instanceof ApiError ? err.code : "internal";
+    const message = err instanceof Error ? err.message : String(err);
+    auditLog(ctx, {
+      action: op.action,
+      clientId: client.clientId,
+      clientName: client.clientName,
+      path: op.path,
+      targetPath: op.targetPath,
+      ok: false,
+      detail: `${code}: ${message}`,
+    });
+    throw err;
+  }
 }
 
 async function handleApprovalStatus(ctx: MockContext, params: URLSearchParams): Promise<unknown> {
@@ -1609,7 +1673,8 @@ async function handlePutContent(
   const vpath = target.vpath;
   const name = target.name;
   const sha256 = createHash("sha256").update(body).digest("hex");
-  return submitApproval(ctx, client, {
+  const mode = requireSecurityMode(securityModeFor(ctx, vpath, "write", "allow"), vpath);
+  return submitWrite(ctx, client, {
     action: "write.put",
     path: vpath,
     bytes: body.length,
@@ -1634,7 +1699,7 @@ async function handlePutContent(
       }
       return { ...statEntry(vpath, name, finalReal), sha256, overwritten: existing };
     },
-  });
+  }, mode === "ask");
 }
 
 function handleMkdir(ctx: MockContext, body: Record<string, unknown>, client: { clientId: string; clientName: string }): Record<string, unknown> {
@@ -1654,14 +1719,15 @@ function handleMkdir(ctx: MockContext, body: Record<string, unknown>, client: { 
   } else if (rel.some((s) => s === TRASH_DIR)) {
     throw new ApiError(400, "invalid_path", `reserved path segment: ${TRASH_DIR}`);
   }
-  return submitApproval(ctx, client, {
+  const mode = requireSecurityMode(securityModeFor(ctx, vpath, "write", "allow"), vpath);
+  return submitWrite(ctx, client, {
     action: "write.mkdir",
     path: vpath,
     run: () => {
       fs.mkdirSync(targetReal, { recursive: parents });
       return statEntry(vpath, rel[rel.length - 1], targetReal);
     },
-  });
+  }, mode === "ask");
 }
 
 function handleMove(ctx: MockContext, body: Record<string, unknown>, client: { clientId: string; clientName: string }): Record<string, unknown> {
@@ -1687,7 +1753,11 @@ function handleMove(ctx: MockContext, body: Record<string, unknown>, client: { c
   if (destExists && path.resolve(target.targetReal) === path.resolve(src.real)) {
     throw new ApiError(400, "bad_request", "source and destination are the same");
   }
-  return submitApproval(ctx, client, {
+  const mode = requireSecurityMode(strictestSecurityMode(
+    securityModeFor(ctx, src.vpath, "write", "allow"),
+    securityModeFor(ctx, target.vpath, "write", "allow"),
+  ), src.vpath);
+  return submitWrite(ctx, client, {
     action: "write.move",
     path: src.vpath,
     targetPath: target.vpath,
@@ -1696,7 +1766,7 @@ function handleMove(ctx: MockContext, body: Record<string, unknown>, client: { c
       fs.renameSync(src.real, target.targetReal);
       return statEntry(target.vpath, target.name, target.targetReal);
     },
-  });
+  }, mode === "ask");
 }
 
 function handleDelete(ctx: MockContext, body: Record<string, unknown>, client: { clientId: string; clientName: string }): Record<string, unknown> {
@@ -1712,7 +1782,8 @@ function handleDelete(ctx: MockContext, body: Record<string, unknown>, client: {
     }
   }
   const rel = segs.slice(1);
-  return submitApproval(ctx, client, {
+  const mode = requireSecurityMode(securityModeFor(ctx, src.vpath, "delete", "allow"), src.vpath);
+  return submitWrite(ctx, client, {
     action: "write.delete",
     path: src.vpath,
     run: () => {
@@ -1720,14 +1791,15 @@ function handleDelete(ctx: MockContext, body: Record<string, unknown>, client: {
       const trashedTo = moveToTrash(root, rel, ts);
       return { path: src.vpath, trashedTo };
     },
-  });
+  }, mode === "ask");
 }
 
 function handleInboxClear(ctx: MockContext, client: { clientId: string; clientName: string }): Record<string, unknown> {
   const root = ctx.roots.find((r) => r.alias === "inbox");
   if (!root) throw new ApiError(404, "not_found", "inbox is not available on this phone");
   const names = fs.readdirSync(root.dir).filter((n) => n !== TRASH_DIR);
-  return submitApproval(ctx, client, {
+  const mode = requireSecurityMode(securityModeFor(ctx, "/inbox", "delete", "ask"), "/inbox");
+  return submitWrite(ctx, client, {
     action: "inbox.clear",
     path: "/inbox",
     run: () => {
@@ -1740,7 +1812,7 @@ function handleInboxClear(ctx: MockContext, client: { clientId: string; clientNa
       }
       return { removed, trashedTo: removed > 0 ? `/inbox/${TRASH_DIR}/${ts}` : null };
     },
-  });
+  }, mode === "ask");
 }
 
 function handleZip(ctx: MockContext, body: Record<string, unknown>): Buffer {
@@ -1779,6 +1851,10 @@ function handleZip(ctx: MockContext, body: Record<string, unknown>): Buffer {
 // HTTP plumbing
 // ---------------------------------------------------------------------------
 
+function sendWriteJson(res: ServerResponse, payload: Record<string, unknown>): void {
+  sendJson(res, payload.status === "pending" ? 202 : 200, payload);
+}
+
 function sendJson(res: ServerResponse, status: number, payload: unknown, extraHeaders: Record<string, string> = {}): void {
   const body = Buffer.from(JSON.stringify(payload), "utf8");
   res.writeHead(status, {
@@ -1807,6 +1883,14 @@ function isAuthorized(ctx: MockContext, legacyToken: string, header: string | un
   return ctx.pair.devices.has(shaHex(presented));
 }
 
+function securityReadVisible(ctx: MockContext, vpath: string, client: { clientId: string }): boolean {
+  const rule = ctx.securityRules.find((r) => r.path === "/" || vpath === r.path || vpath.startsWith(r.path + "/"));
+  if (!rule) return true;
+  if (rule.read === "allow") return true;
+  if (rule.read === "deny") return false;
+  return (ctx.readLease.get(`${client.clientId}|rule:${rule.id}`) ?? 0) > Date.now();
+}
+
 /** 读取权限网关（与 HarmonyOS 端 ProtocolRouter 行为一致）：deny → 403；ask 且无租约 → 202 待审批 */
 function gateMockRead(
   ctx: MockContext,
@@ -1814,17 +1898,22 @@ function gateMockRead(
   action: string,
   vpath: string,
 ): Record<string, unknown> | null {
-  if (ctx.readMode === "allow") return null;
   if (ctx.readMode === "deny") throw new ApiError(403, "read_denied", "reading is blocked in the app");
+  const rule = ctx.securityRules.find((r) => r.path === "/" || vpath === r.path || vpath.startsWith(r.path + "/"));
+  const mode = rule?.read ?? ctx.readMode;
+  if (mode === "allow") return null;
+  if (mode === "deny") throw new ApiError(403, "read_denied", `reading is denied by a file security rule: ${vpath}`);
+  const scope = rule ? `rule:${rule.id}` : "root";
+  const grantKey = `${client.clientId}|${scope}`;
   const now = Date.now();
-  const until = ctx.readLease.get(client.clientId) ?? 0;
+  const until = ctx.readLease.get(grantKey) ?? 0;
   if (until > now) return null;
   return submitApproval(ctx, client, {
     action,
     path: vpath,
     run: () => {
       const expiresAtMs = Date.now() + 120000;
-      ctx.readLease.set(client.clientId, expiresAtMs);
+      ctx.readLease.set(grantKey, expiresAtMs);
       return { root: vpath.split("/")[1] ?? "", expiresAtMs };
     },
   });
@@ -2202,35 +2291,41 @@ function createMockServer(ctx: MockContext, token: string): http.Server {
 
         // --- write/action routes (M2/M3) ---------------------------------
         if (pathname === "/v1/fs/content" && req.method === "PUT") {
-          sendJson(res, 202, await handlePutContent(ctx, req, params, token));
+          sendWriteJson(res, await handlePutContent(ctx, req, params, token));
           return;
         }
         if (pathname === "/v1/fs/mkdir" && req.method === "POST") {
           const body = await readJsonBody(req, PAIR_BODY_LIMIT);
-          sendJson(res, 202, handleMkdir(ctx, body, clientOf(ctx, token, req.headers.authorization)));
+          sendWriteJson(res, handleMkdir(ctx, body, clientOf(ctx, token, req.headers.authorization)));
           return;
         }
         if (pathname === "/v1/fs/move" && req.method === "POST") {
           const body = await readJsonBody(req, PAIR_BODY_LIMIT);
-          sendJson(res, 202, handleMove(ctx, body, clientOf(ctx, token, req.headers.authorization)));
+          sendWriteJson(res, handleMove(ctx, body, clientOf(ctx, token, req.headers.authorization)));
           return;
         }
         if (pathname === "/v1/fs/delete" && req.method === "POST") {
           const body = await readJsonBody(req, PAIR_BODY_LIMIT);
-          sendJson(res, 202, handleDelete(ctx, body, clientOf(ctx, token, req.headers.authorization)));
+          sendWriteJson(res, handleDelete(ctx, body, clientOf(ctx, token, req.headers.authorization)));
           return;
         }
         if (pathname === "/v1/inbox/clear" && req.method === "POST") {
           await readRawBody(req, PAIR_BODY_LIMIT);
-          sendJson(res, 202, handleInboxClear(ctx, clientOf(ctx, token, req.headers.authorization)));
+          sendWriteJson(res, handleInboxClear(ctx, clientOf(ctx, token, req.headers.authorization)));
           return;
         }
         if (pathname === "/v1/fs/zip" && req.method === "POST") {
           const body = await readJsonBody(req, PAIR_BODY_LIMIT);
-          const gateZip = gateMockRead(ctx, clientOf(ctx, token, req.headers.authorization), "read.zip", "/");
-          if (gateZip !== null) {
-            sendJson(res, 202, gateZip);
-            return;
+          const zipClient = clientOf(ctx, token, req.headers.authorization);
+          if (Array.isArray(body.paths)) {
+            for (const raw of body.paths) {
+              if (typeof raw !== "string") continue;
+              const gateZip = gateMockRead(ctx, zipClient, "read.zip", raw);
+              if (gateZip !== null) {
+                sendJson(res, 202, gateZip);
+                return;
+              }
+            }
           }
           const zip = handleZip(ctx, body);
           res.writeHead(200, {
@@ -2280,16 +2375,16 @@ function createMockServer(ctx: MockContext, token: string): http.Server {
             sendJson(res, 200, handleInfo(ctx, params));
             return;
           case "/v1/fs/list":
-            sendJson(res, 200, handleList(ctx, params));
+            sendJson(res, 200, handleList(ctx, params, clientOf(ctx, token, req.headers.authorization)));
             return;
           case "/v1/fs/stat":
             sendJson(res, 200, handleStat(ctx, params));
             return;
           case "/v1/fs/search":
-            sendJson(res, 200, handleSearch(ctx, params));
+            sendJson(res, 200, handleSearch(ctx, params, clientOf(ctx, token, req.headers.authorization)));
             return;
           case "/v1/fs/recent":
-            sendJson(res, 200, handleRecent(ctx, params));
+            sendJson(res, 200, handleRecent(ctx, params, clientOf(ctx, token, req.headers.authorization)));
             return;
           case "/v1/fs/thumbnail":
             handleThumbnail(ctx, params, res);
@@ -2509,13 +2604,31 @@ function parseArgs(argv: string[]): CliOptions {
   const writeMode: WriteMode = writeModeRaw === "deny" || writeModeRaw === "manual" ? writeModeRaw : "approve";
   const readModeRaw = (raw["read-mode"] ?? "allow").toLowerCase();
   const readMode: ReadMode = readModeRaw === "ask" || readModeRaw === "deny" ? readModeRaw : "allow";
-  const writesEnabled = raw.writes === "on" || raw.writes === "1" || raw.writes === "true";
   const indexEnabled = !(raw.index === "off" || raw.index === "0" || raw.index === "false");
   const screenEnabled = !(raw.screen === "off" || raw.screen === "0" || raw.screen === "false");
   const controlEnabled = !(raw.control === "off" || raw.control === "0" || raw.control === "false");
   const castEnabled = !(raw.cast === "off" || raw.cast === "0" || raw.cast === "false");
   const ttlRaw = raw["ttl-minutes"] && raw["ttl-minutes"] !== "" ? Number(raw["ttl-minutes"]) : 0;
   if (!Number.isFinite(ttlRaw) || ttlRaw < 0) throw new Error(`invalid --ttl-minutes: ${raw["ttl-minutes"]}`);
+  const securityRules: FileSecurityRule[] = [];
+  if (raw["security-rules"]) {
+    const parsed = JSON.parse(raw["security-rules"]) as unknown;
+    if (!Array.isArray(parsed)) throw new Error("--security-rules must be a JSON array");
+    for (const [index, value] of parsed.entries()) {
+      const r = value as Partial<FileSecurityRule>;
+      const modes = [r.read, r.write, r.delete];
+      if (typeof r.path !== "string" || !r.path.startsWith("/") || modes.some((m) => !["allow", "ask", "deny"].includes(m ?? ""))) {
+        throw new Error(`invalid security rule at index ${index}`);
+      }
+      securityRules.push({
+        id: typeof r.id === "string" && r.id ? r.id : `cli-${index + 1}`,
+        path: r.path,
+        read: r.read as ReadMode,
+        write: r.write as ReadMode,
+        delete: r.delete as ReadMode,
+      });
+    }
+  }
   return {
     root: realRoot,
     port: portRaw,
@@ -2526,10 +2639,10 @@ function parseArgs(argv: string[]): CliOptions {
     discoveryPort: discRaw,
     noDiscovery: raw["no-discovery"] !== undefined,
     pairMode,
-    writesEnabled,
     writable: raw.writable !== undefined,
     writeMode,
     readMode,
+    securityRules,
     indexEnabled,
     ttlMinutes: ttlRaw,
     screenEnabled,
@@ -2605,8 +2718,8 @@ function main(): void {
     },
     writes: { mode: opts.writeMode, records: new Map() },
     audit: [],
-    writesEnabled: opts.writesEnabled,
     readMode: opts.readMode,
+    securityRules: opts.securityRules,
     readLease: new Map<string, number>(),
     expiresAtMs: opts.ttlMinutes > 0 ? Date.now() + opts.ttlMinutes * 60_000 : null,
     screenEnabled: opts.screenEnabled,
@@ -2650,7 +2763,7 @@ function main(): void {
     console.log(`MOCK_PHONE_TOKEN=${opts.token}`);
     console.log(`[mock-phone] token: ${opts.token}`);
     console.log(`[mock-phone] pairing mode: ${opts.pairMode}`);
-    console.log(`[mock-phone] writes: ${opts.writesEnabled ? "on" : "off"} (mode ${opts.writeMode}, writable roots ${opts.writable ? "yes" : "no"})`);
+    console.log(`[mock-phone] writable roots: ${opts.writable ? "yes (no approval by default)" : "no"}; security rules: ${opts.securityRules.length}`);
     console.log(`[mock-phone] index: ${opts.indexEnabled ? "on" : "off"}`);
     console.log(`[mock-phone] read perm: ${opts.readMode}`);
     console.log(`[mock-phone] screen: ${opts.screenEnabled ? "on" : "off"}`);

@@ -29,7 +29,7 @@ npm run smoke                 # 端到端验收（自起 mock 手机 + MCP stdio
 node test/e2e-device.mjs      # 对真实/模拟器设备做端到端（需手动配置地址）
 ```
 
-mock 常用参数：`--pair-mode approve|deny|manual`、`--writes on|off`、`--writable camera,downloads`、`--write-mode approve|deny|manual`、`--index on|off`、`--ttl-minutes N`、`--screen on|off`、`--control on|off`、`--cast on|off`。
+mock 常用参数：`--pair-mode approve|deny|manual`、`--writable`、`--security-rules '<JSON数组>'`、`--write-mode approve|deny|manual`、`--index on|off`、`--ttl-minutes N`、`--screen on|off`、`--control on|off`、`--cast on|off`。
 
 ### Android（`android/`）
 
@@ -46,7 +46,7 @@ cd android
 
 ```bash
 cd harmony
-node tests/run-tests.mjs                   # Node 协议/模型/权限单测（39 项）
+node tests/run-tests.mjs                   # Node 协议/模型/权限/文件安全单测（40 项）
 # 构建 HAP（DevEco 实际安装路径通常为 C:/Program Files/Huawei/DevEco Studio）
 node "C:/Program Files/Huawei/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
   --mode module -p product=default -p module=entry@default -p buildMode=debug --no-daemon
@@ -59,7 +59,7 @@ node "C:/Program Files/Huawei/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembl
 - **Android 依赖方向**：只允许 `:app` → `:feature:link` → `:service` → `:transport` → `:core:runtime` / `:core:storage` → `:core:protocol`；`:core:protocol` 为纯 Kotlin/JVM，禁止引用 Android API；禁止跨层反向引用（详见 `docs/architecture.md`）。
 - **PC 端分层**：`src/index.ts`（stdio 入口）→ `src/server.ts`（工具注册）→ `src/link/link.ts`（链路：发现/配对/HTTP）→ `src/workspace.ts`（落盘/边界）；新逻辑优先放进独立模块，`server.ts` 只做参数校验与转发。
 - **Harmony 端**：`ets/phonebridge/protocol/` 放纯逻辑（不依赖系统 API，Node 侧可测），`lan/ nearby/ service/ storage/ model/ ui/` 分层；可直接在 Node 单测里验证的逻辑都放 `protocol/`。
-- **协议与安全**：写操作默认关闭，仅根 `writable=true` 可写，且需手机审批；删除进 `.phonebridge-trash/<ts>/`；不暴露 App 选中目录之外的路径；不记录/返回令牌。响应/错误码变更同步 `docs/protocol.md`。
+- **协议与安全**：仅根 `writable=true` 可写，共享根全部子目录继承权限，默认免审批；「安全中心 → 文件安全」按虚拟路径首条匹配读取/写入/删除规则，命中 `ask` 才审批，根级 `deny` 不可被路径规则越过；删除进 `.phonebridge-trash/<ts>/`；不暴露 App 选中目录之外的路径；不记录/返回令牌。响应/错误码变更同步 `docs/protocol.md`。
 - **测试**：行为改动必须跑对应端测试（PC `npm run smoke`；Android `:core:protocol:test` + `assembleDebug`；Harmony `node tests/run-tests.mjs` + `assembleHap`）。mock-phone 是协议参考实现，新路由先在 mock 实现并补进 smoke。
 - **文档**：改动影响使用方式或能力清单时同步更新 `README.md`（只留总览，细节进 `docs/setup.md` / `docs/tools.md` / `docs/limitations.md`）；重要决策/实现记录追加到 `.workbuddy/memory/YYYY-MM-DD.md`。
 

@@ -120,7 +120,7 @@ class ProtocolTest {
         val s = json.toString()
         assertTrue(s.contains(""""protoVersion":"0.3""""))
         assertTrue(s.contains(""""capabilities":{"pairing":"ecdh-p256-sas-v1","recent":true,"thumbnail":true,"searchFilters":true,"index":true,"zip":true,"inbox":true,"audit":true,"writes":true,"screen":false,"control":false,"cast":false,"textEncodings":["utf-8","gbk","utf-16le","utf-16be"]}"""))
-        assertTrue(s.contains(""""roots":[{"alias":"files","name":"Download","path":"/files","status":"ok","writable":false},{"alias":"dcim","name":"DCIM","path":"/dcim","status":"ok","writable":false}]"""))
+        assertTrue(s.contains(""""roots":[{"alias":"files","name":"Download","path":"/files","status":"ok","writable":false,"readMode":"allow","writeMode":"deny"},{"alias":"dcim","name":"DCIM","path":"/dcim","status":"ok","writable":false,"readMode":"allow","writeMode":"deny"}]"""))
         assertTrue(s.contains(""""maxTextReadBytes":262144"""))
         assertTrue(s.contains(""""maxRecentLimit":200"""))
         assertTrue(s.contains(""""timeMs":12345"""))

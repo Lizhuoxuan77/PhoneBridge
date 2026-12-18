@@ -27,13 +27,6 @@ class AppSettings(private val prefs: SharedPreferences) {
             prefs.edit().putInt(KEY_PORT, value).apply()
         }
 
-    /** Master switch for M3 writes from the PC (default off). */
-    var writesEnabled: Boolean
-        get() = prefs.getBoolean(KEY_WRITES, false)
-        set(value) {
-            prefs.edit().putBoolean(KEY_WRITES, value).apply()
-        }
-
     /** Master switch for accessibility gestures/text from a paired PC (default off). */
     var controlEnabled: Boolean
         get() = prefs.getBoolean(KEY_CONTROL, false)
@@ -66,7 +59,6 @@ class AppSettings(private val prefs: SharedPreferences) {
         const val PREFS = "phonebridge"
         const val KEY_TOKEN = "token"
         const val KEY_PORT = "port"
-        const val KEY_WRITES = "writes_enabled"
         const val KEY_CONTROL = "control_enabled"
         const val KEY_CAST = "cast_enabled"
         const val KEY_INDEX = "index_enabled"

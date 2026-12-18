@@ -69,6 +69,8 @@ import dev.phonebridge.feature.link.kit.PbSectionTitle
 import dev.phonebridge.feature.link.kit.PillShape
 import dev.phonebridge.feature.link.kit.FolderIcon
 import dev.phonebridge.feature.link.picker.DirectoryPickerActivity
+import dev.phonebridge.protocol.FileSecurityAction
+import dev.phonebridge.protocol.FileSecurityRule
 import dev.phonebridge.protocol.PairRequestInfo
 import dev.phonebridge.protocol.Protocol
 import dev.phonebridge.runtime.LinkCommand
@@ -89,6 +91,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
+import kotlin.time.Duration.Companion.milliseconds
+import androidx.core.net.toUri
 
 /**
  * Stateful entry of the home screen: subscribes to [LinkHost.statusStore] between ON_START and
@@ -111,11 +115,17 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
     var pairingState by remember { mutableStateOf(host.pairing.state()) }
     var writeState by remember { mutableStateOf(host.writeApprovals.state()) }
     var auditText by remember { mutableStateOf(auditLines(host)) }
-    var writesEnabled by remember { mutableStateOf(host.appSettings.writesEnabled) }
+    var securityRules by remember { mutableStateOf(host.fileSecurity.load()) }
     var controlEnabled by remember { mutableStateOf(host.appSettings.controlEnabled) }
     var indexEnabled by remember { mutableStateOf(host.appSettings.indexEnabled) }
     var tempShareActive by remember { mutableStateOf(host.appSettings.tempShareUntilMs > System.currentTimeMillis()) }
-    var screenAccessibilityEnabled by remember { mutableStateOf(ScreenAccessibilityService.isEnabled(context)) }
+    var screenAccessibilityEnabled by remember {
+        mutableStateOf(
+            ScreenAccessibilityService.isEnabled(
+                context
+            )
+        )
+    }
     var castEnabled by remember { mutableStateOf(host.appSettings.castEnabled) }
 
     DisposableEffect(lifecycleOwner) {
@@ -133,7 +143,7 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
                     roots = host.shareStore.loadRoots(resolver)
                     logText = host.linkLog.text()
                     auditText = auditLines(host)
-                    writesEnabled = host.appSettings.writesEnabled
+                    securityRules = host.fileSecurity.load()
                     indexEnabled = host.appSettings.indexEnabled
                     tempShareActive = host.appSettings.tempShareUntilMs > System.currentTimeMillis()
                     screenAccessibilityEnabled = ScreenAccessibilityService.isEnabled(context)
@@ -143,6 +153,7 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
                     host.pairing.uiVisible = true
                     host.writeApprovals.uiVisible = true
                 }
+
                 Lifecycle.Event.ON_STOP -> {
                     started = false
                     host.statusStore.removeListener(listener)
@@ -151,6 +162,7 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
                     host.pairing.uiVisible = false
                     host.writeApprovals.uiVisible = false
                 }
+
                 else -> Unit
             }
         }
@@ -174,7 +186,7 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
             }
             tempShareActive = host.appSettings.tempShareUntilMs > System.currentTimeMillis()
             screenAccessibilityEnabled = ScreenAccessibilityService.isEnabled(context)
-            delay(1000)
+            delay(1000.milliseconds)
         }
     }
 
@@ -258,14 +270,16 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
         logText = logText,
         auditText = auditText,
         pairing = pairingState,
-        writesEnabled = writesEnabled,
+        securityRules = securityRules,
         controlEnabled = controlEnabled,
         indexEnabled = indexEnabled,
         tempShareActive = tempShareActive,
         screenAccessibilityEnabled = screenAccessibilityEnabled,
         castEnabled = castEnabled,
         onMainClick = {
-            if (host.statusStore.snapshot().running) stopLinkService(context) else startLinkService(context)
+            if (host.statusStore.snapshot().running) stopLinkService(context) else startLinkService(
+                context
+            )
         },
         onManageRoots = {
             pickerLauncher.launch(Intent(context, DirectoryPickerActivity::class.java))
@@ -274,8 +288,10 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
         onCopyEndpoints = { copyText(context, developerModel.endpointsText, "连接地址已复制") },
         onCopyLog = { text -> copyText(context, text, "日志已复制") },
         onCopyDiagnostics = {
-            val text = buildDiagnostics(developerModel, identity.deviceName, identity.deviceId,
-                Protocol.PROTO_VERSION, host.linkLog.text(), auditLines(host), token)
+            val text = buildDiagnostics(
+                developerModel, identity.deviceName, identity.deviceId,
+                Protocol.PROTO_VERSION, host.linkLog.text(), auditLines(host), token
+            )
             copyText(context, text, "诊断信息已复制，令牌已隐藏")
         },
         onDiagnosticsActiveChange = { active ->
@@ -311,7 +327,11 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
             if (checked && !ScreenAccessibilityService.isEnabled(context)) {
                 // Do not disable the Switch: a disabled Compose Switch silently ignores clicks,
                 // which looks broken. Guide the owner through the required system grant instead.
-                Toast.makeText(context, "请先在系统设置中启用「PhoneBridge 界面与操控」", Toast.LENGTH_LONG).show()
+                Toast.makeText(
+                    context,
+                    "请先在系统设置中启用「PhoneBridge 界面与操控」",
+                    Toast.LENGTH_LONG
+                ).show()
                 context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             } else {
                 host.appSettings.controlEnabled = checked
@@ -320,12 +340,18 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
                 logText = host.linkLog.text()
             }
         },
-        onWritesChange = { checked ->
-            host.appSettings.writesEnabled = checked
-            writesEnabled = checked
-            host.linkLog.log(if (checked) "已开启「允许电脑写入」：每次写入仍需手机确认" else "已关闭「允许电脑写入」")
-            if (host.statusStore.snapshot().running) reloadRoots(context)
-            logText = host.linkLog.text()
+        onAddSecurityRule = { path ->
+            securityRules = host.fileSecurity.add(path)
+            host.linkLog.log("已添加文件安全规则：$path")
+        },
+        onSecurityMode = { id, action, mode ->
+            securityRules = host.fileSecurity.setMode(id, action, mode)
+        },
+        onRemoveSecurityRule = { id ->
+            securityRules = host.fileSecurity.remove(id)
+        },
+        onMoveSecurityRule = { id, delta ->
+            securityRules = host.fileSecurity.move(id, delta)
         },
         onIndexChange = { checked ->
             host.appSettings.indexEnabled = checked
@@ -357,7 +383,9 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int =
                 host.appSettings.tempShareUntilMs = now + 60 * 60 * 1000L
                 tempShareActive = true
                 host.linkLog.log("已开启临时共享：1 小时后自动停止服务")
-                if (host.statusStore.snapshot().running) reloadRoots(context) else startLinkService(context)
+                if (host.statusStore.snapshot().running) reloadRoots(context) else startLinkService(
+                    context
+                )
             }
             logText = host.linkLog.text()
         },
@@ -369,6 +397,7 @@ private enum class HomeTab(val label: String) {
     Overview("概览"),
     Share("共享"),
     Devices("电脑"),
+    Security("安全"),
     Settings("设置"),
 }
 
@@ -387,7 +416,7 @@ fun HomeScreen(
     logText: String,
     auditText: String,
     pairing: PairingUiState,
-    writesEnabled: Boolean,
+    securityRules: List<FileSecurityRule>,
     controlEnabled: Boolean,
     indexEnabled: Boolean,
     tempShareActive: Boolean,
@@ -404,7 +433,10 @@ fun HomeScreen(
     onRevokeDevice: (String) -> Unit,
     onCastChange: (Boolean) -> Unit,
     onControlChange: (Boolean) -> Unit,
-    onWritesChange: (Boolean) -> Unit,
+    onAddSecurityRule: (String) -> Unit,
+    onSecurityMode: (String, FileSecurityAction, String) -> Unit,
+    onRemoveSecurityRule: (String) -> Unit,
+    onMoveSecurityRule: (String, Int) -> Unit,
     onIndexChange: (Boolean) -> Unit,
     onToggleWritable: (SharedRootSpec) -> Unit,
     onTempShare: () -> Unit,
@@ -415,43 +447,72 @@ fun HomeScreen(
         developerVisible = false
         onDiagnosticsActiveChange(false)
     }
-    Column(modifier = Modifier.fillMaxSize().background(Pb.Bg)) {
+    Column(modifier = Modifier
+        .fillMaxSize()
+        .background(Pb.Bg)) {
         if (developerVisible) {
             DeveloperScreen(
-                model = developerModel, token = token, deviceName = deviceName, deviceId = deviceId,
-                protoVersion = Protocol.PROTO_VERSION, logText = logText, auditText = auditText,
-                onBack = ::closeDeveloper, onCopyToken = onCopyToken, onCopyEndpoints = onCopyEndpoints,
-                onCopyLog = onCopyLog, onCopyDiagnostics = onCopyDiagnostics,
+                model = developerModel,
+                token = token,
+                deviceName = deviceName,
+                deviceId = deviceId,
+                protoVersion = Protocol.PROTO_VERSION,
+                logText = logText,
+                auditText = auditText,
+                onBack = ::closeDeveloper,
+                onCopyToken = onCopyToken,
+                onCopyEndpoints = onCopyEndpoints,
+                onCopyLog = onCopyLog,
+                onCopyDiagnostics = onCopyDiagnostics,
             )
         } else {
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            when (tab) {
-                HomeTab.Overview -> OverviewTab(
-                    model = model,
-                    rootCount = roots.size,
-                    deviceCount = pairing.devices.size,
-                    onMainClick = onMainClick,
-                    onOpenShare = { tab = HomeTab.Share },
-                    onOpenDevices = { tab = HomeTab.Devices },
-                )
-                HomeTab.Share -> ShareTab(
+            Box(modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()) {
+                when (tab) {
+                    HomeTab.Overview -> OverviewTab(
+                        model = model,
+                        rootCount = roots.size,
+                        deviceCount = pairing.devices.size,
+                        onMainClick = onMainClick,
+                        onOpenShare = { tab = HomeTab.Share },
+                        onOpenDevices = { tab = HomeTab.Devices },
+                    )
+
+                    HomeTab.Share -> ShareTab(
+                        roots = roots,
+                        onManageRoots = onManageRoots,
+                        onRemoveRoot = onRemoveRoot,
+                        onToggleWritable = onToggleWritable,
+                    )
+
+                    HomeTab.Devices -> DevicesTab(pairing.devices, onRevokeDevice)
+                HomeTab.Security -> SecurityTab(
                     roots = roots,
-                    onManageRoots = onManageRoots,
-                    onRemoveRoot = onRemoveRoot,
-                    onToggleWritable = onToggleWritable,
-                )
-                HomeTab.Devices -> DevicesTab(pairing.devices, onRevokeDevice)
-                HomeTab.Settings -> SettingsTab(
-                    writesEnabled = writesEnabled, controlEnabled = controlEnabled, indexEnabled = indexEnabled,
-                    tempShareActive = tempShareActive, screenAccessibilityEnabled = screenAccessibilityEnabled,
-                    castEnabled = castEnabled, onCastChange = onCastChange,
-                    onControlChange = onControlChange, onWritesChange = onWritesChange, onIndexChange = onIndexChange,
-                    onTempShare = onTempShare,
-                    onOpenDeveloper = { developerVisible = true; onDiagnosticsActiveChange(true) },
-                )
+                    rules = securityRules,
+                        onAdd = onAddSecurityRule,
+                        onSetMode = onSecurityMode,
+                        onRemove = onRemoveSecurityRule,
+                        onMove = onMoveSecurityRule,
+                    )
+
+                    HomeTab.Settings -> SettingsTab(
+                        controlEnabled = controlEnabled,
+                        indexEnabled = indexEnabled,
+                        tempShareActive = tempShareActive,
+                        screenAccessibilityEnabled = screenAccessibilityEnabled,
+                        castEnabled = castEnabled,
+                        onCastChange = onCastChange,
+                        onControlChange = onControlChange,
+                        onIndexChange = onIndexChange,
+                        onTempShare = onTempShare,
+                        onOpenDeveloper = {
+                            developerVisible = true; onDiagnosticsActiveChange(true)
+                        },
+                    )
+                }
             }
-        }
-        PbBottomBar(current = tab, onSelect = { tab = it })
+            PbBottomBar(current = tab, onSelect = { tab = it })
         }
     }
 }
@@ -489,12 +550,17 @@ private fun PbBottomBar(current: HomeTab, onSelect: (HomeTab) -> Unit) {
             .background(Pb.Card)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)),
     ) {
-        Box(modifier = Modifier.fillMaxWidth().height(1.dp).background(Pb.CardBorder))
+        Box(modifier = Modifier
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(Pb.CardBorder))
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            HomeTab.values().forEach { item ->
+            HomeTab.entries.forEach { item ->
                 val selected = item == current
                 Box(
                     modifier = Modifier
@@ -502,7 +568,10 @@ private fun PbBottomBar(current: HomeTab, onSelect: (HomeTab) -> Unit) {
                         .height(44.dp)
                         .clip(PillShape)
                         .background(if (selected) Pb.TealSoft else Color.Transparent)
-                        .clickable(role = Role.Tab, onClickLabel = "切换到${item.label}") { onSelect(item) },
+                        .clickable(
+                            role = Role.Tab,
+                            onClickLabel = "切换到${item.label}"
+                        ) { onSelect(item) },
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -530,7 +599,9 @@ private fun OverviewTab(
         Header(model)
         StatusCard(model, onMainClick)
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             QuickTile(
@@ -562,7 +633,13 @@ private fun QuickTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(modifier = modifier.clickable(role = Role.Button, onClickLabel = onClickLabel, onClick = onClick)) {
+    Box(
+        modifier = modifier.clickable(
+            role = Role.Button,
+            onClickLabel = onClickLabel,
+            onClick = onClick
+        )
+    ) {
         PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
             Text(text = title, color = Pb.Muted, fontSize = 12.sp)
             Text(
@@ -602,13 +679,17 @@ private fun ShareTab(
             )
         }
         PbCard(
-            modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 16.dp),
             contentPadding = PaddingValues(12.dp),
         ) {
             if (roots.isEmpty()) {
                 Text(
                     text = "还没有共享目录\n点「＋ 添加目录」开始",
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 18.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 18.dp),
                     color = Pb.Muted,
                     fontSize = 13.sp,
                     lineHeight = 20.sp,
@@ -625,7 +706,7 @@ private fun ShareTab(
             }
         }
         Text(
-            text = "可写操作仍需手机确认",
+            text = "可写目录默认免审批；可在安全中心按路径设置读取、写入和删除规则",
             modifier = Modifier.padding(start = 2.dp, top = 10.dp),
             color = Pb.Faint,
             fontSize = 12.sp,
@@ -654,7 +735,6 @@ private fun DevicesTab(devices: List<PairedDevice>, onRevokeDevice: (String) -> 
 
 @Composable
 private fun SettingsTab(
-    writesEnabled: Boolean,
     controlEnabled: Boolean,
     indexEnabled: Boolean,
     tempShareActive: Boolean,
@@ -662,7 +742,6 @@ private fun SettingsTab(
     castEnabled: Boolean,
     onCastChange: (Boolean) -> Unit,
     onControlChange: (Boolean) -> Unit,
-    onWritesChange: (Boolean) -> Unit,
     onIndexChange: (Boolean) -> Unit,
     onTempShare: () -> Unit,
     onOpenDeveloper: () -> Unit,
@@ -670,7 +749,6 @@ private fun SettingsTab(
     TabColumn {
         TabTitle(title = "设置", modifier = Modifier.padding(bottom = 2.dp))
         AccessSection(
-            writesEnabled = writesEnabled,
             controlEnabled = controlEnabled,
             indexEnabled = indexEnabled,
             tempShareActive = tempShareActive,
@@ -678,7 +756,6 @@ private fun SettingsTab(
             castEnabled = castEnabled,
             onCastChange = onCastChange,
             onControlChange = onControlChange,
-            onWritesChange = onWritesChange,
             onIndexChange = onIndexChange,
             onTempShare = onTempShare,
         )
@@ -720,7 +797,9 @@ private fun StatusCard(model: HomeModel, onMainClick: () -> Unit) {
         ServicePhase.Stopped -> Pb.Ink
     }
     val running = model.phase == ServicePhase.Running
-    PbCard(modifier = Modifier.fillMaxWidth().padding(top = 18.dp)) {
+    PbCard(modifier = Modifier
+        .fillMaxWidth()
+        .padding(top = 18.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 text = "服务状态",
@@ -764,7 +843,12 @@ private fun StatusCard(model: HomeModel, onMainClick: () -> Unit) {
 }
 
 @Composable
-private fun MainActionButton(running: Boolean, text: String, enabled: Boolean, onClick: () -> Unit) {
+private fun MainActionButton(
+    running: Boolean,
+    text: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
     val shape = RoundedCornerShape(14.dp)
     var modifier = Modifier
         .fillMaxWidth()
@@ -822,14 +906,18 @@ private fun PairingDialog(
                 )
                 Text(
                     text = "核对码",
-                    modifier = Modifier.padding(top = 18.dp).fillMaxWidth(),
+                    modifier = Modifier
+                        .padding(top = 18.dp)
+                        .fillMaxWidth(),
                     color = Pb.Muted,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center,
                 )
                 Text(
                     text = request.displayCode,
-                    modifier = Modifier.padding(top = 4.dp).fillMaxWidth(),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .fillMaxWidth(),
                     color = Pb.Teal,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 36.sp,
@@ -839,7 +927,9 @@ private fun PairingDialog(
                 )
                 Text(
                     text = "请与电脑上显示的数字核对一致",
-                    modifier = Modifier.padding(top = 4.dp).fillMaxWidth(),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .fillMaxWidth(),
                     color = Pb.Muted,
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center,
@@ -856,7 +946,10 @@ private fun PairingDialog(
         confirmButton = {
             Button(
                 onClick = onApprove,
-                colors = ButtonDefaults.buttonColors(containerColor = Pb.Teal, contentColor = Color.White),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Pb.Teal,
+                    contentColor = Color.White
+                ),
             ) {
                 Text(text = "允许并记住", fontWeight = FontWeight.Bold)
             }
@@ -899,7 +992,7 @@ private fun WriteApprovalDialog(
                     lineHeight = 20.sp,
                 )
                 Text(
-                    text = "拒绝或超时将不会执行。",
+                    text = if (request.isRead) "允许后 2 分钟内可读取匹配路径；拒绝或超时将无法访问。" else "拒绝或超时将不会执行。",
                     modifier = Modifier.padding(top = 12.dp),
                     color = Pb.Muted,
                     fontSize = 12.sp,
@@ -918,7 +1011,6 @@ private fun WriteApprovalDialog(
 
 @Composable
 private fun AccessSection(
-    writesEnabled: Boolean,
     controlEnabled: Boolean,
     indexEnabled: Boolean,
     tempShareActive: Boolean,
@@ -926,7 +1018,6 @@ private fun AccessSection(
     castEnabled: Boolean,
     onCastChange: (Boolean) -> Unit,
     onControlChange: (Boolean) -> Unit,
-    onWritesChange: (Boolean) -> Unit,
     onIndexChange: (Boolean) -> Unit,
     onTempShare: () -> Unit,
 ) {
@@ -938,7 +1029,12 @@ private fun AccessSection(
     PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = "实时投屏", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = "实时投屏",
+                    color = Pb.Ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
                 Text(
                     text = if (castEnabled) "允许 MCP 请求投屏；每次开始仍需系统授权" else "关闭后 MCP 无法请求投屏",
                     modifier = Modifier.padding(top = 2.dp),
@@ -948,9 +1044,19 @@ private fun AccessSection(
             }
             Switch(checked = castEnabled, onCheckedChange = onCastChange)
         }
-        Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = "允许电脑操控", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = "允许电脑操控",
+                    color = Pb.Ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
                 Text(
                     text = if (screenAccessibilityEnabled) {
                         "电脑可点击、滑动和输入"
@@ -965,26 +1071,18 @@ private fun AccessSection(
             Switch(checked = controlEnabled, onCheckedChange = onControlChange)
         }
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = "允许电脑写入", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 Text(
-                    text = "电脑可新建、修改和删除文件；操作前需确认",
-                    modifier = Modifier.padding(top = 2.dp),
-                    color = Pb.Faint,
-                    fontSize = 12.sp,
+                    text = "文件搜索加速",
+                    color = Pb.Ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
                 )
-            }
-            Switch(checked = writesEnabled, onCheckedChange = onWritesChange)
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(text = "文件搜索加速", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 Text(
                     text = "加快文件搜索和最近文件查询",
                     modifier = Modifier.padding(top = 2.dp),
@@ -995,11 +1093,18 @@ private fun AccessSection(
             Switch(checked = indexEnabled, onCheckedChange = onIndexChange)
         }
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = "临时共享", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = "临时共享",
+                    color = Pb.Ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
                 Text(
                     text = "共享 1 小时，到期自动停止",
                     modifier = Modifier.padding(top = 2.dp),
@@ -1016,11 +1121,18 @@ private fun AccessSection(
             )
         }
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(text = "界面快照", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = "界面快照",
+                    color = Pb.Ink,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
                 Text(
                     text = if (screenAccessibilityEnabled) {
                         "电脑可查看屏幕截图和界面内容"
@@ -1077,13 +1189,17 @@ private fun PairedDevicesCard(devices: List<PairedDevice>, onRevoke: (String) ->
     }
 
     PbCard(
-        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 16.dp),
         contentPadding = PaddingValues(12.dp),
     ) {
         if (devices.isEmpty()) {
             Text(
                 text = "还没有配对电脑\n电脑发起配对后，在这里确认即可",
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 16.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 16.dp),
                 color = Pb.Muted,
                 fontSize = 13.sp,
                 lineHeight = 20.sp,
@@ -1092,7 +1208,9 @@ private fun PairedDevicesCard(devices: List<PairedDevice>, onRevoke: (String) ->
         } else {
             devices.forEach { device ->
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 6.dp, top = 6.dp, bottom = 6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 6.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -1105,7 +1223,11 @@ private fun PairedDevicesCard(devices: List<PairedDevice>, onRevoke: (String) ->
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "${platformLabel(device.platform)} · 配对于 ${formatPairedDate(device.pairedAtMs)}",
+                            text = "${platformLabel(device.platform)} · 配对于 ${
+                                formatPairedDate(
+                                    device.pairedAtMs
+                                )
+                            }",
                             modifier = Modifier.padding(top = 1.dp),
                             color = Pb.Muted,
                             fontSize = 12.sp,
@@ -1115,7 +1237,10 @@ private fun PairedDevicesCard(devices: List<PairedDevice>, onRevoke: (String) ->
                         text = "解除",
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable(role = Role.Button, onClickLabel = "解除配对 ${device.name}") {
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = "解除配对 ${device.name}"
+                            ) {
                                 revokeTarget = device
                             }
                             .padding(10.dp),
@@ -1134,14 +1259,22 @@ private fun formatPairedDate(ms: Long): String {
 }
 
 @Composable
-private fun SharedRootRow(spec: SharedRootSpec, onRemove: () -> Unit, onToggleWritable: () -> Unit) {
+private fun SharedRootRow(
+    spec: SharedRootSpec,
+    onRemove: () -> Unit,
+    onToggleWritable: () -> Unit
+) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 6.dp, top = 6.dp, bottom = 6.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 6.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FolderIcon()
         Column(
-            modifier = Modifier.weight(1f).padding(start = 12.dp),
+            modifier = Modifier
+                .weight(1f)
+                .padding(start = 12.dp),
         ) {
             Text(
                 text = spec.name,
@@ -1173,7 +1306,11 @@ private fun SharedRootRow(spec: SharedRootSpec, onRemove: () -> Unit, onToggleWr
             text = "移除",
             modifier = Modifier
                 .clip(RoundedCornerShape(8.dp))
-                .clickable(role = Role.Button, onClickLabel = "移除 ${spec.name}", onClick = onRemove)
+                .clickable(
+                    role = Role.Button,
+                    onClickLabel = "移除 ${spec.name}",
+                    onClick = onRemove
+                )
                 .padding(10.dp),
             color = Pb.Faint,
             fontSize = 12.sp,
@@ -1249,7 +1386,7 @@ private fun updateRootWritable(
     if (writable) {
         val granted = runCatching {
             context.contentResolver.takePersistableUriPermission(
-                Uri.parse(spec.treeUri),
+                spec.treeUri.toUri(),
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
             true
