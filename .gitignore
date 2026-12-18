@@ -28,9 +28,13 @@ harmony/local.properties
 harmony/oh_modules/
 harmony/entry/oh_modules/
 harmony/entry/build/
+harmony/entry/.cxx/
 harmony/entry/.preview/
 harmony/build/
 harmony/oh-package-lock.json5
 
 # local agent workspace
 .workbuddy/
+
+# JiuwenSwarm runtime file operation logs
+.agent_history/

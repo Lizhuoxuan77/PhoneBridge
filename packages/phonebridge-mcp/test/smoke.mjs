@@ -13,6 +13,14 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { AgentSessionManager, diffScreenSnapshots } from "../dist/agent-session.js";
 import { runAgentFlow } from "../dist/agent-flow.js";
+import WebSocket from "ws";
+import {
+  CastFrameReader,
+  H264Converter,
+  CAST_FLAG_CODEC_CONFIG,
+  CAST_FLAG_KEY_FRAME,
+  encodeCastFrame,
+} from "../dist/cast-protocol.js";
 
 const PKG_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TOKEN = "smoke-token-" + randomBytes(4).toString("hex");
@@ -152,6 +160,25 @@ async function main() {
     assert.equal((await controlBad.json()).error.code, "bad_request");
     pass("raw /v1/control accepts tap and rejects invalid coordinates");
 
+    const unitSps = Buffer.from("6742c01fda02802dc808080a02", "hex");
+    const unitPps = Buffer.from("68ce06e2", "hex");
+    const unitIdr = Buffer.from("6588840010", "hex");
+    const startCode = Buffer.from([0, 0, 0, 1]);
+    const unitConfig = encodeCastFrame({ flags: CAST_FLAG_CODEC_CONFIG | CAST_FLAG_KEY_FRAME, width: 720, height: 1280, ptsUs: 0n, sequence: 0, payload: Buffer.concat([startCode, unitSps, startCode, unitPps]) });
+    const unitFrame = encodeCastFrame({ flags: CAST_FLAG_KEY_FRAME, width: 720, height: 1280, ptsUs: 66666n, sequence: 1, payload: Buffer.concat([startCode, unitIdr]) });
+    const unitBytes = Buffer.concat([unitConfig, unitFrame]);
+    const unitReader = new CastFrameReader();
+    const unitParsed = [...unitReader.push(unitBytes.subarray(0, 11)), ...unitReader.push(unitBytes.subarray(11))];
+    assert.equal(unitParsed.length, 2);
+    const unitConverter = new H264Converter();
+    const unitConfigOut = unitConverter.convert(unitParsed[0]);
+    const unitFrameOut = unitConverter.convert(unitParsed[1]);
+    assert.ok(unitConfigOut.config.codec.startsWith("avc1."));
+    assert.equal(unitConfigOut.config.description[0], 1);
+    assert.equal(unitFrameOut.data.readUInt32BE(0), unitIdr.length);
+    assert.deepEqual(unitFrameOut.data.subarray(4), unitIdr);
+    pass("PBV1 H.264 framing: fragmented input + Annex B to AVCC/SPS-PPS conversion");
+
     const writeAttempt = await fetch(`${mock.url}/v1/fs/content?path=/docs/todo.md`, {
       method: "PUT",
       headers: { Authorization: `Bearer ${TOKEN}` },
@@ -204,6 +231,9 @@ async function main() {
     assert.deepEqual(toolNames, [
       "phonebridge_audit",
       "phonebridge_automate",
+      "phonebridge_cast_start",
+      "phonebridge_cast_status",
+      "phonebridge_cast_stop",
       "phonebridge_control",
       "phonebridge_control_batch",
       "phonebridge_delete",
@@ -428,6 +458,60 @@ async function main() {
     assert.equal(Math.max(smallShot.screenshot.width, smallShot.screenshot.height), 320);
     pass("phonebridge_screen maxEdge=320: screenshot downscaled");
 
+    // Real H.264 cast: MCP -> phone long stream -> local viewer/WebSocket (no screenshots).
+    r = await call("phonebridge_cast_start", { maxWidth: 640, fps: 20, control: true });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.state, "live");
+    assert.equal(r.payload.transport, "h264-webcodecs");
+    assert.equal(r.payload.audio, false);
+    assert.equal(r.payload.width, 640);
+    assert.ok(r.payload.frames >= 1);
+    assert.equal(r.res.structuredContent.viewerUrl, r.payload.viewerUrl);
+    const castId = r.payload.sessionId;
+    const castViewerUrl = new URL(r.payload.viewerUrl);
+    const viewerPage = await fetch(castViewerUrl);
+    assert.equal(viewerPage.status, 200);
+    assert.ok((await viewerPage.text()).includes("VideoDecoder"));
+    const badViewerState = await fetch(`${castViewerUrl.origin}/cast/${castId}/api/state?key=wrong`);
+    assert.equal(badViewerState.status, 404);
+    const viewerState = await fetch(`${castViewerUrl.origin}/cast/${castId}/api/state${castViewerUrl.search}`);
+    assert.equal(viewerState.status, 200);
+    assert.equal((await viewerState.json()).state, "live");
+    await waitFor(async () => {
+      const current = await call("phonebridge_cast_status", { sessionId: castId });
+      return current.payload.frames >= 3;
+    }, 5000, "H.264 cast frames");
+    const wsUrl = new URL(castViewerUrl);
+    wsUrl.protocol = "ws:";
+    wsUrl.pathname = `/cast/${castId}/ws`;
+    const mediaSocket = new WebSocket(wsUrl);
+    const mediaMessages = [];
+    mediaSocket.on("message", (data, isBinary) => mediaMessages.push({ data, isBinary }));
+    await waitFor(() => mediaMessages.some((m) => !m.isBinary && JSON.parse(String(m.data)).type === "config") &&
+      mediaMessages.some((m) => m.isBinary), 5000, "viewer WebSocket config and media");
+    const configMessage = mediaMessages.map((m) => !m.isBinary ? JSON.parse(String(m.data)) : null).find((m) => m?.type === "config");
+    assert.ok(configMessage.codec.startsWith("avc1."));
+    assert.ok(Buffer.from(configMessage.description, "base64").length > 10);
+    const beforeViewerTap = await call("phonebridge_screen", { includeImage: false });
+    mediaSocket.send(JSON.stringify({ action: "tap", x: 0.1, y: 0.2 }));
+    await waitFor(async () => {
+      const snapshot = await call("phonebridge_screen", { includeImage: false });
+      return snapshot.payload.uiEvents.count > beforeViewerTap.payload.uiEvents.count;
+    }, 5000, "viewer normalized tap");
+    mediaSocket.close();
+    r = await call("phonebridge_cast_start");
+    assert.equal(r.isError, true);
+    assert.equal(r.payload.error.code, "cast_busy");
+    r = await call("phonebridge_cast_stop", { sessionId: castId });
+    assert.equal(r.isError, false, r.text);
+    assert.equal(r.payload.state, "stopped");
+    assert.ok(r.payload.stoppedAtMs > 0);
+    r = await call("phonebridge_cast_start", { maxWidth: 320, fps: 5 });
+    assert.equal(r.isError, false, `explicit DELETE must release the phone session: ${r.text}`);
+    r = await call("phonebridge_cast_stop", { sessionId: r.payload.sessionId });
+    assert.equal(r.isError, false, r.text);
+    pass("phonebridge_cast: live H.264 + right-pane viewer + WebSocket media/control + busy/stop/restart");
+
     r = await call("phonebridge_control", { action: "tap", x: 120, y: 340 });
     assert.equal(r.isError, false, r.text);
     assert.equal(r.payload.ok, true);
@@ -554,10 +638,10 @@ async function main() {
     assert.equal(r.payload.finalSettle.changed, false, "a tap that leaves the tree untouched is not a visible change");
     assert.equal(r.payload.finalSettle.quiet, true);
     assert.ok(r.payload.finalSettle.samples >= 2);
-    assert.ok(r.payload.finalSettle.waitedMs >= 150, "unchanged screen must wait out the settle budget");
+    assert.ok(r.payload.finalSettle.waitedMs < 200, "idle screen must exit before the settle budget expires");
     assert.equal(r.payload.finalSettle.uiEventsSinceAction, 0);
     assert.equal(r.payload.finalSettle.noUiEventsSinceAction, true);
-    pass("phonebridge_automate: final quiet-wait reports changed=false + noUiEventsSinceAction when the screen never reacted");
+    pass("phonebridge_automate: final quiet-wait exits early on an unchanged tree with no UI events");
 
     await call("phonebridge_automate", { steps: [{ action: "tap", x: 120, y: 120 }], returnScreen: "never" });
     r = await call("phonebridge_automate", {
@@ -683,13 +767,13 @@ async function main() {
           state,
           calls,
           transport: {
-            screen: async () => {
+            screen: async (_device, options = {}) => {
               calls.screen++;
-              if (state.typed !== null && state.lag > 0) {
-                state.lag--;
-                return tree(true);
+              const snapshot = state.typed !== null && state.lag > 0 ? (state.lag--, tree(true)) : tree(false);
+              if (options.includeImage) {
+                snapshot.screenshot = { mime: "image/jpeg", width: 320, height: 720, bytes: 3, data: "AAAA" };
               }
-              return tree(false);
+              return snapshot;
             },
             control: async (_device, cmd) => {
               calls.control++;
@@ -721,24 +805,31 @@ async function main() {
         assert.equal(res.ok, true, JSON.stringify(res.error));
         assert.equal(res.completed, 2);
         assert.equal(res.executed, 1);
-        assert.equal(fake.calls.screen, 4, "1 target lookup + 3 assert samples (2 stale + 1 fresh)");
-        pass("runAgentFlow: assert polls through a lagging tree after set_text instead of failing on the first sample");
+        assert.equal(res.actions[0].verification.status, "verified");
+        assert.equal(fake.calls.screen, 4, "target lookup + verification sample reused by assert + two fresh assert samples");
+        pass("runAgentFlow: set_text verification reuses fresh trees and assert polls through lag");
       }
 
-      // 2) editable node never exposes the typed text: fails after the bounded window, with near-miss fields + hint
+      // 2) editable node never exposes the typed text: request visual confirmation and attach one screenshot
       {
         const fake = makeChatTransport({ exposeText: false });
         const res = await runAgentFlow(fake.transport, flow(typeThenAssert));
         assert.equal(res.ok, false);
-        assert.equal(res.error.code, "assertion_failed");
+        assert.equal(res.error.code, "confirmation_required");
         assert.ok(res.error.message.includes('still match viewId="com.example.chat:id/compose"'), res.error.message);
         assert.ok(res.error.message.includes('"hint":"Text message"'), res.error.message);
         assert.ok(res.error.message.includes('"editable":true'), res.error.message);
-        assert.ok(res.error.message.includes("editable text can lag ACTION_SET_TEXT"), res.error.message);
+        assert.ok(res.error.message.includes("use the attached screenshot"), res.error.message);
+        assert.equal(res.confirmation.status, "required");
+        assert.equal(res.confirmation.channel, "screenshot");
+        assert.equal(res.confirmation.setTextStep, 0);
+        assert.equal(res.actions[0].verification.status, "unverified");
+        assert.equal(res.actions[0].verification.fallback, "screenshot");
+        assert.equal(res.screen.screenshot.data, "AAAA", "visual fallback must reuse the same failure response");
         assert.ok(fake.calls.screen >= 3, "assert must poll more than once before failing");
         assert.ok(res.durationMs >= 250 && res.durationMs < 1500, `bounded window expected, got ${res.durationMs}ms`);
-        assert.equal(res.executed, 1, "only set_text ran; the assert step failed");
-        pass("runAgentFlow: assert fails after a bounded poll window with near-miss fields and an editable-text hint");
+        assert.equal(res.executed, 1, "only set_text ran; the assert step requested confirmation");
+        pass("runAgentFlow: unexposed text returns confirmation_required + verification state + attached screenshot");
       }
 
       // 3) timeoutMs bounds the assert window; non-editable failures carry no editable hint
@@ -749,7 +840,7 @@ async function main() {
           { action: "assert", target: { viewId: "com.example.chat:id/compose", text: "x" }, timeoutMs: 45 },
         ]));
         assert.equal(res.ok, false);
-        assert.equal(res.error.code, "assertion_failed");
+        assert.equal(res.error.code, "confirmation_required");
         assert.ok(res.durationMs < 400, `timeoutMs=45 should bound the window, got ${res.durationMs}ms`);
 
         const fake2 = makeChatTransport();
@@ -760,6 +851,32 @@ async function main() {
         assert.equal(res2.error.code, "assertion_failed");
         assert.ok(!res2.error.message.includes("editable text can lag ACTION_SET_TEXT"), res2.error.message);
         pass("runAgentFlow: assert timeoutMs bounds the poll window; editable hint only appears for editable targets");
+      }
+
+      // 4) target-only waits fail after idle progress stops, not after the full transition timeout
+      {
+        const fake = makeChatTransport();
+        const startedAt = Date.now();
+        const res = await runAgentFlow(fake.transport, flow([
+          { action: "wait_for", target: { viewId: "com.example.chat:id/missing" }, timeoutMs: 5000, idleTimeoutMs: 120 },
+        ], { pollMs: 20 }));
+        assert.equal(res.ok, false);
+        assert.equal(res.error.code, "wait_timeout");
+        assert.ok(res.error.message.includes("no UI progress"), res.error.message);
+        assert.ok(Date.now() - startedAt < 1000, "idle wait must not consume its 5000ms timeout");
+        pass("runAgentFlow: target-only wait exits early when tree and accessibility events are idle");
+      }
+
+      // 5) verify:none skips the extra observation for latency-critical known fields
+      {
+        const fake = makeChatTransport();
+        const res = await runAgentFlow(fake.transport, flow([
+          { action: "set_text", target: { viewId: "com.example.chat:id/compose", editable: true }, text: "x", verify: "none" },
+        ]));
+        assert.equal(res.ok, true);
+        assert.equal(res.actions, undefined);
+        assert.equal(fake.calls.screen, 2, "target lookup + legacy final summary; no verification sample");
+        pass("runAgentFlow: set_text verify=none avoids the verification tree sample");
       }
     }
 
@@ -817,6 +934,18 @@ async function main() {
     assert.ok(r.payload.error.message.includes("foreground is com.example.notes/com.example.notes.MainActivity"), r.payload.error.message);
     assert.ok(r.payload.error.message.includes("no UI events during wait"), r.payload.error.message);
     pass("control batch waitFor: presence/absence/stableFrames + timeout reports executed action, diagnostics and stops chain");
+
+    const idleBatchStartedAt = Date.now();
+    r = await call("phonebridge_control_batch", {
+      actions: [{ action: "tap", x: 120, y: 340, waitFor: { target: { viewId: "com.example.notes:id/not_present" }, timeoutMs: 5000, idleTimeoutMs: 100, pollMs: 25 } }],
+      returnScreen: "never",
+      stopOnError: true,
+    });
+    assert.equal(r.payload.results[0].controlExecuted, true);
+    assert.equal(r.payload.results[0].error.code, "wait_timeout");
+    assert.ok(r.payload.results[0].error.message.includes("no UI progress"), r.payload.results[0].error.message);
+    assert.ok(Date.now() - idleBatchStartedAt < 1000, "control_batch idle wait must not consume its 5000ms timeout");
+    pass("control batch waitFor: target-only idle timeout exits early after the executed action");
 
     r = await call("phonebridge_screen_session", { action: "start", intervalMs: 100, includeImage: false, maxNodes: 5 });
     assert.equal(r.isError, false, r.text);

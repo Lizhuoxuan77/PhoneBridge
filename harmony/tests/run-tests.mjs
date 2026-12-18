@@ -24,6 +24,7 @@ const PURE_MODULES = [
   'phonebridge/protocol/Types.ets',
   'phonebridge/protocol/Dtos.ets',
   'phonebridge/protocol/ScreenTypes.ets',
+  'phonebridge/protocol/CastProtocol.ets',
   'phonebridge/protocol/DiscoveryProtocol.ets',
   'phonebridge/protocol/BleRendezvous.ets',
   'phonebridge/protocol/HttpParse.ets',

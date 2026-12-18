@@ -41,6 +41,13 @@ class AppSettings(private val prefs: SharedPreferences) {
             prefs.edit().putBoolean(KEY_CONTROL, value).apply()
         }
 
+    /** Master switch allowing MCP to request a cast; system consent is still required per session. */
+    var castEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CAST, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_CAST, value).apply()
+        }
+
     /** Per-root search index (M2); when off search/recent fall back to a bounded walk. */
     var indexEnabled: Boolean
         get() = prefs.getBoolean(KEY_INDEX, true)
@@ -61,6 +68,7 @@ class AppSettings(private val prefs: SharedPreferences) {
         const val KEY_PORT = "port"
         const val KEY_WRITES = "writes_enabled"
         const val KEY_CONTROL = "control_enabled"
+        const val KEY_CAST = "cast_enabled"
         const val KEY_INDEX = "index_enabled"
         const val KEY_TEMP_UNTIL = "temp_share_until"
 

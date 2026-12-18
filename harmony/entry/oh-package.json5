@@ -6,5 +6,6 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
+    "libphonebridge_cast.so": "file:./src/main/cpp/types/libphonebridge_cast"
   }
 }

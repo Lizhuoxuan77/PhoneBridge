@@ -95,7 +95,8 @@ dev.phonebridge.protocol
 │                       interface RootFs { rootNode(); children(docId); resolve(rel); openStream(node,offset); readRange(node,offset,max) }
 │                       data class ServedRoot(alias, name, fs: RootFs)
 ├─ DiscoveryProtocol.kt PROBE 文本 + replyJson(deviceId, deviceName, port)
-└─ ble/BleRendezvous.kt encodeAdvert(deviceId, port, ipv4, p2pReady): ByteArray(14)，UUID 常量，gattInfoJson(...)
+├─ ble/BleRendezvous.kt encodeAdvert(deviceId, port, ipv4, p2pReady): ByteArray(14)，UUID 常量，gattInfoJson(...)
+└─ CastProtocol.kt       PBV1 大端视频帧、参数校验与 flags（纯 JVM）
 ```
 
 关键点：`PhoneHttpServer` 里的 `parsePathParam`、`jsonInfo/jsonList/jsonStat/jsonSearch` 的 DTO 构造、`RANGE_RE` 逻辑、`entryJson` 全部下沉到这里；`BleAdvertiser` 的 14 字节拼装、`BleGattServer` 的 JSON、`DiscoveryResponder` 的应答体也在这里。JUnit 只做 `testImplementation`（运行期仍零第三方）。
@@ -160,7 +161,8 @@ sealed interface LinkEvent {
 ```
 dev.phonebridge.transport.lan
 ├─ PhoneHttpServer.kt     实现 LanNode：Socket 生命周期、读请求行/头、Bearer 校验、路由、
-│                         流式响应（64 KiB 缓冲）。路径/Range/DTO 全部调 protocol；只认 RootFs
+│                         流式响应（64 KiB 缓冲）。路径/Range/DTO 全部调 protocol；只认 RootFs；
+│                         `/v1/cast/stream` 通过 CastProvider/CastSession 输出 PBV1 长连接
 └─ DiscoveryResponder.kt  实现 UDP 应答（文本与 JSON 来自 DiscoveryProtocol）
 dev.phonebridge.transport.nearby
 ├─ BleAdvertiser.kt       实现 BleNode 的广播部分（负载来自 BleRendezvous.encodeAdvert）
@@ -183,7 +185,8 @@ dev.phonebridge.service
 │                          直接创建 PhoneHttpServer / BleRendezvousNode / P2pGroupOwner
 ├─ LinkNotification.kt     通道创建 + build(text): Notification（标题/正文/「断开连接」动作；打开 App 用 launcher intent）
 ├─ WakeLockHolder.kt       acquire()/release()，幂等，带日志
-└─ DeviceIdentity.kt       deviceId（ANDROID_ID 派生）/ deviceName
+├─ AndroidCastProvider.kt  MediaProjection 单次授权、VirtualDisplay、MediaCodec H.264 与释放；不用截图
+├─ DeviceIdentity.kt       deviceId（ANDROID_ID 派生）/ deviceName
 ```
 
 编排器职责与失败策略（从原 `LinkService.startLink` 抽出）：

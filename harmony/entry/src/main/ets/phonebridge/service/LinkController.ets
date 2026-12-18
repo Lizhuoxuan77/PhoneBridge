@@ -24,6 +24,7 @@ import { PairedDeviceInfo, PairRequestInfo, PairingManager } from './PairingMana
 import { WriteApprovalInfo, WriteApprovalManager } from './WriteApprovalManager';
 import { AuditEntry, AuditLog } from '../protocol/AuditLog';
 import { isScreenCaptureGranted, requestScreenCapture } from '../media/HarmonyScreenShot';
+import { HarmonyCastHandler } from '../media/HarmonyCastHandler';
 
 const NOTIF_ID: number = 1001;
 const PAIR_NOTIF_ID: number = 1003;
@@ -254,6 +255,15 @@ export class LinkController {
 
   getAuditEntries(): AuditEntry[] {
     return this.audit === null ? [] : this.audit.snapshot();
+  }
+
+  getCastEnabled(): boolean {
+    return this.settings !== null ? this.settings.castEnabled() : false;
+  }
+
+  setCastEnabled(enabled: boolean): void {
+    this.settings?.setCastEnabled(enabled);
+    if (!enabled) HarmonyCastHandler.get().closeActive();
   }
 
   getIndexEnabled(): boolean {

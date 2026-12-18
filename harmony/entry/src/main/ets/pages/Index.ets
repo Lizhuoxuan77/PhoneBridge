@@ -74,6 +74,7 @@ struct Index {
   @State pendingWriteClient: string = '';
   @State pendingWriteSummary: string = '';
   @State indexEnabled: boolean = true;
+  @State castEnabled: boolean = false;
   @State tempShareActive: boolean = false;
   @State screenCaptureGranted: boolean = false;
   @State auditText: string = '';
@@ -186,6 +187,11 @@ struct Index {
     this.refreshWrite();
   }
 
+  private onCastToggle(enabled: boolean): void {
+    this.castEnabled = enabled;
+    this.ctrl.setCastEnabled(enabled);
+  }
+
   private onIndexToggle(enabled: boolean): void {
     this.indexEnabled = enabled;
     this.ctrl.setIndexEnabled(enabled);
@@ -235,6 +241,7 @@ struct Index {
     this.logText = this.ctrl.getLogText();
     this.auditText = this.buildAuditText();
     this.indexEnabled = this.ctrl.getIndexEnabled();
+    this.castEnabled = this.ctrl.getCastEnabled();
     this.tempShareActive = this.ctrl.getTempShareUntilMs() > Date.now();
     this.refreshPairing();
     this.refreshWrite();
@@ -638,7 +645,7 @@ struct Index {
   @Builder
   AccessCard() {
     Row() {
-      Text('索引与临时共享')
+      Text('投屏、索引与临时共享')
         .fontSize(12)
         .fontWeight(FontWeight.Medium)
         .fontColor(Pb.Muted)
@@ -649,6 +656,31 @@ struct Index {
     .padding({ left: 2, right: 2, top: 20, bottom: 8 })
 
     Column() {
+      Row() {
+        Column() {
+          Text('实时投屏')
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Pb.Ink)
+          Text(this.castEnabled ? '允许 MCP 请求投屏；每次开始仍需系统授权' : '关闭后 MCP 无法请求投屏')
+            .fontSize(12)
+            .lineHeight(17)
+            .fontColor(Pb.Faint)
+            .margin({ top: 2 })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.castEnabled })
+          .onChange((isOn: boolean) => {
+            if (isOn !== this.castEnabled) {
+              this.onCastToggle(isOn);
+            }
+          })
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
+
       Row() {
         Column() {
           Text('文件搜索加速')
@@ -673,6 +705,7 @@ struct Index {
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
+      .margin({ top: 12 })
 
       Row() {
         Column() {

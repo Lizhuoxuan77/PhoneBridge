@@ -31,6 +31,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { deflateSync } from "node:zlib";
+import {
+  CAST_CONTENT_TYPE,
+  CAST_FLAG_CODEC_CONFIG,
+  CAST_FLAG_KEY_FRAME,
+  encodeCastFrame,
+} from "./cast-protocol.js";
 
 const PROTO_VERSION = "0.3";
 const MAX_TEXT_READ = 262_144;
@@ -115,6 +121,7 @@ interface CliOptions {
   ttlMinutes: number;
   screenEnabled: boolean;
   controlEnabled: boolean;
+  castEnabled: boolean;
 }
 
 type PairDecision = "pending" | "approved" | "denied" | "expired";
@@ -208,6 +215,8 @@ interface MockContext {
   expiresAtMs: number | null;
   screenEnabled: boolean;
   controlEnabled: boolean;
+  castEnabled: boolean;
+  castActive: boolean;
   focusedNodeId: number | null;
   /** Simulated accessibility UI event counter (bumped when a control action visibly changes state). */
   uiEventCount: number;
@@ -765,6 +774,7 @@ function handleInfo(ctx: MockContext, params: URLSearchParams): unknown {
       writes: true,
       screen: ctx.screenEnabled,
       control: ctx.controlEnabled,
+      cast: ctx.castEnabled,
       textEncodings: TEXT_ENCODINGS,
     },
     roots: ctx.roots.map((r) => {
@@ -2105,6 +2115,52 @@ function handleScreen(ctx: MockContext, params: URLSearchParams): unknown {
   return payload;
 }
 
+const MOCK_SPS = Buffer.from("6742c01fda02802dc808080a02", "hex");
+const MOCK_PPS = Buffer.from("68ce06e2", "hex");
+const MOCK_IDR = Buffer.from("6588840010", "hex");
+const annexB = (...nalus: Buffer[]): Buffer => Buffer.concat(nalus.flatMap((nal) => [Buffer.from([0, 0, 0, 1]), nal]));
+
+/** Protocol-reference H.264 stream: bounded PBV1 frames, never screenshot data. */
+async function streamMockCast(ctx: MockContext, params: URLSearchParams, res: ServerResponse): Promise<void> {
+  if (!ctx.castEnabled) throw new ApiError(403, "cast_disabled", "continuous casting is disabled on the mock phone");
+  if (ctx.castActive) throw new ApiError(409, "cast_busy", "another cast is already active");
+  const maxWidth = parseIntParam(params.get("maxWidth"), "maxWidth", 720, 320, 1920);
+  const fps = parseIntParam(params.get("fps"), "fps", 15, 1, 30);
+  parseIntParam(params.get("bitrate"), "bitrate", 2_000_000, 250_000, 12_000_000);
+  const width = Math.min(720, maxWidth);
+  const height = Math.round(width * 16 / 9);
+  ctx.castActive = true;
+  res.writeHead(200, {
+    "Content-Type": CAST_CONTENT_TYPE,
+    "Cache-Control": "no-store",
+    "X-PhoneBridge-Screen-Width": "1080",
+    "X-PhoneBridge-Screen-Height": "1920",
+    Connection: "close",
+  });
+  res.flushHeaders();
+  let closed = false;
+  res.on("close", () => { closed = true; ctx.castActive = false; });
+  const started = Date.now();
+  let sequence = 0;
+  const send = (flags: number, payload: Buffer): boolean => res.write(encodeCastFrame({
+    flags,
+    width,
+    height,
+    ptsUs: BigInt(sequence) * BigInt(Math.round(1_000_000 / fps)),
+    sequence,
+    payload,
+  }));
+  send(CAST_FLAG_CODEC_CONFIG | CAST_FLAG_KEY_FRAME, annexB(MOCK_SPS, MOCK_PPS));
+  while (!closed && ctx.castActive && !res.destroyed) {
+    sequence++;
+    send(CAST_FLAG_KEY_FRAME, annexB(MOCK_SPS, MOCK_PPS, MOCK_IDR));
+    await sleep(Math.max(5, Math.round(1000 / fps)));
+  }
+  if (!res.destroyed) res.end();
+  ctx.castActive = false;
+  console.log(`[mock-phone] cast ended after ${Date.now() - started}ms`);
+}
+
 function createMockServer(ctx: MockContext, token: string): http.Server {
   return http.createServer((req, res) => {
     void (async () => {
@@ -2190,6 +2246,17 @@ function createMockServer(ctx: MockContext, token: string): http.Server {
           if (req.method !== "POST") throw new ApiError(405, "method_not_allowed", `method not allowed: ${req.method}`);
           if (ctx.index.enabled) buildIndex(ctx);
           sendJson(res, 200, { ok: ctx.index.enabled, ...indexStatusJson(ctx) });
+          return;
+        }
+
+        if (pathname === "/v1/cast/stream") {
+          if (req.method === "DELETE") {
+            ctx.castActive = false;
+            sendJson(res, 200, { ok: true });
+            return;
+          }
+          if (req.method !== "GET") throw new ApiError(405, "method_not_allowed", `method not allowed: ${req.method}`);
+          await streamMockCast(ctx, params, res);
           return;
         }
 
@@ -2446,6 +2513,7 @@ function parseArgs(argv: string[]): CliOptions {
   const indexEnabled = !(raw.index === "off" || raw.index === "0" || raw.index === "false");
   const screenEnabled = !(raw.screen === "off" || raw.screen === "0" || raw.screen === "false");
   const controlEnabled = !(raw.control === "off" || raw.control === "0" || raw.control === "false");
+  const castEnabled = !(raw.cast === "off" || raw.cast === "0" || raw.cast === "false");
   const ttlRaw = raw["ttl-minutes"] && raw["ttl-minutes"] !== "" ? Number(raw["ttl-minutes"]) : 0;
   if (!Number.isFinite(ttlRaw) || ttlRaw < 0) throw new Error(`invalid --ttl-minutes: ${raw["ttl-minutes"]}`);
   return {
@@ -2466,6 +2534,7 @@ function parseArgs(argv: string[]): CliOptions {
     ttlMinutes: ttlRaw,
     screenEnabled,
     controlEnabled,
+    castEnabled,
   };
 }
 
@@ -2542,6 +2611,8 @@ function main(): void {
     expiresAtMs: opts.ttlMinutes > 0 ? Date.now() + opts.ttlMinutes * 60_000 : null,
     screenEnabled: opts.screenEnabled,
     controlEnabled: opts.controlEnabled,
+    castEnabled: opts.castEnabled,
+    castActive: false,
     focusedNodeId: null,
     uiEventCount: 0,
     lastUiEventAtMs: null,
@@ -2584,6 +2655,7 @@ function main(): void {
     console.log(`[mock-phone] read perm: ${opts.readMode}`);
     console.log(`[mock-phone] screen: ${opts.screenEnabled ? "on" : "off"}`);
     console.log(`[mock-phone] control: ${opts.controlEnabled ? "on" : "off"}`);
+    console.log(`[mock-phone] cast: ${opts.castEnabled ? "on" : "off"}`);
     if (ctx.expiresAtMs !== null) {
       console.log(`[mock-phone] temporary share: auto stop at ${new Date(ctx.expiresAtMs).toISOString()}`);
       ttlTimer = setTimeout(() => {

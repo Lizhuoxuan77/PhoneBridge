@@ -578,6 +578,12 @@ export class AgentSessionManager {
     const deadline = Date.now() + timeoutMs;
     const condition: FlowCondition = waitFor;
     const requiredFrames = condition.stableFrames ?? (condition.stable ? 2 : 1);
+    const targetOnly = condition.target !== undefined && condition.packageName === undefined &&
+      condition.activity === undefined && condition.activitySuffix === undefined;
+    const idleBudgetMs = targetOnly ? condition.idleTimeoutMs ?? 1_000 : 0;
+    let lastProgressAtMs = Date.now();
+    let previousObservedSignature: string | null = null;
+    let previousEventCount: number | undefined;
     let previousSignature: string | null = null;
     let matchingFrames = 0;
     let lastObserved: ScreenSnapshot | null = null;
@@ -591,27 +597,41 @@ export class AgentSessionManager {
         this.recordSnapshot(session, snapshot);
       }
       lastObserved = snapshot;
+      const observedSignature = semanticSignature(snapshot);
+      const eventCount = snapshot.uiEvents?.count;
+      if ((previousObservedSignature !== null && observedSignature !== previousObservedSignature) ||
+          (previousEventCount !== undefined && eventCount !== undefined && eventCount > previousEventCount)) {
+        lastProgressAtMs = Date.now();
+      }
+      previousObservedSignature = observedSignature;
+      previousEventCount = eventCount;
       if (snapshot.uiEvents) {
         if (firstEventCount === undefined) firstEventCount = snapshot.uiEvents.count;
         lastEvents = snapshot.uiEvents;
       }
       if (conditionMatches(snapshot, condition)) {
-        const signature = semanticSignature(snapshot);
-        matchingFrames = signature === previousSignature ? matchingFrames + 1 : 1;
-        previousSignature = signature;
+        matchingFrames = observedSignature === previousSignature ? matchingFrames + 1 : 1;
+        previousSignature = observedSignature;
         if (matchingFrames >= requiredFrames) return snapshot;
       } else {
         previousSignature = null;
         matchingFrames = 0;
       }
-      if (Date.now() >= deadline) {
+      const idleMs = Date.now() - lastProgressAtMs;
+      const idleExpired = idleBudgetMs > 0 && idleMs >= idleBudgetMs;
+      if (Date.now() >= deadline || idleExpired) {
         throw new PhoneBridgeError(
           "wait_timeout",
-          "post-action condition was not met within " + timeoutMs + "ms" +
+          (idleExpired
+            ? "post-action condition made no UI progress for " + idleMs + "ms (idleTimeoutMs=" + idleBudgetMs + ")"
+            : "post-action condition was not met within " + timeoutMs + "ms") +
             describeWaitMiss(lastObserved, condition) + describeUiEventActivity(firstEventCount, lastEvents),
         );
       }
-      await this.wait(Math.max(0, Math.min(pollMs, deadline - Date.now())), session, revision);
+      const nextDeadline = idleBudgetMs > 0
+        ? Math.min(deadline, lastProgressAtMs + idleBudgetMs)
+        : deadline;
+      await this.wait(Math.max(0, Math.min(pollMs, nextDeadline - Date.now())), session, revision);
     }
   }
 

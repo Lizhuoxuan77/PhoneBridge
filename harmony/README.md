@@ -7,7 +7,7 @@
 > 同样的 UDP 发现（8788）与 BLE 广播/GATT 会合报文（字节级兼容）、同样的 Wi-Fi P2P Group Owner 角色。
 > 配对：`PairingKdf`（纯逻辑 HMAC/HKDF/SAS/Base64）+ `PairingCrypto`（cryptoFramework ECC256/AES256-GCM）+ `PairingManager`；
 > 前台应用内弹窗、后台高优先级通知（允许/拒绝动作），首页含「已配对电脑」；设置中的「开发者选项」集中提供手动连接、链路状态、日志与脱敏诊断复制。
-> 尚未实现：扫码配对（已有电脑本地配对页）；界面快照只有截图、无 UI 树，也不支持电脑手势操控。
+> 尚未实现：扫码配对（已有电脑本地配对页）；界面快照只有截图、无 UI 树，也不支持电脑手势操控。实时投屏已实现 Native AVScreenCapture + H.264 VideoEncoder 与 `/v1/cast/stream`，但不使用界面快照接口。
 
 ## 能访问什么（先看这段）
 
@@ -41,6 +41,9 @@ harmony/
 ├─ build-profile.json5               # compatibleSdkVersion 6.0.0(20) / targetSdkVersion 6.1.1(24)
 ├─ entry/src/main/
 │  ├─ module.json5                   # 权限 + backgroundModes: ["dataTransfer"]
+│  ├─ cpp/                           # libphonebridge_cast.so：AVScreenCapture → Surface H.264 VideoEncoder
+│  │  ├─ phonebridge_cast.cpp        # Native 采集/编码、SPS/PPS 与线程安全 N-API 回调
+│  │  └─ CMakeLists.txt              # Native 构建与媒体库链接
 │  ├─ ets/
 │  │  ├─ entryability/EntryAbility.ets        # 启动初始化、处理通知「断开连接」Want
 │  │  ├─ pages/Index.ets                      # 四标签首页 + 设置 → 开发者选项：权限、审批与诊断导航
@@ -76,7 +79,7 @@ harmony/
 │  │        ├─ LinkStatus.ets  StatusStore.ets  LinkLog.ets  Net.ets
 │  │        └─ ui/Theme.ets
 └─ tests/
-   ├─ protocol.test.ts               # 36 项 Node 单测（配对/过滤/recent/编码/索引/zip/inbox/写入审批/审计）
+   ├─ protocol.test.ts               # 39 项 Node 单测（配对/过滤/recent/编码/索引/zip/inbox/写入审批/审计）
    └─ run-tests.mjs                  # 复制纯逻辑 .ets → .ts，用 DevEco 自带 tsc 编译后 node --test
 ```
 
@@ -94,6 +97,7 @@ node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
 # 产物：entry/build/default/outputs/default/entry-default-unsigned.hap（约 454 KB）
 ```
 
+- 投屏 Native 库使用 `OH_AVScreenCapture_StartScreenCaptureWithSurface` 与 `OH_VideoEncoder`，输出 Annex B H.264 给 ArkTS PBV1 长连接；`onCodecFormatChanged` 与 codec-data buffer 两条路径都提取 SPS/PPS。构建需要 DevEco SDK 的 Native 与 CMake 组件，真流尚待设备验证。
 - `compatibleSdkVersion = 6.0.0(20)`、`targetSdkVersion = 6.1.1(24)`：`TCPSocketServer.close()` 从 API 20 才提供，
   而停止/重建 HTTP 监听必须关闭监听套接字，所以最低要求 HarmonyOS 6.0（API 20）。
 - 申请 `INTERNET`、`GET_NETWORK_INFO`、`KEEP_BACKGROUND_RUNNING`、`GET_WIFI_INFO`、`FILE_ACCESS_PERSIST`（均为系统授权，normal 级别，
@@ -105,7 +109,7 @@ node "D:/deveco/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
 
 ```bash
 cd harmony
-node tests/run-tests.mjs      # 36 项协议/模型/权限/配对/编码/索引/写入/审计单测，全通过
+node tests/run-tests.mjs      # 39 项协议/模型/权限/配对/编码/索引/写入/审计单测，全通过
 
 # PC MCP ↔ 运行中的手机/模拟器 端到端（先启动 App 服务，并把手机 8787 映射到本机）
 #   hdc fport tcp:18787 tcp:8787
@@ -141,7 +145,8 @@ read_text / fetch` 并核对 sha256 与只读错误。
 | 文件读取 | `ContentResolver` 流（SAF MIME） | `fileIo` 同步 API（`listFileSync/lstatSync/openSync/readSync`），MIME 按扩展名推断 |
 | 后台保活 | 前台服务 + `PARTIAL_WAKE_LOCK` + `WifiLock` | 长时任务 `backgroundTaskManager.startBackgroundRunning(DATA_TRANSFER)` |
 | 常驻通知 | NotificationChannel + 断开按钮 | `notificationManager.publish`（SERVICE_INFORMATION）+ WantAgent「断开连接」按钮 |
-| HTTP 服务 | `ServerSocket` + 线程池 | `TCPSocketServer`（`on('connect')` + `on('message')`），HTTP/1.1 解析与封帧自实现，`Connection: close` 短连接 |
+| HTTP 服务 | `ServerSocket` + 线程池 | `TCPSocketServer`（`on('connect')` + `on('message')`），HTTP/1.1 解析与封帧自实现；普通路由短连接，投屏长连接 |
+| 实时投屏 | MediaProjection + MediaCodec，功能开关与采集分离，cast_start 触发系统授权 | Native AVScreenCapture + Surface VideoEncoder，功能开关与采集分离，cast_start 触发系统授权；不支持 Viewer 手势操控 |
 | 发现 | `DatagramSocket` 循环 | `UDPSocket` + `on('message')`，出错后重建套接字 |
 | BLE | `BluetoothLeAdvertiser` + `BluetoothGattServer` | `ble.startAdvertising(setting, advData)` + `ble.createGattServer()`，Manufacturer Data 字节与 Android 完全一致 |
 | Wi-Fi P2P | `WifiP2pManager.createGroup` | `wifiManager.createGroup(config)` + 轮询 `getCurrentGroup()` 取 `goIpAddress/groupName/ownerInfo.deviceName` |
@@ -180,6 +185,7 @@ read_text / fetch` 并核对 sha256 与只读错误。
 
 - 同 Android 端 P0：明文 HTTP + Bearer 令牌，仅限同一可信局域网；写入默认关闭、逐次审批；未做 TLS/mDNS/扫码配对。
 - `/v1/fs/thumbnail` 已实现（`@ohos.image` 解码压缩 JPEG ≤300KB，模拟器实测通过）；界面快照仅截图（`nodes` 为空，三方应用无无障碍节点树与手势注入）。
+- `/v1/cast/stream` 与 Native H.264 编码库已编译，39 项 Node 单测通过；真实授权弹窗、持续帧率、横竖屏和资源释放仍需在设备上做运行时验证，不能把编译通过视为真流已验证。
 - 手机上通常只有你添加的可访问文件夹根（或迁移来的旧 `/files`）；之前导入副本的做法已改为「文件夹选择器 + 持久授权 + 实时访问」。
   是否出现 `/download`、`/documents` 取决于设备是否支持 `FolderObtain`。
 - 从多任务界面划掉应用可能触发系统取消长时任务（平台行为），请在后台保留应用；把 PhoneBridge 设为电池「无限制」更稳。

@@ -50,6 +50,7 @@ export interface CapabilitiesJson {
   writes: boolean;
   screen: boolean;
   control: boolean;
+  cast: boolean;
   textEncodings: string[];
 }
 
@@ -134,7 +135,8 @@ export function entryJson(path: string, name: string, node: FsNode): EntryJson {
   return e;
 }
 
-export function capabilitiesJson(indexEnabled: boolean = true, screenEnabled: boolean = false, controlEnabled: boolean = false): CapabilitiesJson {
+export function capabilitiesJson(indexEnabled: boolean = true, screenEnabled: boolean = false,
+  controlEnabled: boolean = false, castEnabled: boolean = false): CapabilitiesJson {
   return {
     pairing: 'ecdh-p256-sas-v1',
     recent: true,
@@ -147,6 +149,7 @@ export function capabilitiesJson(indexEnabled: boolean = true, screenEnabled: bo
     writes: true,
     screen: screenEnabled,
     control: controlEnabled,
+    cast: castEnabled,
     textEncodings: ['utf-8', 'gbk', 'utf-16le', 'utf-16be']
   };
 }

@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import dev.phonebridge.protocol.AuditLog
 import dev.phonebridge.protocol.ControlCommand
+import dev.phonebridge.protocol.CastProtocol
+import dev.phonebridge.protocol.CastVideoConfig
 import dev.phonebridge.protocol.HttpRange
 import dev.phonebridge.protocol.JsonArray
 import dev.phonebridge.protocol.JsonObject
@@ -68,6 +70,10 @@ data class HttpOptions(
     val controlAvailable: (() -> Boolean)? = null,
     /** Android 无障碍手势/输入执行器；HarmonyOS 等不支持的平台保持 null。 */
     val controlProvider: ControlProvider? = null,
+    /** 连续投屏授权与编码器是否可用。 */
+    val castAvailable: (() -> Boolean)? = null,
+    /** 平台连续 H.264 采集实现；不会退化为截图轮询。 */
+    val castProvider: CastProvider? = null,
 )
 
 /** 当前界面快照（无障碍 UI 树 + 可选截图），由 service 模块的无障碍服务实现。 */
@@ -78,6 +84,18 @@ fun interface ScreenProvider {
 /** 已校验的电脑操控命令由平台层执行；不在传输层引用 Android 无障碍 API。 */
 fun interface ControlProvider {
     fun perform(command: ControlCommand): JsonObject
+}
+
+/** One active hardware-capture session. close() must release VirtualDisplay/encoder resources. */
+interface CastSession {
+    val physicalWidth: Int
+    val physicalHeight: Int
+    fun stream(output: OutputStream)
+    fun close()
+}
+
+fun interface CastProvider {
+    fun open(config: CastVideoConfig): CastSession
 }
 
 /**
@@ -119,6 +137,9 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
     private var unavailableRoots: List<Pair<String, String>> = emptyList()
     @Volatile
     private var options: HttpOptions = HttpOptions()
+
+    @Volatile
+    private var activeCast: CastSession? = null
 
     @Volatile
     private var builtIndex: BuiltIndex? = null
@@ -188,6 +209,8 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
 
     override fun stop() {
         running = false
+        runCatching { activeCast?.close() }
+        activeCast = null
         discovery?.stop()
         discovery = null
         runCatching { serverSocket?.close() }
@@ -508,6 +531,46 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
             return
         }
         when {
+            path == "/v1/cast/stream" -> {
+                if (req.method == "DELETE") {
+                    activeCast?.close()
+                    activeCast = null
+                    sendJson(resp, 200, jsonObjectOf("ok" to true))
+                    return
+                }
+                if (req.method != "GET") throw ProtocolError(405, "method_not_allowed", "method not allowed: ${req.method}")
+                val provider = options.castProvider
+                    ?: throw ProtocolError(403, "cast_unsupported", "continuous casting is not supported on this phone")
+                if (options.castAvailable?.invoke() != true) {
+                    throw ProtocolError(403, "cast_disabled", "enable the 实时投屏 feature switch in the PhoneBridge app first")
+                }
+                if (activeCast != null) throw ProtocolError(409, "cast_busy", "another cast is already active")
+                val session = provider.open(CastVideoConfig.fromQuery(req.query))
+                activeCast = session
+                try {
+                    val head = StringBuilder()
+                        .append("HTTP/1.1 200 OK\r\n")
+                        .append("Content-Type: ").append(CastProtocol.CONTENT_TYPE).append("\r\n")
+                        .append("Cache-Control: no-store\r\n")
+                        .append("X-PhoneBridge-Screen-Width: ").append(session.physicalWidth).append("\r\n")
+                        .append("X-PhoneBridge-Screen-Height: ").append(session.physicalHeight).append("\r\n")
+                        .append("Connection: close\r\n\r\n")
+                        .toString()
+                    resp.started = true
+                    resp.out.write(head.toByteArray(Charsets.ISO_8859_1))
+                    resp.out.flush()
+                    try {
+                        session.stream(resp.out)
+                    } catch (e: Exception) {
+                        log("投屏编码/传输中断：${e.javaClass.simpleName}: ${e.message}")
+                        throw e
+                    }
+                } finally {
+                    runCatching { session.close() }
+                    if (activeCast === session) activeCast = null
+                }
+                return
+            }
             path == "/v1/screen" -> {
                 if (req.method != "GET") throw ProtocolError(405, "method_not_allowed", "method not allowed: ${req.method}")
                 val provider = options.screenProvider
@@ -756,7 +819,12 @@ class PhoneHttpServer(private val log: (String) -> Unit) : LanNode {
             "android",
             rootDtos,
             System.currentTimeMillis(),
-            capabilitiesJson(options.indexEnabled, options.screenAvailable?.invoke() == true, options.controlAvailable?.invoke() == true),
+            capabilitiesJson(
+                options.indexEnabled,
+                options.screenAvailable?.invoke() == true,
+                options.controlAvailable?.invoke() == true,
+                options.castAvailable?.invoke() == true,
+            ),
             options.sessionExpiresAtMs,
         )
     }

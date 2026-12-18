@@ -85,6 +85,7 @@ class LinkOrchestrator(
         val emit: (LinkEvent) -> Unit = { event -> handleEvent(event) }
 
         val expiryAt = settings.tempShareUntilMs.takeIf { it > System.currentTimeMillis() }
+        AndroidCastProvider.initialize(context)
         val options = HttpOptions(
             writesEnabled = settings.writesEnabled,
             indexEnabled = settings.indexEnabled,
@@ -98,6 +99,8 @@ class LinkOrchestrator(
             screenProvider = AndroidScreenProvider,
             controlAvailable = { settings.controlEnabled && ScreenAccessibilityService.isAvailable() },
             controlProvider = AndroidControlProvider,
+            castAvailable = { settings.castEnabled },
+            castProvider = AndroidCastProvider,
         )
 
         // 1) Same-LAN HTTP server (+ UDP discovery). Binding failure is fatal.
@@ -216,6 +219,7 @@ class LinkOrchestrator(
     }
 
     private fun teardownComponents() {
+        AndroidCastProvider.closeActive()
         val owner = p2p
         p2p = null
         p2pState = P2pStatus.Off

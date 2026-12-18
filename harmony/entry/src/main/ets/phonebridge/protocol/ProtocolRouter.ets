@@ -26,6 +26,7 @@ import { GbkDecoder, decodeText, normalizeEncoding, parseLineSpec, selectLines }
 import { ZipSource, buildStoreZip } from './StoreZip';
 import { sha256 } from './Sha256';
 import { ScreenHandler, ScreenSnapshotJson } from './ScreenTypes';
+import { CAST_CONTENT_TYPE, CastHandler, CastStreamSpec, parseCastConfig } from './CastProtocol';
 
 /** 缩略图解码器：把文件字节压缩为 JPEG（≤ ~300KB）；null/空表示不是可解码图片（415） */
 export type ThumbnailDecoder = (bytes: Uint8Array, maxEdge: number) => Promise<Uint8Array | null>;
@@ -93,6 +94,10 @@ export interface RouterOptions {
   screen?: ScreenHandler | null;
   /** 缩略图解码器（@ohos.image）：未提供时 /v1/fs/thumbnail 返回 404 */
   makeThumbnail?: ThumbnailDecoder | null;
+  /** 连续 H.264 投屏功能总开关；开启后 cast_start 才触发系统授权 */
+  castEnabled: () => boolean;
+  /** 连续 H.264 投屏（Native AVScreenCapture；不使用截图） */
+  cast?: CastHandler | null;
 }
 
 export function defaultRouterOptions(): RouterOptions {
@@ -104,7 +109,9 @@ export function defaultRouterOptions(): RouterOptions {
     sessionExpiresAtMs: null,
     gbkDecoder: null,
     screen: null,
-    makeThumbnail: null
+    makeThumbnail: null,
+    castEnabled: () => false,
+    cast: null
   };
 }
 
@@ -134,12 +141,15 @@ export class HttpResponse {
   headers: Map<string, string>;
   body: Uint8Array | null;
   stream: StreamSpec | null;
+  cast: CastStreamSpec | null;
 
-  constructor(status: number, headers: Map<string, string>, body: Uint8Array | null, stream: StreamSpec | null) {
+  constructor(status: number, headers: Map<string, string>, body: Uint8Array | null, stream: StreamSpec | null,
+    cast: CastStreamSpec | null = null) {
     this.status = status;
     this.headers = headers;
     this.body = body;
     this.stream = stream;
+    this.cast = cast;
   }
 }
 
@@ -620,6 +630,33 @@ export class ProtocolRouter {
       throw new ProtocolError(403, 'control_unsupported',
         'HarmonyOS does not expose accessibility gesture injection to third-party apps; remote control is Android-only');
     }
+    if (path === '/v1/cast/stream') {
+      if (req.method === 'DELETE') {
+        this.options.cast?.closeActive();
+        return rawJsonResponse(200, '{"ok":true}');
+      }
+      if (req.method !== 'GET') {
+        throw new ProtocolError(405, 'method_not_allowed', 'method not allowed: ' + req.method);
+      }
+      const handler = this.options.cast;
+      if (!this.options.castEnabled()) {
+        throw new ProtocolError(403, 'cast_disabled', 'enable 实时投屏 in PhoneBridge settings before calling cast_start');
+      }
+      if (handler === undefined || handler === null) {
+        throw new ProtocolError(403, 'cast_unsupported', 'continuous casting is not supported on this phone');
+      }
+      if (!handler.available()) {
+        throw new ProtocolError(403, 'cast_disabled', 'continuous H.264 casting is unavailable');
+      }
+      const config = parseCastConfig(req.query);
+      const description = handler.describe(config);
+      const headers = new Map<string, string>();
+      headers.set('Content-Type', CAST_CONTENT_TYPE);
+      headers.set('Cache-Control', 'no-store');
+      headers.set('X-PhoneBridge-Screen-Width', String(description.physicalWidth));
+      headers.set('X-PhoneBridge-Screen-Height', String(description.physicalHeight));
+      return new HttpResponse(200, headers, null, null, new CastStreamSpec(handler, config));
+    }
     if (path === '/v1/fs/content' && req.method === 'PUT') {
       return this.handlePutContent(req);
     }
@@ -980,7 +1017,9 @@ export class ProtocolRouter {
     }
     const screenHandler = this.options.screen;
     const screenReady = screenHandler !== undefined && screenHandler !== null && screenHandler.available();
-    const caps: CapabilitiesJson = capabilitiesJson(this.options.indexEnabled, screenReady);
+    const castHandler = this.options.cast;
+    const castReady = this.options.castEnabled() && castHandler !== undefined && castHandler !== null && castHandler.available();
+    const caps: CapabilitiesJson = capabilitiesJson(this.options.indexEnabled, screenReady, false, castReady);
     const exp = this.options.sessionExpiresAtMs;
     return infoJson(PROTO_VERSION, this.deviceId, this.deviceName, this.platform, rootDtos, Date.now(),
       caps, exp === null ? undefined : exp);

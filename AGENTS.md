@@ -25,11 +25,11 @@ cd packages/phonebridge-mcp
 npm install
 npm run build                 # tsc -> dist/
 npm run mock:dev              # 起模拟手机（端口 8787，令牌 phonebridge-dev-token，演示数据 mock-root）
-npm run smoke                 # 端到端验收（自起 mock 手机 + MCP stdio 客户端；当前 95 项断言）
+npm run smoke                 # 端到端验收（自起 mock 手机 + MCP stdio 客户端；当前 100 项断言）
 node test/e2e-device.mjs      # 对真实/模拟器设备做端到端（需手动配置地址）
 ```
 
-mock 常用参数：`--pair-mode approve|deny|manual`、`--writes on|off`、`--writable camera,downloads`、`--write-mode approve|deny|manual`、`--index on|off`、`--ttl-minutes N`、`--screen on|off`、`--control on|off`。
+mock 常用参数：`--pair-mode approve|deny|manual`、`--writes on|off`、`--writable camera,downloads`、`--write-mode approve|deny|manual`、`--index on|off`、`--ttl-minutes N`、`--screen on|off`、`--control on|off`、`--cast on|off`。
 
 ### Android（`android/`）
 
@@ -46,7 +46,7 @@ cd android
 
 ```bash
 cd harmony
-node tests/run-tests.mjs                   # Node 协议/模型/权限单测（36 项）
+node tests/run-tests.mjs                   # Node 协议/模型/权限单测（39 项）
 # 构建 HAP（DevEco 实际安装路径通常为 C:/Program Files/Huawei/DevEco Studio）
 node "C:/Program Files/Huawei/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembleHap \
   --mode module -p product=default -p module=entry@default -p buildMode=debug --no-daemon
@@ -68,6 +68,7 @@ node "C:/Program Files/Huawei/DevEco Studio/tools/hvigor/bin/hvigorw.js" assembl
 - 两台真机上的 BLE / Wi-Fi P2P 链路未真机验证（开发机无蓝牙）；Windows P2P 需网卡存在 `Microsoft Wi-Fi Direct Virtual Adapter`。
 - HarmonyOS 不支持电脑手势操控：三方应用没有无障碍手势注入 API，`capabilities.control=false`，`POST /v1/control` 返回 `403 control_unsupported`；Android 端通过独立「允许电脑操控」开关提供。
 - HarmonyOS 已实现 `phonebridge_thumbnail` 与 `phonebridge_screen`（`capabilities.screen` 跟随截屏授权）；鸿蒙三方应用拿不到无障碍 UI 树（AccessibilityExtensionAbility API 12+ 已对三方关闭），`/v1/screen` 仅截图、`nodes` 为空，UI 树仅 Android 端提供。
+- 实时投屏走独立 `GET /v1/cast/stream` PBV1/H.264 长连接，**禁止用截图轮询替代**。Android「实时投屏」是持久功能允许开关，`phonebridge_cast_start` 才触发 MediaProjection 授权与采集；已在 Android 16 模拟器完成真实码流与 Chromium WebCodecs 解码验证；HarmonyOS 使用 Native AVScreenCapture/VideoEncoder，已编译链接但真流待设备验证。Viewer 仅监听 `127.0.0.1`，视频帧不得进入模型上下文。
 - Android 的 M2/M3 运行时行为只在模拟器/mock 验证过；界面快照在 Android 16 模拟器实测通过；`phonebridge_control` + `/v1/control` 已通过编译、JVM 校验和 MCP+mock 端到端，真实手势注入尚待真机确认。
 - 链路为 LAN 明文 HTTP + Bearer 令牌，仅用于可信局域网。
 - 命令行环境为 Git Bash（Windows），路径含空格需加引号。

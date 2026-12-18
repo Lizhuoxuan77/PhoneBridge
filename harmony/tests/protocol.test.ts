@@ -51,6 +51,7 @@ import { LinkStatus, ComponentState, P2pPhase, RootBadge } from '../entry/src/ma
 import { buildHomeModel, ServicePhase } from '../entry/src/main/ets/phonebridge/model/HomeModel';
 import { buildDeveloperModel, buildDiagnostics, DeveloperTone } from '../entry/src/main/ets/phonebridge/model/DeveloperModel';
 import { dedupeFileName, sanitizeFileName, splitExtension } from '../entry/src/main/ets/phonebridge/storage/FileNaming';
+import { encodeCastFrame, parseCastConfig, CAST_FLAG_KEY_FRAME } from '../entry/src/main/ets/phonebridge/protocol/CastProtocol';
 
 // ---------------------------------------------------------------------------
 // 内存目录树：实现 RootFs，行为与 HarmonyRootFs 一致
@@ -331,6 +332,24 @@ test('SHA-256 matches node:crypto for known vectors', () => {
 // DTO / discovery / BLE rendezvous
 // ---------------------------------------------------------------------------
 
+test('CastProtocol: bounded PBV1 framing and video parameter validation', () => {
+  const payload = new Uint8Array([0, 0, 0, 1, 0x65, 9, 8]);
+  const out = encodeCastFrame({ payload, flags: CAST_FLAG_KEY_FRAME, width: 720, height: 1280, ptsUs: 66666 }, 42);
+  const view = new DataView(out.buffer);
+  assert.deepEqual(Array.from(out.slice(0, 4)), [80, 66, 86, 49]);
+  assert.equal(view.getUint16(4, false), 32);
+  assert.equal(view.getUint16(6, false), CAST_FLAG_KEY_FRAME);
+  assert.equal(view.getUint32(8, false), 720);
+  assert.equal(view.getUint32(12, false), 1280);
+  assert.equal(view.getBigInt64(16, false), 66666n);
+  assert.equal(view.getUint32(24, false), 42);
+  assert.equal(view.getUint32(28, false), payload.length);
+  assert.deepEqual(out.slice(32), payload);
+  const config = parseCastConfig(new Map([['maxWidth', '1080'], ['fps', '30'], ['bitrate', '4000000']]));
+  assert.deepEqual(config, { maxWidth: 1080, fps: 30, bitrate: 4000000 });
+  assert.throws(() => parseCastConfig(new Map([['fps', '60']])), (e: unknown) => e instanceof ProtocolError && e.code === 'bad_request');
+});
+
 test('entryJson shapes follow protocol and omit unknown fields', () => {
   const file = new FsNode('x', 'a.txt', false, 12, 111, 'text/plain');
   assert.equal(JSON.stringify(entryJson('/files/a.txt', 'a.txt', file)),
@@ -349,7 +368,7 @@ test('infoJson carries protoVersion, roots and limits, never token', () => {
   assert.ok(json.includes('"protoVersion":"0.3"'));
   assert.equal(json,
     '{"protoVersion":"0.3","deviceId":"harmony-abc","deviceName":"Pura 80","platform":"harmony",' +
-    '"capabilities":{"pairing":"ecdh-p256-sas-v1","recent":true,"thumbnail":true,"searchFilters":true,"index":true,"zip":true,"inbox":true,"audit":true,"writes":true,"screen":false,"control":false,"textEncodings":["utf-8","gbk","utf-16le","utf-16be"]},' +
+    '"capabilities":{"pairing":"ecdh-p256-sas-v1","recent":true,"thumbnail":true,"searchFilters":true,"index":true,"zip":true,"inbox":true,"audit":true,"writes":true,"screen":false,"control":false,"cast":false,"textEncodings":["utf-8","gbk","utf-16le","utf-16be"]},' +
     '"roots":[{"alias":"files","name":"Download","path":"/files","status":"ok","writable":false,"readMode":"allow","writeMode":"deny"},{"alias":"camera","name":"Camera","path":"/camera","status":"ok","writable":false,"readMode":"allow","writeMode":"deny"}],' +
     '"limits":{"maxTextReadBytes":262144,"maxTextFileBytes":1048576,"maxListLimit":1000,"maxSearchLimit":500,"maxRecentLimit":200,"maxWriteBytes":67108864,"maxZipFiles":20,"maxZipBytes":268435456},"timeMs":12345}');
   assert.ok(!json.includes('token'));

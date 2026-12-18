@@ -1,175 +1,210 @@
 # PhoneBridge
 
-**把手机变成电脑上 AI Agent 的文件外设与操作终端。**
+**让电脑上的 AI Agent 直接读取手机文件、接收手机分享的内容，并在授权后投屏和操控手机。**
 
-手机装一个伴侣 App，电脑上的 MCP 服务器 `phonebridge-mcp` 通过局域网连到它，把手机里**你选定的文件夹**和**手机界面**包装成 22 个 `phonebridge_*` 工具。Agent 可以列目录、搜文件、读文本、下载图片、取收件箱，也能在 Android 上读屏、点击、填输入框。
+PhoneBridge 由手机伴侣 App 和电脑端 MCP 服务组成。两者通过局域网直连，不经过云端或第三方服务器。电脑上的 WorkBuddy、Claude Desktop 等 MCP 宿主可以把你选定的手机文件夹、收件箱和屏幕画面变成可调用的工具。
 
-不经过云，不走第三方服务器，全部在局域网直连。
+支持 **Android** 与 **HarmonyOS NEXT**；电脑端需要 **Node.js 20 或更高版本**。
 
-| | |
-|---|---|
-| 协议 | v0.3（[`docs/protocol.md`](docs/protocol.md)） |
-| 电脑端 | TypeScript · Node ≥ 20 · MCP stdio server |
-| Android 端 | Kotlin · Jetpack Compose · 7 个 Gradle 模块 |
-| HarmonyOS 端 | ArkTS · ArkUI · 单 HAP 模块 |
-| 许可证 | MIT |
+## 可以做什么
 
-## 它解决什么问题
+- **查找手机文件**：按名称、类型、时间查找照片、文档和下载内容。
+- **把文件取到电脑**：下载单个或一批文件到本地工作区，再交给 Agent 处理。
+- **接收手机分享**：在其他 App 中选择「分享到 PhoneBridge」，文件会进入 `/inbox` 收件箱。
+- **把结果写回手机**：推送文件、新建目录、移动或删除文件；写入默认关闭，需单独授权并在手机上审批。
+- **实时投屏**：在电脑网页预览中查看连续 H.264 画面，不是截图轮询。
+- **读取和操作界面**：Android 支持 UI 树、截图、点击、滑动、输入和多步操作；HarmonyOS 仅支持截屏，不支持手势操控。
 
-AI Agent 能读电脑上的文件，但手机里的照片、下载的文档、刚截的图、别人发来的 PDF 都在另一块屏幕后面——通常只能靠聊天软件传来传去，或者插数据线。
+## 第一次使用：从安装到连接
 
-PhoneBridge 把手机接进 Agent 的工具箱：
+以下步骤只需完整配置一次。以后通常只需在手机上启动服务，然后在 Agent 中直接提出需求。
 
-- **取文件**：让 Agent 找手机里最近下载的 PDF、把几十张照片批量拉到电脑工作区再处理。
-- **收文件**：手机上任意 App「分享到 PhoneBridge」→ 文件落进 `/inbox`，Agent 直接取走。
-- **写回手机**：把结果推回指定目录。默认关闭，开启后每个目录独立授权，每次写入都要手机弹窗审批，删除进回收站，全程有审计日志。
-- **操控手机（仅 Android）**：读取无障碍 UI 树 + 截图，按语义目标点击、滑动、输入，甚至一次调用跑完多步 UI 流程；常驻感知会话负责等界面稳定。
+### 1. 准备电脑端
 
-## 架构
-
-四层，协议是唯一契约。同一套 HTTP `/v1` 协议有三个实现（电脑端、Android、HarmonyOS），任意手机端都能和同一个电脑端互通。
-
-```
-[Agent 宿主]  WorkBuddy / Claude Desktop / 任意 MCP 客户端
-      │  MCP over stdio
-      ▼
-[电脑 · packages/phonebridge-mcp]
-  工具层  server.ts · agent-flow.ts · agent-session.ts
-          22 个 phonebridge_* 工具：文件 / 写入 / 界面快照 / 编排
-  链路层  src/link/  link.ts · pairing.ts · discovery.ts · ble.ts · p2p.ts
-          发现：UDP 广播 → BLE 会合(GATT) → Wi-Fi P2P
-          配对：P-256 ECDH → HKDF → AES-GCM 下发设备令牌
-  工作区  workspace.ts  落盘 · sha256 · 边界检查 · zip 解包
-      │  局域网 HTTP /v1 · Bearer 令牌 · Range 流式
-      ▼
-[手机 · android/ (Kotlin+Compose) 或 harmony/ (ArkTS)，同一协议两套实现]
-  传输  LAN HTTP 服务器 · UDP 发现应答 · BLE 广播/GATT · P2P Group Owner
-  协议  /v1 路由 · 鉴权 · 虚拟路径 · Range · DTO · 配对/审批/索引
-  服务  前台服务/长时任务 · 常驻通知 · 保活锁 · 弹窗与通知审批
-  存储  SAF/fileIo → 可访问文件夹 · 读/写权限档位 · 回收站
-  Android 额外：无障碍服务 → UI 树 + 手势注入
-```
-
-设计取舍：
-
-- **传输可替换，协议不动**。LAN HTTP 是数据主线；UDP、BLE GATT、Wi-Fi P2P 只负责「在哪个地址找到手机并连上」。换一种发现方式，不改任何工具。
-- **协议内核是纯逻辑**。Android 的 `:core:protocol` 是不依赖 Android API 的 Kotlin/JVM 库；HarmonyOS 的 `protocol/` 不 import 系统 `@kit.*`。虚拟路径、Range、DTO、BLE 14 字节负载、配对 KDF 都能在 JVM / Node 里毫秒级单测。传输层面向 `RootFs` 接口编程，HTTP 服务器可以塞内存文件系统直接测。
-- **状态只有一个写者**。手机上 `LinkOrchestrator` 是唯一发布 `LinkStatus` 的地方，UI 订阅 `StatusStore`；传输失败按组件降级（`Degraded`），只有 HTTP 绑定失败才是致命错误。
-- **默认安全**。只暴露用户在 App 里明确选中的目录，目录外一律不可达；写工具默认关闭，需根级 `writable` 授权 + 手机逐次审批 + 回收站 + 审计日志；电脑端从不返回令牌。
-- **大文件不塞上下文**。`phonebridge_fetch` 把字节流式落到电脑工作区，Agent 拿到的是本地路径，再用自己熟悉的文件工具处理。
-
-## 仓库结构
-
-```
-PhoneBridge/
-├─ packages/phonebridge-mcp/   电脑端：MCP 服务器（TypeScript）
-│  ├─ src/server.ts            22 个工具注册与参数校验
-│  ├─ src/agent-flow.ts        多步 UI 流程编排（automate）
-│  ├─ src/agent-session.ts     常驻感知、帧/状态/串行锁
-│  ├─ src/link/                发现、配对、HTTP 链路
-│  ├─ src/workspace.ts         本地落盘、sha256、边界检查
-│  ├─ src/mock-phone.ts        模拟手机（同协议的参考实现）
-│  ├─ test/smoke.mjs           端到端 95 项断言
-│  └─ tools/*.ps1              Windows BLE / Wi-Fi Direct 辅助脚本
-├─ android/                    手机端：Android（Kotlin / Compose）
-│  ├─ app/                     装配壳：Application、AppGraph、资源与 Manifest
-│  ├─ feature/link/            表现层：首页四标签（概览/共享/电脑/设置）+ 目录选择器
-│  ├─ service/                 应用层：LinkService 薄壳、LinkOrchestrator、通知、WakeLock
-│  ├─ transport/               传输层：lan（HTTP + UDP 发现）、nearby（BLE 广播/GATT + P2P GO）
-│  ├─ core/runtime/            运行时契约：LinkStatus、StatusStore、LinkLog、传输接口
-│  ├─ core/storage/            存储：SafFs、ShareStore、AppSettings、DirectoryBrowser
-│  └─ core/protocol/           协议内核：纯 Kotlin/JVM，零 Android 依赖（含 JVM 单测）
-├─ harmony/                    手机端：HarmonyOS NEXT（ArkTS）
-│  ├─ entry/src/main/ets/phonebridge/protocol/   纯逻辑协议内核 + Node 单测
-│  └─ entry/src/main/ets/phonebridge/{lan,nearby,service,storage,model,ui}/
-├─ skills/                    配套 Agent skill 源（phonebridge-control）与安装脚本
-└─ docs/                      协议规范、架构、安装接入、工具参考、限制
-```
-
-Android 依赖方向（只允许自上而下，无环）：
-
-```
-:app → :feature:link → :service → :transport → :core:runtime / :core:storage → :core:protocol
-```
-
-详细模块职责、依赖红线与设计决策见 [`docs/architecture.md`](docs/architecture.md)。
-
-## 快速开始
-
-### 不接手机，30 秒跑通
+在仓库根目录执行：
 
 ```bash
 cd packages/phonebridge-mcp
 npm install
 npm run build
-npm run mock:dev    # 起模拟手机：127.0.0.1:8787，演示数据 mock-root
-npm run smoke       # 端到端验收（自起 mock 手机 + 真实 MCP stdio 客户端，95 项断言）
 ```
 
-模拟手机实现了同一份协议（配对、索引、zip、收件箱、写入审批、审计、快照、操控），`--pair-mode approve|deny|manual`、`--writes on|off` 等参数可切换行为。
+构建产物为 `packages/phonebridge-mcp/dist/index.js`。MCP 宿主会自动启动它，**不需要手动运行 `npm start`**。
 
-### 接真机
+### 2. 安装并设置手机 App
 
-1. **装手机 App**
-   - Android：`cd android && ./gradlew assembleDebug`，产物 `android/app/build/outputs/apk/debug/app-debug.apk`。
-   - HarmonyOS：`cd harmony`，用 DevEco 的 hvigor 构建 HAP（命令见 [`docs/setup.md`](docs/setup.md)）。
-2. **手机启动服务**：App 里「＋ 添加目录」选定要共享的文件夹 →「启动服务」。通知栏出现常驻通知，可随时「断开连接」。
-3. **电脑配置 MCP 宿主**：在 MCP 配置里加上：
+#### Android
 
-   ```json
-   {
-     "mcpServers": {
-       "phone": {
-         "command": "node",
-         "args": ["/path/to/PhoneBridge/packages/phonebridge-mcp/dist/index.js"]
-       }
-     }
-   }
-   ```
+需要 JDK 17+ 和 Android SDK：
 
-4. **配对**：让 Agent 调 `phonebridge_status`（返回 `pairing_required`）→ `phonebridge_pair` → 手机弹窗显示 6 位核对码 → 核对一致点「允许并记住」。令牌自动保存到 `~/.phonebridge/config.json`，无需手工复制。
+```bash
+cd android
+./gradlew assembleDebug
+```
 
-手机和电脑在同一 Wi-Fi/热点下可直接连；跨网段时电脑端会自动尝试 BLE 会合与 Wi-Fi P2P。完整配置、发现顺序、环境变量与 WorkBuddy 接入步骤见 [`docs/setup.md`](docs/setup.md)。
+安装 `android/app/build/outputs/apk/debug/app-debug.apk`，也可以在已连接 ADB 时执行：
 
-## 能力一览
+```bash
+adb install android/app/build/outputs/apk/debug/app-debug.apk
+```
 
-| 分组 | 工具 | 要点 |
-|---|---|---|
-| 状态与配对 | `status` `pair` | 能力探测、多设备切换、弹窗配对 |
-| 浏览与搜索 | `list_dir` `stat` `search` `recent` `tree` `thumbnail` | 手机端索引优先，支持类型/时间/大小过滤与排序 |
-| 读取与传输 | `read_text` `fetch` `fetch_many` | 编码自动识别与行范围；流式落盘、`ifChanged` 增量、zip 批量、sha256 |
-| 收件箱 | `inbox` | 手机任意 App「分享到 PhoneBridge」→ `/inbox` |
-| 写入与审计 | `push` `mkdir` `move` `delete` `audit` | 默认关闭、按根授权、逐次手机审批、回收站、审计日志 |
-| 界面快照与操控 | `screen` `screen_session` `control` `control_batch` `automate` | UI 树 + 截图；语义目标、条件等待、常驻感知；操控仅 Android |
+打开 PhoneBridge：
 
-完整参数说明、编排语义与示例见 [`docs/tools.md`](docs/tools.md)，协议端点见 [`docs/protocol.md`](docs/protocol.md)。
+1. 点「＋ 添加目录」，通过系统文件选择器授权要共享的文件夹。
+2. 按需开启「实时投屏」「界面快照（无障碍）」「允许电脑操控」。只传文件时无需开启这些权限。
+3. 点「启动服务」。看到常驻通知即表示服务正在运行。
 
-## 安全模型
+#### HarmonyOS NEXT
 
-- **只暴露选定目录**：App 里通过系统文件选择器授权的文件夹，每个是一个虚拟根（最多 20 个）；范围外路径一律不可达。
-- **配对**：P-256 ECDH → HKDF → AES-GCM 下发设备令牌，手机弹窗核对 6 位码；支持多设备凭据，可单独解除某台电脑。
-- **传输**：局域网明文 HTTP + Bearer 令牌，**仅适合可信局域网，不要在公共 Wi-Fi 使用**；TLS 在路线图 P1。
-- **写入**：默认关闭；Android 按根 `writable` 开关 + 逐次审批，HarmonyOS 每个文件夹独立的 读/写 权限档位（允许 / 询问 / 禁止）；删除移入 `.phonebridge-trash/`，不直接擦除。
+使用 DevEco Studio 构建并签名安装 HAP，命令行构建方式见 [`docs/setup.md`](docs/setup.md#手机端harmonyos-next)。打开 App 后添加可访问文件夹、设置读写权限并启动服务。
 
-## 当前限制摘要
+> 手机和电脑先连接同一个可信 Wi-Fi，或让电脑连接手机热点。不要在公共 Wi-Fi 下使用。
 
-- 链路是明文 HTTP + Bearer，仅可信局域网；TLS / mDNS / 扫码配对未实现（P1）。
-- HarmonyOS 不提供 UI 树与手势注入（三方应用无对应系统 API）：`/v1/screen` 仅截图，`capabilities.control=false`。
-- BLE 会合与 Wi-Fi P2P 的**真机联通尚未实测**（开发机无蓝牙；P2P 仅单机辅助脚本验证）；PC 侧 P2P 仅 Windows。
-- Android 端手势注入、M2/M3 写入等功能只在模拟器 / mock 上验证过，真实手势待真机确认。
-- 常驻感知是电脑端轮询 + diff，不是视频流，也无法检测手机本地真实触摸。
+### 3. 把 MCP 服务添加到 Agent 宿主
 
-完整清单与验证状态（哪些跑过、哪些只是编译通过）见 [`docs/limitations.md`](docs/limitations.md)，路线图也在其中。
+将下面配置加入宿主的 MCP 配置，并把路径改为本机 `dist/index.js` 的**绝对路径**：
 
-## 文档
+```json
+{
+  "mcpServers": {
+    "phone": {
+      "command": "node",
+      "args": ["C:/path/to/phonebridge/packages/phonebridge-mcp/dist/index.js"]
+    }
+  }
+}
+```
 
-| 文档 | 内容 |
+**WorkBuddy 用户：**
+
+1. 配置写入 `C:\Users\<你的用户名>\.workbuddy\mcp.json`；已有其他 MCP 服务时，只合并 `mcpServers.phone`，不要覆盖整个文件。
+2. 打开「连接器管理 → 自定义连接器」，找到 `phone` 并点「信任」。看不到时重启 WorkBuddy。
+3. 如果提示找不到 `node`，把 `command` 改为 `node.exe` 的绝对路径。
+
+其他 MCP 宿主按各自的配置入口添加上述服务。
+
+### 4. 配对手机与电脑
+
+在 Agent 中依次输入：
+
+```text
+检查手机连接状态
+配对手机
+```
+
+也可以直接调用 `phonebridge_status` 和 `phonebridge_pair`。首次配对时：
+
+1. 电脑自动发现手机并发起请求。
+2. 手机弹窗显示电脑名称和 6 位核对码。
+3. 确认手机与电脑显示的核对码一致，在手机上点「允许并记住」。
+4. 再次检查状态，能看到设备信息和共享目录即连接成功。
+
+配对凭据自动保存在 `~/.phonebridge/config.json`，无需手动复制令牌。手机 App 的「电脑」页面可以解除某台电脑的配对。
+
+## 日常使用：直接对 Agent 说
+
+连接成功后，不需要记工具名。下面是常用说法：
+
+| 需求 | 可以直接这样说 |
 |---|---|
-| [`docs/protocol.md`](docs/protocol.md) | 协议 v0.3 规范：`/v1` 路由、鉴权、错误码、配对、审批、BLE/P2P |
-| [`docs/architecture.md`](docs/architecture.md) | Android 7 模块拆分、依赖规则、线程模型、设计决策与验证记录 |
-| [`docs/setup.md`](docs/setup.md) | 安装与接入：MCP 配置、配对、发现顺序、环境变量、手机端构建与使用 |
-| [`docs/tools.md`](docs/tools.md) | 22 个 MCP 工具参考、操控与编排语义、JSON 示例 |
-| [`docs/limitations.md`](docs/limitations.md) | 当前限制、验证状态、路线图 |
-| [`harmony/README.md`](harmony/README.md) | HarmonyOS 端实现细节与差异 |
-| [`AGENTS.md`](AGENTS.md) | 面向在本仓库工作的 Agent / 开发者的约定与命令 |
-| [`docs/product-plan.html`](docs/product-plan.html) / [`docs/ui-redesign.html`](docs/ui-redesign.html) | 产品体验规划 / 手机端 UI 交互原型 |
+| 查看共享内容 | 「看看手机共享了哪些目录。」 |
+| 找文件 | 「找找手机里最近下载的 PDF。」 |
+| 查看目录 | 「列出手机 Download 目录里的文件。」 |
+| 读取文本 | 「读取手机上的 notes.txt，总结重点。」 |
+| 下载到电脑 | 「把手机里这 10 张照片下载到当前项目，再整理成图集。」 |
+| 批量取文件 | 「把昨天收到的文档批量取到电脑，保留原文件名。」 |
+| 取分享内容 | 「看看手机收件箱，把新分享的文件取到电脑。」 |
+| 写回手机 | 「把生成好的报告推送到手机 Documents 目录。」 |
+| 投屏 | 「打开手机实时投屏。」 |
+| Android 操控 | 「打开手机设置，帮我找到蓝牙页面。」 |
+
+文件下载后，Agent 会获得电脑上的本地路径，再继续读取、转换或分析，不会把大文件内容直接塞进对话上下文。
+
+## 常用功能教程
+
+### 从手机任意 App 收文件
+
+1. 在手机其他 App 中选择「分享 → PhoneBridge」。
+2. 文件进入 PhoneBridge 的 `/inbox` 收件箱，无需提前共享整个目录。
+3. 对 Agent 说：「检查手机收件箱，把新文件取到电脑。」
+
+### 把电脑生成的文件写回手机
+
+1. 在 PhoneBridge 的共享目录设置中，允许目标目录写入。
+2. 对 Agent 说：「把这个 PDF 推送到手机 Documents 目录。」
+3. 在手机的确认弹窗或通知中批准本次操作。
+
+写入默认关闭；拒绝或超时不会改变手机文件。删除内容会进入 `.phonebridge-trash/`，不会直接擦除。
+
+### 实时投屏
+
+1. 在手机 App 设置中允许「实时投屏」。
+2. 对 Agent 说：「打开投屏。」
+3. 首次启动时按系统提示授予屏幕采集权限。
+4. Agent 返回预览地址后，在右侧网页预览中查看画面；需要结束时说「关闭投屏」。
+
+预览需要支持 WebCodecs 的新版 Chromium 内核。当前无音频、不录像。Android 可在额外授权后从预览画面操控手机；HarmonyOS 只能观看。
+
+### 让 Agent 操作 Android 手机
+
+1. 在 App 中打开「界面快照（无障碍）」，跳转系统设置并启用「PhoneBridge 界面与操控」。
+2. 返回 App，单独打开「允许电脑操控」并启动服务。
+3. 对 Agent 描述目标，例如：「打开系统设置，进入已连接设备页面。」
+
+建议安装配套 skill，让 Agent 优先使用短批次操作、减少不必要的截图：
+
+```bash
+node skills/install-skill.mjs
+```
+
+## 连不上时这样排查
+
+1. **先查手机服务**：确认 App 显示已启动，通知栏仍有常驻通知。
+2. **再查网络**：确认手机和电脑在同一可信网络，路由器未启用客户端隔离。
+3. **检查共享范围**：看不到文件时，确认对应文件夹已在 App 中添加；范围外路径不可访问。
+4. **重新检查状态**：让 Agent 调用 `phonebridge_status`；若提示 `pairing_required`，重新配对。
+5. **写入被拒绝**：检查目录是否可写，并在 60 秒内完成手机审批。
+6. **自动发现失败**：可设置 `PHONEBRIDGE_URL=http://<手机IP>:8787` 跳过发现，直接连接。
+7. **投屏或操控不可用**：分别检查 App 功能开关、系统屏幕采集授权、无障碍权限和「允许电脑操控」。
+
+完整的环境变量、发现顺序和手机端设置见 [`docs/setup.md`](docs/setup.md)。
+
+## 平台差异与当前限制
+
+| 功能 | Android | HarmonyOS NEXT |
+|---|---|---|
+| 文件浏览、搜索、下载、收件箱 | 支持 | 支持 |
+| 授权写入、回收站、审计 | 支持 | 支持 |
+| 截屏与缩略图 | 支持 | 支持 |
+| 实时 H.264 投屏 | 支持 | 已实现，真实视频流待设备验证 |
+| 无障碍 UI 树 | 支持 | 不支持，系统 API 限制 |
+| 点击、滑动、输入等操控 | 支持，真实手势仍待更多真机验证 | 不支持，系统 API 限制 |
+
+- 链路使用局域网明文 HTTP + Bearer 令牌，**仅适合可信局域网**。
+- 只暴露 App 中明确授权的目录；写操作默认关闭，删除进入回收站。
+- BLE 会合与 Wi-Fi P2P 尚未完成真机联通验证；日常优先使用同一 Wi-Fi 或手机热点。
+- 完整验证状态和限制见 [`docs/limitations.md`](docs/limitations.md)。
+
+## 开发与文档
+
+没有真机时，可以启动模拟手机体验协议和工具：
+
+```bash
+cd packages/phonebridge-mcp
+npm install
+npm run build
+npm run mock:dev
+```
+
+另开终端执行 `npm run smoke` 可运行端到端验收。模拟手机使用 `127.0.0.1:8787` 和仓库内置演示数据。
+
+| 文档 | 用途 |
+|---|---|
+| [`docs/setup.md`](docs/setup.md) | 详细安装、MCP 配置、配对、权限与排错 |
+| [`docs/tools.md`](docs/tools.md) | 25 个 MCP 工具的参数和调用示例 |
+| [`docs/limitations.md`](docs/limitations.md) | 平台限制、验证状态与路线图 |
+| [`docs/architecture.md`](docs/architecture.md) | 面向贡献者的模块划分与设计说明 |
+| [`docs/protocol.md`](docs/protocol.md) | HTTP `/v1` 协议规范 |
+| [`AGENTS.md`](AGENTS.md) | 仓库开发约定、测试命令与同步要求 |
+
+许可证：MIT。

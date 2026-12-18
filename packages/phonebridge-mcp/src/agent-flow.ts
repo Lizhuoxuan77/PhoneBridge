@@ -35,6 +35,8 @@ export interface FlowCondition {
   absent?: boolean;
   /** Number of consecutive matching, semantically identical samples (stable=true means 2). */
   stableFrames?: number;
+  /** Fail a target-only wait early when neither the tree nor accessibility events progress. 0 disables. */
+  idleTimeoutMs?: number;
 }
 
 export interface AgentFlowStep {
@@ -46,6 +48,7 @@ export interface AgentFlowStep {
   stable?: boolean;
   absent?: boolean;
   stableFrames?: number;
+  idleTimeoutMs?: number;
   /** Optional condition to wait for after a control action. */
   waitFor?: FlowCondition;
   /** waitFor timeout; for assert: bounded window in which the condition may still become true (default 300ms). */
@@ -57,6 +60,8 @@ export interface AgentFlowStep {
   durationMs?: number;
   key?: "back" | "home" | "recents" | "notifications" | "quick_settings";
   text?: string;
+  /** set_text result confirmation through the accessibility tree (default auto). */
+  verify?: "auto" | "none";
   /** Marks an externally visible/non-idempotent action. The runner never auto-retries it. */
   commit?: boolean;
 }
@@ -111,6 +116,7 @@ function conditionFromStep(step: AgentFlowStep): FlowCondition {
     stable: step.stable,
     absent: step.absent,
     stableFrames: step.stableFrames,
+    idleTimeoutMs: step.idleTimeoutMs,
   };
 }
 
@@ -137,6 +143,11 @@ export function validateFlowCondition(condition: FlowCondition, prefix = "condit
   if (stableFrames !== undefined && (!Number.isInteger(stableFrames) || stableFrames < 1 || stableFrames > 20)) {
     throw new PhoneBridgeError("bad_request", prefix + ".stableFrames must be an integer between 1 and 20");
   }
+  const idleTimeoutMs = condition.idleTimeoutMs;
+  if (idleTimeoutMs !== undefined && (!Number.isInteger(idleTimeoutMs) ||
+      (idleTimeoutMs !== 0 && (idleTimeoutMs < 50 || idleTimeoutMs > 30_000)))) {
+    throw new PhoneBridgeError("bad_request", prefix + ".idleTimeoutMs must be 0 or an integer between 50 and 30000");
+  }
 }
 
 export function validateAgentFlowInput(input: AgentFlowInput): void {
@@ -155,15 +166,18 @@ export function validateAgentFlowInput(input: AgentFlowInput): void {
       if (step.waitFor) throw new PhoneBridgeError("bad_request", prefix + ".waitFor is only valid after a control action");
       const condition = conditionFromStep(step);
       validateFlowCondition(condition, prefix);
-      if (step.action === "assert" && (step.stable || step.stableFrames !== undefined)) {
-        throw new PhoneBridgeError("bad_request", prefix + ": stable/stableFrames are only valid for wait_for");
+      if (step.action === "assert" && (step.stable || step.stableFrames !== undefined || step.idleTimeoutMs !== undefined)) {
+        throw new PhoneBridgeError("bad_request", prefix + ": stable/stableFrames/idleTimeoutMs are only valid for wait_for");
       }
       if (step.commit) throw new PhoneBridgeError("bad_request", prefix + ": commit is only valid for control actions");
       continue;
     }
     if (step.packageName !== undefined || step.activity !== undefined || step.activitySuffix !== undefined ||
-        step.stable !== undefined || step.absent !== undefined || step.stableFrames !== undefined) {
+        step.stable !== undefined || step.absent !== undefined || step.stableFrames !== undefined || step.idleTimeoutMs !== undefined) {
       throw new PhoneBridgeError("bad_request", prefix + ": condition fields require action=wait_for/assert; use waitFor after a control action");
+    }
+    if (step.verify !== undefined && step.action !== "set_text") {
+      throw new PhoneBridgeError("bad_request", prefix + ": verify is only valid for action=set_text");
     }
     if (step.action === "tap" || step.action === "long_press") {
       const hasCoordinates = step.x !== undefined || step.y !== undefined;
@@ -348,6 +362,18 @@ const DEFAULT_FINAL_SETTLE_MS = 800;
  * after it races the phone and reports a false assertion_failed.
  */
 const DEFAULT_ASSERT_SETTLE_MS = 300;
+/** Target-only waits stop early after this much completely idle UI time; foreground transitions still use timeoutMs. */
+const DEFAULT_WAIT_IDLE_MS = 1_000;
+
+interface FlowActionResult {
+  step: number;
+  action: "set_text";
+  verification: {
+    status: "verified" | "unverified";
+    channel: "accessibility";
+    fallback?: "screenshot";
+  };
+}
 
 /** Execute a complete UI plan inside the MCP process without per-action model turns. */
 export async function runAgentFlow(
@@ -372,6 +398,8 @@ export async function runAgentFlow(
   let observationFresh = false;
   let completed = 0;
   let executed = 0;
+  const actionResults: FlowActionResult[] = [];
+  let visualConfirmation: { reason: "text_not_exposed"; setTextStep: number } | undefined;
   const wantsFinalObservation = input.returnScreen === "final" || input.returnSnapshot !== "none";
   const settleBudgetMs = input.finalSettleMs ?? DEFAULT_FINAL_SETTLE_MS;
   // Semantic tree captured right before the latest control action. The final quiet-wait
@@ -406,10 +434,20 @@ export async function runAgentFlow(
     effectiveMaxNodes = wanted;
     return capture(false);
   };
+  const currentSnapshot = async (): Promise<ScreenSnapshot> => {
+    const snapshot = observationFresh && lastSnapshot ? lastSnapshot : await capture(false);
+    return snapshot.nodesTruncated ? captureComplete(snapshot) : snapshot;
+  };
 
   const waitFor = async (condition: FlowCondition, timeoutMs?: number): Promise<ScreenSnapshot> => {
     const deadline = Math.min(globalDeadline, Date.now() + (timeoutMs ?? 5_000));
     const requiredFrames = condition.stableFrames ?? (condition.stable ? 2 : 1);
+    const targetOnly = condition.target !== undefined && condition.packageName === undefined &&
+      condition.activity === undefined && condition.activitySuffix === undefined;
+    const idleBudgetMs = targetOnly ? condition.idleTimeoutMs ?? DEFAULT_WAIT_IDLE_MS : 0;
+    let lastProgressAtMs = Date.now();
+    let previousSignature: string | null = null;
+    let previousEventCount: number | undefined;
     let previousMatchSignature: string | null = null;
     let matchingFrames = 0;
     let firstEventCount: number | undefined;
@@ -417,12 +455,19 @@ export async function runAgentFlow(
     for (;;) {
       let snapshot = await capture(false);
       if (snapshot.nodesTruncated) snapshot = await captureComplete(snapshot);
+      const signature = semanticSignature(snapshot);
+      const eventCount = snapshot.uiEvents?.count;
+      if ((previousSignature !== null && signature !== previousSignature) ||
+          (previousEventCount !== undefined && eventCount !== undefined && eventCount > previousEventCount)) {
+        lastProgressAtMs = Date.now();
+      }
+      previousSignature = signature;
+      previousEventCount = eventCount;
       if (snapshot.uiEvents) {
         if (firstEventCount === undefined) firstEventCount = snapshot.uiEvents.count;
         lastEvents = snapshot.uiEvents;
       }
       if (conditionMatches(snapshot, condition)) {
-        const signature = semanticSignature(snapshot);
         matchingFrames = signature === previousMatchSignature ? matchingFrames + 1 : 1;
         previousMatchSignature = signature;
         if (matchingFrames >= requiredFrames) return snapshot;
@@ -430,15 +475,22 @@ export async function runAgentFlow(
         previousMatchSignature = null;
         matchingFrames = 0;
       }
-      if (Date.now() >= deadline) {
+      const idleMs = Date.now() - lastProgressAtMs;
+      const idleExpired = idleBudgetMs > 0 && idleMs >= idleBudgetMs;
+      if (Date.now() >= deadline || idleExpired) {
         const budget = timeoutMs ?? 5_000;
         throw new PhoneBridgeError(
           "wait_timeout",
-          "condition was not met within " + budget + "ms: " + JSON.stringify(condition) +
+          (idleExpired
+            ? "condition made no UI progress for " + idleMs + "ms (idleTimeoutMs=" + idleBudgetMs + ")"
+            : "condition was not met within " + budget + "ms") + ": " + JSON.stringify(condition) +
             describeWaitMiss(snapshot, condition) + describeUiEventActivity(firstEventCount, lastEvents),
         );
       }
-      await pause(Math.max(0, Math.min(pollMs, deadline - Date.now())));
+      const nextDeadline = idleBudgetMs > 0
+        ? Math.min(deadline, lastProgressAtMs + idleBudgetMs)
+        : deadline;
+      await pause(Math.max(0, Math.min(pollMs, nextDeadline - Date.now())));
     }
   };
 
@@ -461,21 +513,39 @@ export async function runAgentFlow(
         // previous step may still be rendering, so a single immediate sample races the UI tree.
         const budgetMs = step.timeoutMs ?? DEFAULT_ASSERT_SETTLE_MS;
         const assertDeadline = Math.min(globalDeadline, Date.now() + budgetMs);
+        let firstAssertSample = true;
         for (;;) {
-          let snapshot = await capture(false);
+          let snapshot = firstAssertSample && observationFresh && lastSnapshot ? lastSnapshot : await capture(false);
+          firstAssertSample = false;
           if (snapshot.nodesTruncated) snapshot = await captureComplete(snapshot);
-          if (conditionMatches(snapshot, condition)) break;
+          if (conditionMatches(snapshot, condition)) {
+            const lastWrite = actionResults.at(-1);
+            if (lastWrite && condition.target?.text !== undefined && input.steps[lastWrite.step]?.text === condition.target.text) {
+              lastWrite.verification.status = "verified";
+              delete lastWrite.verification.fallback;
+            }
+            break;
+          }
           if (Date.now() >= assertDeadline) {
             const hint = snapshot.nodesTruncated
               ? ` (UI tree still truncated: ${snapshot.nodes.length} of ${snapshot.nodeCount} nodes returned; raise maxNodes)`
               : "";
+            const lastWrite = actionResults.at(-1);
+            const textNotExposed = condition.target?.text !== undefined && lastWrite !== undefined &&
+              input.steps[lastWrite.step]?.text === condition.target.text &&
+              (condition.target.editable === true || hasEditableNearMiss(snapshot, condition.target));
+            if (textNotExposed) {
+              visualConfirmation = { reason: "text_not_exposed", setTextStep: lastWrite.step };
+              lastWrite.verification.status = "unverified";
+              lastWrite.verification.fallback = "screenshot";
+            }
             throw new PhoneBridgeError(
-              "assertion_failed",
-              "screen assertion failed" + hint + ": " + JSON.stringify(condition) +
+              textNotExposed ? "confirmation_required" : "assertion_failed",
+              (textNotExposed ? "text input needs visual confirmation" : "screen assertion failed") + hint + ": " + JSON.stringify(condition) +
                 ` (foreground ${snapshot.packageName}/${snapshot.activity ?? ""})` +
                 describeWaitMiss(snapshot, condition) +
                 (condition.target && (condition.target.editable === true || hasEditableNearMiss(snapshot, condition.target))
-                  ? "; hint: editable text can lag ACTION_SET_TEXT or may not be exposed as text — assert a stable node (recipient/title) or use wait_for"
+                  ? "; hint: editable text can lag ACTION_SET_TEXT or may not be exposed as text — use the attached screenshot before any commit"
                   : ""),
             );
           }
@@ -483,7 +553,7 @@ export async function runAgentFlow(
         }
       } else {
         if (step.target) {
-          const snapshot = await capture(false);
+          const snapshot = await currentSnapshot();
           let node: ScreenNode;
           try {
             node = resolveUniqueTarget(snapshot, step.target);
@@ -533,13 +603,29 @@ export async function runAgentFlow(
         }
         executed++;
         if (step.waitFor) await waitFor(step.waitFor, step.timeoutMs);
+        if (step.action === "set_text" && step.verify !== "none") {
+          if (!step.waitFor) await pause(pollMs);
+          const snapshot = await currentSnapshot();
+          const verified = step.target
+            ? matchingNodes(snapshot, { ...step.target, text: step.text! }).length > 0
+            : snapshot.nodes.some((node) => node.editable === true && node.focused === true && node.text === step.text);
+          actionResults.push({
+            step: index,
+            action: "set_text",
+            verification: {
+              status: verified ? "verified" : "unverified",
+              channel: "accessibility",
+              ...(verified ? {} : { fallback: "screenshot" as const }),
+            },
+          });
+        }
       }
       completed++;
     } catch (err) {
       const error = errorInfo(err);
       let screenError: { code: string; message: string } | undefined;
       try {
-        await capture(input.returnScreen === "on_error" || input.returnScreen === "final");
+        await capture(error.code === "confirmation_required" || input.returnScreen === "on_error" || input.returnScreen === "final");
       } catch (captureErr) {
         screenError = errorInfo(captureErr);
       }
@@ -552,6 +638,8 @@ export async function runAgentFlow(
         failedStep: { index, action: step.action },
         cancelled: ["batch_cancelled", "plan_stale", "session_stopped"].includes(error.code),
         error,
+        ...(actionResults.length > 0 ? { actions: actionResults } : {}),
+        ...(visualConfirmation ? { confirmation: { status: "required", channel: "screenshot", ...visualConfirmation } } : {}),
         final: finalSummary(lastSnapshot),
         screen: lastSnapshot,
         screenError,
@@ -603,6 +691,9 @@ export async function runAgentFlow(
           if (previousSignature !== null && signature === previousSignature) {
             quiet = true;
             if (changed) break;
+            // Two identical trees plus no accessibility activity is enough evidence that
+            // waiting out the remaining budget cannot reveal a transition.
+            if (baselineEventCount !== null && snapshot.uiEvents && eventsSinceAction === 0) break;
           }
           previousSignature = signature;
           const remaining = deadline - Date.now();
@@ -665,6 +756,7 @@ export async function runAgentFlow(
     executed,
     failedStep: null,
     cancelled: false,
+    ...(actionResults.length > 0 ? { actions: actionResults } : {}),
     final: finalSummary(lastSnapshot),
     screen: input.returnSnapshot === "none" && input.returnScreen === "never" ? null : lastSnapshot,
     screenError,

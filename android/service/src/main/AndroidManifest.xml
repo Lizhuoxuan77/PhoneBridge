@@ -7,6 +7,11 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice"
             android:stopWithTask="false" />
+        <service
+            android:name="dev.phonebridge.service.CastService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection"
+            android:stopWithTask="false" />
         <receiver
             android:name="dev.phonebridge.service.PairingActionReceiver"
             android:exported="false" />

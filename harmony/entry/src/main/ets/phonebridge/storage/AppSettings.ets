@@ -9,6 +9,7 @@ const KEY_DEVICE_ID: string = 'device_id';
 const KEY_PAIRED_DEVICES: string = 'paired_devices';
 const KEY_SHARED_ROOTS: string = 'shared_roots_v1';
 const KEY_INDEX: string = 'index_enabled';
+const KEY_CAST: string = 'cast_enabled';
 const KEY_TEMP_UNTIL: string = 'temp_share_until';
 
 function randomHex(bytes: number): string {
@@ -81,6 +82,16 @@ export class AppSettings {
 
   setIndexEnabled(enabled: boolean): void {
     this.prefs.putSync(KEY_INDEX, enabled);
+    this.flushQuietly();
+  }
+
+  /** 是否允许 MCP 请求实时投屏；每次采集仍由 cast_start 和系统授权触发 */
+  castEnabled(): boolean {
+    return this.prefs.getSync(KEY_CAST, false) as boolean;
+  }
+
+  setCastEnabled(enabled: boolean): void {
+    this.prefs.putSync(KEY_CAST, enabled);
     this.flushQuietly();
   }
 

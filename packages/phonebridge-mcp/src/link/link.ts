@@ -50,6 +50,8 @@ export interface PhoneCapabilities {
   screen?: boolean;
   /** Android 无障碍远程操控能力（POST /v1/control）。 */
   control?: boolean;
+  /** 连续 H.264 屏幕采集与编码能力（GET /v1/cast/stream）。 */
+  cast?: boolean;
   textEncodings?: string[];
 }
 
@@ -517,6 +519,31 @@ export class PhoneBridgeClient {
       },
       timeoutMs: 20_000,
     });
+  }
+
+  /** Open the continuous hardware-encoded H.264 stream. The caller owns/aborts the response body. */
+  async castStream(
+    opts: { maxWidth?: number; fps?: number; bitrate?: number },
+    signal: AbortSignal,
+  ): Promise<Response> {
+    const url = this.buildUrl("/v1/cast/stream", {
+      maxWidth: opts.maxWidth,
+      fps: opts.fps,
+      bitrate: opts.bitrate,
+    });
+    const res = await this.fetchOrThrow(url, { signal });
+    if (!res.ok) throw await this.toError(res);
+    return res;
+  }
+
+  /** Explicitly stop phone-side capture; closing the HTTP body remains a fallback. */
+  async castStop(): Promise<void> {
+    const res = await this.fetchOrThrow(this.baseUrl + "/v1/cast/stream", {
+      method: "DELETE",
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) throw await this.toError(res);
+    await res.arrayBuffer();
   }
 
   /** Execute an accessibility control command on the phone (internal transport for phonebridge_control). */

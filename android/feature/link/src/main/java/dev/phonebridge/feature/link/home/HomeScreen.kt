@@ -76,6 +76,7 @@ import dev.phonebridge.runtime.LinkStatus
 import dev.phonebridge.runtime.Net
 import dev.phonebridge.runtime.PermissionGate
 import dev.phonebridge.service.DeviceIdentityProvider
+import dev.phonebridge.service.CastAuthorization
 import dev.phonebridge.service.LinkHost
 import dev.phonebridge.service.LinkService
 import dev.phonebridge.service.ScreenAccessibilityService
@@ -95,7 +96,7 @@ import kotlinx.coroutines.delay
  * the directory picker. All rendering lives in the stateless [HomeScreen].
  */
 @Composable
-fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
+fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner, castRequest: Int = 0) {
     val context = LocalContext.current
     val resolver = context.contentResolver
     val identity = remember { DeviceIdentityProvider.read(resolver) }
@@ -115,6 +116,7 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
     var indexEnabled by remember { mutableStateOf(host.appSettings.indexEnabled) }
     var tempShareActive by remember { mutableStateOf(host.appSettings.tempShareUntilMs > System.currentTimeMillis()) }
     var screenAccessibilityEnabled by remember { mutableStateOf(ScreenAccessibilityService.isEnabled(context)) }
+    var castEnabled by remember { mutableStateOf(host.appSettings.castEnabled) }
 
     DisposableEffect(lifecycleOwner) {
         val listener: (LinkStatus) -> Unit = { status = it }
@@ -135,6 +137,7 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
                     indexEnabled = host.appSettings.indexEnabled
                     tempShareActive = host.appSettings.tempShareUntilMs > System.currentTimeMillis()
                     screenAccessibilityEnabled = ScreenAccessibilityService.isEnabled(context)
+                    castEnabled = host.appSettings.castEnabled
                     pairingState = host.pairing.state()
                     writeState = host.writeApprovals.state()
                     host.pairing.uiVisible = true
@@ -186,6 +189,24 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
             host.linkLog.log("共享目录已更新：共 ${roots.size} 个")
             logText = host.linkLog.text()
         }
+    }
+
+    val castLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            CastAuthorization.startAuthorized(context, result.resultCode, data)
+            Toast.makeText(context, "实时投屏已授权", Toast.LENGTH_SHORT).show()
+        } else {
+            CastAuthorization.cancelAuthorizationRequest()
+            Toast.makeText(context, "未授予实时投屏权限", Toast.LENGTH_SHORT).show()
+        }
+        castEnabled = host.appSettings.castEnabled
+    }
+
+    LaunchedEffect(castRequest) {
+        if (castRequest > 0) castLauncher.launch(CastAuthorization.authorizationIntent(context))
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -242,6 +263,7 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
         indexEnabled = indexEnabled,
         tempShareActive = tempShareActive,
         screenAccessibilityEnabled = screenAccessibilityEnabled,
+        castEnabled = castEnabled,
         onMainClick = {
             if (host.statusStore.snapshot().running) stopLinkService(context) else startLinkService(context)
         },
@@ -279,6 +301,11 @@ fun HomeRoute(host: LinkHost, lifecycleOwner: LifecycleOwner) {
             host.pairing.revoke(clientId)
             logText = host.linkLog.text()
             auditText = auditLines(host)
+        },
+        onCastChange = { checked ->
+            host.appSettings.castEnabled = checked
+            castEnabled = checked
+            if (!checked) CastAuthorization.stopAuthorization(context)
         },
         onControlChange = { checked ->
             if (checked && !ScreenAccessibilityService.isEnabled(context)) {
@@ -365,6 +392,7 @@ fun HomeScreen(
     indexEnabled: Boolean,
     tempShareActive: Boolean,
     screenAccessibilityEnabled: Boolean,
+    castEnabled: Boolean,
     onMainClick: () -> Unit,
     onManageRoots: () -> Unit,
     onCopyToken: () -> Unit,
@@ -374,6 +402,7 @@ fun HomeScreen(
     onDiagnosticsActiveChange: (Boolean) -> Unit,
     onRemoveRoot: (SharedRootSpec) -> Unit,
     onRevokeDevice: (String) -> Unit,
+    onCastChange: (Boolean) -> Unit,
     onControlChange: (Boolean) -> Unit,
     onWritesChange: (Boolean) -> Unit,
     onIndexChange: (Boolean) -> Unit,
@@ -415,6 +444,7 @@ fun HomeScreen(
                 HomeTab.Settings -> SettingsTab(
                     writesEnabled = writesEnabled, controlEnabled = controlEnabled, indexEnabled = indexEnabled,
                     tempShareActive = tempShareActive, screenAccessibilityEnabled = screenAccessibilityEnabled,
+                    castEnabled = castEnabled, onCastChange = onCastChange,
                     onControlChange = onControlChange, onWritesChange = onWritesChange, onIndexChange = onIndexChange,
                     onTempShare = onTempShare,
                     onOpenDeveloper = { developerVisible = true; onDiagnosticsActiveChange(true) },
@@ -629,6 +659,8 @@ private fun SettingsTab(
     indexEnabled: Boolean,
     tempShareActive: Boolean,
     screenAccessibilityEnabled: Boolean,
+    castEnabled: Boolean,
+    onCastChange: (Boolean) -> Unit,
     onControlChange: (Boolean) -> Unit,
     onWritesChange: (Boolean) -> Unit,
     onIndexChange: (Boolean) -> Unit,
@@ -637,7 +669,19 @@ private fun SettingsTab(
 ) {
     TabColumn {
         TabTitle(title = "设置", modifier = Modifier.padding(bottom = 2.dp))
-        AccessSection(writesEnabled, controlEnabled, indexEnabled, tempShareActive, screenAccessibilityEnabled, onControlChange, onWritesChange, onIndexChange, onTempShare)
+        AccessSection(
+            writesEnabled = writesEnabled,
+            controlEnabled = controlEnabled,
+            indexEnabled = indexEnabled,
+            tempShareActive = tempShareActive,
+            screenAccessibilityEnabled = screenAccessibilityEnabled,
+            castEnabled = castEnabled,
+            onCastChange = onCastChange,
+            onControlChange = onControlChange,
+            onWritesChange = onWritesChange,
+            onIndexChange = onIndexChange,
+            onTempShare = onTempShare,
+        )
         DeveloperEntry(onOpenDeveloper)
     }
 }
@@ -879,6 +923,8 @@ private fun AccessSection(
     indexEnabled: Boolean,
     tempShareActive: Boolean,
     screenAccessibilityEnabled: Boolean,
+    castEnabled: Boolean,
+    onCastChange: (Boolean) -> Unit,
     onControlChange: (Boolean) -> Unit,
     onWritesChange: (Boolean) -> Unit,
     onIndexChange: (Boolean) -> Unit,
@@ -891,6 +937,18 @@ private fun AccessSection(
     )
     PbCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = "实时投屏", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    text = if (castEnabled) "允许 MCP 请求投屏；每次开始仍需系统授权" else "关闭后 MCP 无法请求投屏",
+                    modifier = Modifier.padding(top = 2.dp),
+                    color = Pb.Faint,
+                    fontSize = 12.sp,
+                )
+            }
+            Switch(checked = castEnabled, onCheckedChange = onCastChange)
+        }
+        Row(modifier = Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = "允许电脑操控", color = Pb.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 Text(

@@ -1,0 +1,6 @@
+{
+  "name": "libphonebridge_cast.so",
+  "version": "1.0.0",
+  "description": "PhoneBridge continuous H.264 screen capture native API",
+  "types": "index.d.ts"
+}

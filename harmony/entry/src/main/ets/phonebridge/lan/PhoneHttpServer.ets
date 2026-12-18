@@ -12,6 +12,7 @@ import {
 import { ProtocolError } from '../protocol/ProtocolError';
 import { decodeUtf8, encodeUtf8 } from '../protocol/Utf8';
 import { ServedRoot } from '../protocol/Types';
+import { CastSession, CastStreamSpec, encodeCastFrame } from '../protocol/CastProtocol';
 
 const MAX_HEAD_BYTES: number = 16384;
 const MAX_REQUEST_BODY_BYTES: number = 67174400;
@@ -95,6 +96,7 @@ export class PhoneHttpServer {
   private rebinding: boolean = false;
   private boundPort: number = 0;
   private onState: HttpStateFn | null = null;
+  private activeCast: CastSession | null = null;
 
   constructor(log: LogFn) {
     this.log = log;
@@ -173,6 +175,8 @@ export class PhoneHttpServer {
 
   stop(): void {
     this.running = false;
+    this.activeCast?.close();
+    this.activeCast = null;
     const srv = this.server;
     this.server = null;
     this.router = null;
@@ -275,6 +279,10 @@ export class PhoneHttpServer {
   }
 
   private async writeResponse(conn: socket.TCPSocketConnection, resp: HttpResponse): Promise<void> {
+    if (resp.cast !== null) {
+      await this.writeCastResponse(conn, resp.cast, resp.headers);
+      return;
+    }
     const headers = resp.headers;
     if (resp.body !== null) {
       headers.set('Content-Length', String(resp.body.length));
@@ -304,6 +312,65 @@ export class PhoneHttpServer {
       await this.streamFile(conn, spec);
     }
     await this.closeQuietly(conn);
+  }
+
+  private async writeCastResponse(conn: socket.TCPSocketConnection, spec: CastStreamSpec,
+    headers: Map<string, string>): Promise<void> {
+    if (this.activeCast !== null) {
+      await this.writeResponse(conn, jsonErrorResponse(409, 'cast_busy', 'another cast is already active'));
+      return;
+    }
+    let session: CastSession | null = null;
+    let sequence = 0;
+    let chain: Promise<void> = Promise.resolve();
+    try {
+      session = spec.handler.open(spec.config, (packet) => {
+        chain = chain.then(async () => {
+          if (session === null) {
+            return;
+          }
+          const bytes = encodeCastFrame(packet, sequence++);
+          const exact = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          const ok = await this.sendQuietly(conn, exact as ArrayBuffer);
+          if (!ok) {
+            session?.close();
+          }
+        });
+      });
+      this.activeCast = session;
+      headers.set('Connection', 'close');
+      let head = 'HTTP/1.1 200 OK\r\n';
+      headers.forEach((value: string, key: string) => {
+        head += key + ': ' + value + '\r\n';
+      });
+      head += '\r\n';
+      const headBytes = encodeUtf8(head);
+      const sent = await this.sendQuietly(conn, headBytes.buffer as ArrayBuffer);
+      if (!sent) {
+        session.close();
+      } else {
+        conn.on('close', () => {
+          session?.close();
+        });
+        await session.closed;
+      }
+      await chain;
+      if (session.error !== null) {
+        this.log('投屏中断：' + session.error);
+      }
+    } catch (e) {
+      if (e instanceof ProtocolError) {
+        await this.writeResponse(conn, jsonErrorResponse(e.status, e.code, e.message));
+      } else {
+        await this.writeResponse(conn, jsonErrorResponse(403, 'cast_disabled', errText(e as Object)));
+      }
+    } finally {
+      session?.close();
+      if (this.activeCast === session) {
+        this.activeCast = null;
+      }
+      await this.closeQuietly(conn);
+    }
   }
 
   private async streamFile(conn: socket.TCPSocketConnection, spec: StreamSpec): Promise<void> {

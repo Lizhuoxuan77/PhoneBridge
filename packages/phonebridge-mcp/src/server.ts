@@ -21,6 +21,7 @@ import { decryptSealedToken, pollPairing, requestPairing, type PairingSession, t
 import { joinP2p, releaseP2p } from "./link/p2p.js";
 import { startPairPage, type PairPageHandle } from "./pair-page.js";
 import { AgentSessionManager, validateControlCommand, type AgentControlAction } from "./agent-session.js";
+import { CastManager } from "./cast.js";
 import type { AgentFlowStep } from "./agent-flow.js";
 import { projectScreen, type ProjectedScreenSnapshot, type ScreenViewOptions } from "./agent-screen.js";
 import {
@@ -39,6 +40,7 @@ export const SERVER_VERSION = "0.3.0";
 interface ToolResult {
   [key: string]: unknown;
   content: { type: "text"; text: string }[];
+  structuredContent?: Record<string, unknown>;
   isError?: boolean;
 }
 
@@ -129,6 +131,7 @@ const FLOW_CONDITION_SHAPE = {
   stable: z.boolean().optional().describe("Require two consecutive matching, unchanged UI tree samples"),
   absent: z.boolean().optional().describe("Match target absence instead of presence; requires target"),
   stableFrames: z.number().int().min(1).max(20).optional().describe("Consecutive matching, unchanged samples required (overrides stable)"),
+  idleTimeoutMs: z.number().int().min(0).max(30_000).optional().describe("Target-only wait: stop after this many ms without tree/event progress (default 1000, 0 disables)"),
 };
 const SCREEN_VIEW_SHAPE = {
   clickableOnly: z.boolean().optional().describe("Return only actionable nodes in model output (default false)"),
@@ -148,6 +151,11 @@ const WAIT_CONDITION_SHAPE = {
 };
 const ok = (payload: unknown): ToolResult => ({
   content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+});
+
+const okStructured = (payload: Record<string, unknown>): ToolResult => ({
+  content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+  structuredContent: payload,
 });
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -195,6 +203,16 @@ function hintFor(code: string): string | undefined {
       return "Remote control is off. On an Android phone enable the PhoneBridge accessibility service, then open PhoneBridge → 设置 → 电脑访问权限 → 允许电脑操控, and retry phonebridge_control.";
     case "control_unsupported":
       return "This phone does not support remote gesture injection. phonebridge_control is available on Android only; HarmonyOS can still use phonebridge_screen for screenshots.";
+    case "cast_disabled":
+      return "The phone's 实时投屏 feature switch is off. Enable it in PhoneBridge settings, then retry phonebridge_cast_start; the tool will request system screen-capture consent automatically.";
+    case "cast_denied":
+      return "Screen-capture consent was denied. Ask the user to approve the system prompt, then retry phonebridge_cast_start.";
+    case "cast_timeout":
+      return "Screen-capture consent timed out. Ask the user to open PhoneBridge or the cast-request notification and approve the system prompt, then retry.";
+    case "cast_busy":
+      return "This phone already has an active cast. Stop it before starting another one.";
+    case "cast_unsupported":
+      return "This PhoneBridge app version does not provide continuous H.264 casting. Update the phone app; screenshot polling is not used as a fallback.";
     case "no_focused_input":
       return "No editable input is focused. Use phonebridge_screen to locate the input, call phonebridge_control action=tap on its bounds center, then retry set_text.";
     case "control_failed":
@@ -217,6 +235,8 @@ function hintFor(code: string): string | undefined {
       return "The automation target could not be used safely. Inspect the returned compact screen, add more specific selectors, or choose a visible enabled node.";
     case "wait_timeout":
       return "The awaited condition never matched within the timeout. The message lists what the target looks like now (near matches sharing viewId/text/desc, foreground app, UI events during the wait): if the node is still present with a different desc/text, waiting for it to disappear cannot succeed — wait for the changed field instead, or drop waitFor and confirm from the final screenshot; if no UI events arrived at all, the UI likely never reacted (missed tap or slow app). Control/commit actions were not retried automatically.";
+    case "confirmation_required":
+      return "The text action executed, but its value is not exposed in the accessibility tree. Inspect the attached screenshot before any commit; do not repeat set_text or treat this as evidence of wrong text.";
     case "assertion_failed":
     case "flow_timeout":
       return "The UI did not reach the expected state. Inspect failedStep and the returned compact screen before submitting a revised flow; commit actions are not retried automatically.";
@@ -456,6 +476,27 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
 
   const agentSessions = new AgentSessionManager({
     screen: (device, options) => withLink((link) => link.screen(options), device),
+    control: (device, command) => withLink((link) => link.control(command), device),
+  });
+  const castManager = new CastManager({
+    open: async (options, signal) => withLink(async (link) => {
+      const info = await link.getInfo();
+      if (info.capabilities?.cast !== true) {
+        throw new PhoneBridgeError(
+          "cast_disabled",
+          "continuous H.264 casting is disabled on this phone; enable the 实时投屏 feature switch in the PhoneBridge app",
+          403,
+        );
+      }
+      const response = await link.castStream(options, signal);
+      return {
+        response,
+        deviceName: info.deviceName,
+        platform: info.platform,
+        controlAvailable: info.capabilities?.control === true,
+      };
+    }, options.device),
+    stop: async (device) => withLink((link) => link.castStop(), device),
     control: (device, command) => withLink((link) => link.control(command), device),
   });
   const lastReturnedScreens = new Map<string, ScreenSnapshot>();
@@ -1047,6 +1088,64 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
   );
 
   server.registerTool(
+    "phonebridge_cast_start",
+    {
+      title: "Open a live H.264 phone cast",
+      description:
+        "Start continuous hardware screen capture on the phone and serve a local WebCodecs viewer. Returns viewerUrl; the Agent must immediately present this URL as a web preview so WorkBuddy opens it in the right result pane. This is a real H.264 video stream, not screenshot polling. The phone's 实时投屏 feature switch must be enabled; this tool triggers system consent and waits for the user before streaming. Video frames never enter the model context. Optional control enables tap/swipe/system-key controls on Android only.",
+      inputSchema: {
+        maxWidth: z.number().int().min(320).max(1920).optional().describe("Maximum encoded width in pixels (default 720); height follows screen aspect ratio"),
+        fps: z.number().int().min(1).max(30).optional().describe("Target video frame rate (default 15)"),
+        bitrate: z.number().int().min(250_000).max(12_000_000).optional().describe("H.264 bitrate in bit/s (default 2000000)"),
+        control: z.boolean().optional().describe("Enable viewer tap/swipe/system-key controls (default false); requires the phone's separate control permission"),
+        device: DEVICE_SCHEMA,
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ maxWidth, fps, bitrate, control, device }) => {
+      try {
+        return okStructured(await castManager.start({ maxWidth, fps, bitrate, control, device }));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_cast_status",
+    {
+      title: "Inspect a live phone cast",
+      description: "Read PC-side cast state, frame/byte counters, dimensions and viewerUrl without contacting the phone.",
+      inputSchema: { sessionId: z.string().min(1) },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ sessionId }) => {
+      try {
+        return okStructured(castManager.status(sessionId));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    "phonebridge_cast_stop",
+    {
+      title: "Stop a live phone cast",
+      description: "Abort the phone H.264 stream, close its local viewer sockets and release capture/encoder resources.",
+      inputSchema: { sessionId: z.string().min(1) },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ sessionId }) => {
+      try {
+        return okStructured(await castManager.stop(sessionId));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
     "phonebridge_screen_session",
     {
       title: "Run a persistent screen perception session",
@@ -1105,7 +1204,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
     {
       title: "Run a complete phone UI flow inside MCP",
       description:
-        "Prefer this for multi-step Android UI tasks: submit 1..50 steps and let the MCP process resolve fresh semantic targets, tap/type, wait for conditions and assert state without per-action model turns. Targets match exact viewId/text/desc/hint/pkg/cls plus optional flags; action targets must be unique. wait_for accepts packageName/activity/activitySuffix/target and optional stable=true. Control steps accept waitFor for post-action readiness. set_text with a target focuses the editable node automatically. assert checks state before critical actions and polls for a short bounded window (timeoutMs, default 300ms) before failing, so an assert right after set_text does not race the accessibility refresh; assertion_failed messages describe near-matching nodes like wait_timeout. commit marks an externally visible action explicitly requested by the user; no failed action is automatically retried. returnScreen defaults never; on_error/final attach at most one final screenshot. When the last executed control step had no waitFor and a final screenshot/snapshot is requested, the runner waits for a quiet UI tree (two identical samples) up to finalSettleMs (default 800, 0 disables) and reports finalSettle {quiet, changed, samples, waitedMs}: with a pre-action baseline it only ends early once the tree has changed and become stable, and changed:false means the screen never reacted (slow UI or missed tap) rather than a settled result. When the phone reports accessibility events (Android), finalSettle also carries uiEventsSinceAction (events counted after the action) and, if the tree never changed and no event arrived, noUiEventsSinceAction:true — events are supporting evidence only; the tree comparison stays authoritative. returnSnapshot defaults none; failures include a compact tree plus truncation hints when nodesTruncated. When a check (assert/wait_for/control step) samples a truncated tree, the runner re-samples once with a larger maxNodes before concluding absence. wait_timeout messages describe near-matching nodes (same viewId/text/desc with different state), the foreground app, and whether any accessibility UI events arrived during the wait (Android). Optional sessionId/planRevision/basedOnState provide cancellation and stale-state protection. HarmonyOS returns control_unsupported for control steps.",
+        "Prefer this for multi-step Android UI tasks: submit 1..50 steps and let the MCP process resolve fresh semantic targets, tap/type, wait for conditions and assert state without per-action model turns. Targets match exact viewId/text/desc/hint/pkg/cls plus optional flags; action targets must be unique. wait_for accepts packageName/activity/activitySuffix/target and optional stable=true. Target-only waits stop after 1000ms without tree/event progress by default (idleTimeoutMs adjusts, 0 disables); foreground transitions keep their full timeout. Control steps accept waitFor for post-action readiness. set_text with a target focuses the editable node automatically and reports actions[].verification.status=verified|unverified through the accessibility tree (verify:none skips this sample); unverified means text is not exposed, not that input failed. assert checks state before critical actions and polls for a short bounded window (timeoutMs, default 300ms) before failing, so an assert right after set_text does not race the accessibility refresh. If a just-written value remains unexposed, confirmation_required automatically attaches one screenshot in the same response for visual confirmation before any commit; other assertion_failed messages describe near-matching nodes like wait_timeout. commit marks an externally visible action explicitly requested by the user; no failed action is automatically retried. returnScreen defaults never; on_error/final attach at most one final screenshot. When the last executed control step had no waitFor and a final screenshot/snapshot is requested, the runner waits for a quiet UI tree (two identical samples) up to finalSettleMs (default 800, 0 disables) and reports finalSettle {quiet, changed, samples, waitedMs}: with a pre-action baseline it ends early once the tree has changed and become stable, or when two identical trees have no new accessibility events; changed:false means the screen never reacted (slow UI or missed tap) rather than a settled result. When the phone reports accessibility events (Android), finalSettle also carries uiEventsSinceAction (events counted after the action) and, if the tree never changed and no event arrived, noUiEventsSinceAction:true — events are supporting evidence only; the tree comparison stays authoritative. returnSnapshot defaults none; failures include a compact tree plus truncation hints when nodesTruncated. When a check (assert/wait_for/control step) samples a truncated tree, the runner re-samples once with a larger maxNodes before concluding absence. wait_timeout messages describe near-matching nodes (same viewId/text/desc with different state), the foreground app, and whether any accessibility UI events arrived during the wait (Android). Optional sessionId/planRevision/basedOnState provide cancellation and stale-state protection. HarmonyOS returns control_unsupported for control steps.",
       inputSchema: {
         steps: z.array(z.object({
           action: z.enum(["tap", "long_press", "swipe", "key", "set_text", "wait_for", "assert"]),
@@ -1119,6 +1218,7 @@ export function createPhoneServer(config: PhoneBridgeConfig): McpServer {
           durationMs: z.number().int().min(50).max(10_000).optional(),
           key: z.enum(["back", "home", "recents", "notifications", "quick_settings"]).optional(),
           text: z.string().max(4096).optional().describe("Replacement text for action=set_text"),
+          verify: z.enum(["auto", "none"]).optional().describe("set_text accessibility verification (default auto); unverified is not an action failure"),
           commit: z.boolean().optional().describe("Mark an externally visible/non-idempotent action explicitly requested by the user"),
         })).min(1).max(50),
         timeoutMs: z.number().int().min(100).max(120_000).optional().describe("Global flow timeout (default 15000)"),

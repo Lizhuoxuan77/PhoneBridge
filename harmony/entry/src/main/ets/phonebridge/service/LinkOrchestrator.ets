@@ -16,6 +16,7 @@ import { listLocalIPv4, preferredLanIPv4 } from './Net';
 import { PairingManager } from './PairingManager';
 import { WriteApprovalManager } from './WriteApprovalManager';
 import { HarmonyScreenHandler } from '../media/HarmonyScreenHandler';
+import { HarmonyCastHandler } from '../media/HarmonyCastHandler';
 import { makeThumbnailJpeg } from '../media/HarmonyThumbnail';
 
 function errText(e: Object): string {
@@ -194,7 +195,9 @@ export class LinkOrchestrator {
           return decoder.decodeToString(bytes);
         },
         screen: HarmonyScreenHandler.get(),
-        makeThumbnail: makeThumbnailJpeg
+        makeThumbnail: makeThumbnailJpeg,
+        castEnabled: (): boolean => this.settings.castEnabled(),
+        cast: HarmonyCastHandler.get()
       };
       try {
         await lan.start(port, roots, this.settings.token(), this.deviceId, this.deviceName, pairing, validator, options);
@@ -309,6 +312,7 @@ export class LinkOrchestrator {
   }
 
   private teardownComponents(): void {
+    HarmonyCastHandler.get().closeActive();
     const owner = this.p2p;
     this.p2p = null;
     this.p2pPhase = P2pPhase.Off;

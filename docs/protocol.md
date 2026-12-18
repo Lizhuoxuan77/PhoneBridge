@@ -1,6 +1,6 @@
 # PhoneBridge 协议 v0.3
 
-状态：P0 + M1 + M2 + M3（弹窗配对 / 最近 / 缩略图 / 过滤 / 索引 / 文本编码与行范围 / 批量 zip / 收件箱 / 临时共享 / 审计 / 写入与回收站）+ `screen` 扩展（`GET /v1/screen` 当前界面快照：截图 + UI 树；Android 与 mock 提供无障碍 UI 树，HarmonyOS 仅截图）。手机端是服务端，电脑端 `phonebridge-mcp` 主动连接。
+状态：P0 + M1 + M2 + M3（弹窗配对 / 最近 / 缩略图 / 过滤 / 索引 / 文本编码与行范围 / 批量 zip / 收件箱 / 临时共享 / 审计 / 写入与回收站）+ `screen` 扩展（`GET /v1/screen` 当前界面快照：截图 + UI 树；Android 与 mock 提供无障碍 UI 树，HarmonyOS 仅截图）+ `cast` 扩展（`GET /v1/cast/stream` 连续 H.264 视频流，不使用截图轮询）。手机端是服务端，电脑端 `phonebridge-mcp` 主动连接。
 传输仍是同一局域网 + HTTP + Bearer 凭据（全局令牌或配对得到的设备令牌）；TLS / 证书固定见文末「保留与演进」。
 
 ## 1. 角色
@@ -20,7 +20,7 @@
 - 令牌有两种，服务端都接受：
   - **设备令牌**：配对时由手机按电脑发放（32 字节随机串），手机只存 SHA-256；可单台撤销（手机「已配对电脑」）。手机端由令牌反查电脑名，用于写入确认弹窗与审计。
   - **旧全局令牌**：App「高级（手动连接）」展示，兼容 mock / 旧版客户端。
-- 请求/响应均为 UTF-8 JSON（文件内容 `fs/content`、`fs/thumbnail`、`fs/zip` 返回原始字节）。连接短连接即可（`Connection: close`）。
+- 请求/响应均为 UTF-8 JSON（文件内容 `fs/content`、`fs/thumbnail`、`fs/zip` 返回原始字节；`cast/stream` 返回 PBV1 视频帧流）。普通连接使用短连接（`Connection: close`）；`/v1/cast/stream` 例外，保持长连接直到任一端停止。
 - 请求体上限：JSON 请求 ≤ 16 KiB；`PUT /v1/fs/content` ≤ `limits.maxWriteBytes`（64 MiB）。超限返回 `413 too_large`。
 - 非 GET 请求：
   - 已实现的写/动作路由按 §6.10–§6.12 处理（成功 = `200` 立即结果，或 `202` + `{status:"pending", approvalId}` 等待手机确认）；读取权限为「询问」时读请求同样可能返回 `202` 待审批（§6.14）。
@@ -74,6 +74,10 @@
 | 403 | `write_denied` | 该根写入权限为「禁止」（`writeMode=deny`） |
 | 403 | `read_denied` | 该根读取权限为「禁止」（`readMode=deny`） |
 | 403 | `screen_disabled` | 手机无法提供界面快照：Android 无障碍服务未启用/未连接；鸿蒙端未授予截屏权限 |
+| 403 | `cast_disabled` / `cast_unsupported` | 实时投屏功能开关关闭或当前平台不支持；不得静默降级为截图轮询 |
+| 403 | `cast_denied` | 用户拒绝本次系统屏幕采集授权 |
+| 409 | `cast_busy` | 同一手机已有活动投屏会话或待确认授权请求 |
+| 504 | `cast_timeout` | 等待用户完成系统投屏授权超时 |
 | 403 | `read_needs_approval` | 该根读取权限为「询问」但审批通道不可用（正常不会出现） |
 | 404 | `not_found` | 路径/路由不存在 |
 | 405 | `method_not_allowed` | 方法不支持 |
@@ -110,6 +114,7 @@
     "writes": true,
     "screen": true,
     "control": true,
+    "cast": true,
     "textEncodings": ["utf-8", "gbk", "utf-16le", "utf-16be"]
   },
   "roots": [
@@ -138,6 +143,7 @@
 - `capabilities.index` 反映搜索索引是否开启。
 - `capabilities.screen`：当前能否提供 `/v1/screen` 界面快照（Android 端无障碍服务已启用且已连接时为 `true`；mock 由 `--screen on|off` 控制；HarmonyOS 端已授予截屏权限时为 `true`）。
 - `capabilities.control`：当前能否执行 `/v1/control`。Android 需同时开启系统无障碍服务与 App「允许电脑操控」（默认关闭）；HarmonyOS 恒为 `false`；mock 由 `--control on|off` 控制。
+- `capabilities.cast`：当前是否允许 MCP 请求 `/v1/cast/stream`。Android/HarmonyOS 由 App「实时投屏」功能开关决定；开关本身不启动采集，实际视频流由 `cast_start` 触发系统授权后创建。mock 由 `--cast on|off` 控制。该能力与 `screen` 截图授权相互独立。
 - `sessionExpiresAtMs`：仅在临时共享（1 小时后自动停）启用时出现，Unix 毫秒。
 
 ### 6.2 `GET /v1/fs/list`
@@ -470,6 +476,40 @@ Content-Type: application/json
 
 所有模型侧快照入口支持 PC 端投影参数 `clickableOnly/includeWindows/nodes=changed`；changed 相对该设备上一次返回给模型的快照计算，附 `removedNodes` 和 `projection` 统计。会话内部仍保存完整原始树，条件匹配、context/state 与 diff 不使用裁剪树。`control/control_batch` 通过 `screenOptions` 同时设置采集与投影参数。
 
+### 6.18 连续实时投屏 `GET /v1/cast/stream`（cast 扩展）
+
+Bearer 鉴权与 `/v1/screen` 相同，不使用文件夹权限。该端点输出**连续硬件编码 H.264**，不调用 `/v1/screen`、不轮询截图、不保存 MP4，也不把视频帧送入模型上下文。
+
+查询参数：`maxWidth`（默认 720，320..1920）、`fps`（默认 15，1..30）、`bitrate`（默认 2000000 bit/s，250000..12000000）。每部手机同时只允许一个会话；功能关闭返回 `403 cast_disabled`，用户拒绝返回 `403 cast_denied`，授权超时返回 `504 cast_timeout`，已有会话或待确认请求返回 `409 cast_busy`，参数错误返回 `400 bad_request`。
+
+成功立即返回 `200` 并保持长连接：
+
+```http
+Content-Type: application/x-phonebridge-h264
+X-PhoneBridge-Screen-Width: 1280
+X-PhoneBridge-Screen-Height: 2856
+Cache-Control: no-store
+```
+
+响应体为 PBV1 帧序列。每帧包含 32 字节大端头和 Annex B H.264 负载：
+
+| 偏移 | 类型 | 字段 |
+|---|---|---|
+| 0 | 4 字节 | magic `PBV1` |
+| 4 | uint16 | 头长度，固定 32 |
+| 6 | uint16 | flags：bit0 `CODEC_CONFIG`，bit1 `KEY_FRAME` |
+| 8 / 12 | uint32 | 编码宽度 / 高度 |
+| 16 | int64 | presentationTimeUs |
+| 24 | uint32 | 从 0 开始的帧序号 |
+| 28 | uint32 | 负载字节数，最大 8 MiB |
+| 32 | bytes | Annex B NAL 单元；config 帧含 SPS/PPS |
+
+`DELETE /v1/cast/stream` 显式停止当前会话，幂等返回 `200 {"ok":true}`；MCP 停止时优先调用它，客户端断开 HTTP 作为兜底，两者都必须释放采集与编码器。SPS/PPS 可来自独立 config 帧，也可来自关键帧内的 NAL 单元，接收端两种形式都必须处理。
+
+- **Android**：`MediaProjection → VirtualDisplay → MediaCodec Surface H.264`。App「设置 → 实时投屏」只是持久功能允许开关；GET 请求到达后才拉起系统授权（后台同时发高优先级通知），等待用户同意后创建会话。每次新会话都重新走授权流程，是否展示确认弹窗由系统决定；关闭功能开关会停止当前会话。
+- **HarmonyOS**：Native `AVScreenCapture → Surface VideoEncoder H.264`，经线程安全 N-API 回调交给 ArkTS HTTP 长连接。系统授权在启动采集时弹出；不提供电脑手势注入。
+- **PC / Viewer**：`phonebridge-mcp` 解 PBV1、保留 SPS/PPS，并把视频样本转成 AVCC，通过仅监听 `127.0.0.1` 的 WebSocket 发给本地 Viewer；浏览器使用 WebCodecs 解码。`viewerUrl` 含随机会话凭证，不包含手机长期 Bearer 令牌。Android 的 Viewer 点击/滑动/按键经归一化坐标映射后复用 `/v1/control`；是否允许由 `control` 参数和手机操控权限共同决定。
+
 ## 7. 设备自动发现（UDP 广播，已实现）
 
 - 端口 UDP `8788`（`PHONEBRIDGE_DISCOVERY_PORT` 可覆盖）。探测包：`PHONEBRIDGE_DISCOVER 1`。
@@ -522,6 +562,9 @@ mDNS（`_phonebridge._tcp`）规划在后续版本。
 | `phonebridge_automate` | `steps[]`, `timeoutMs?`, `pollMs?`, `returnScreen?`, `returnSnapshot?`, `finalSettleMs?`, `screenOptions?`, 会话/状态/上下文/帧年龄保护, `device?` | MCP 内闭环执行语义 UI 流程；目标解析、条件等待、断言、输入聚焦、紧凑结果；复用既有 screen/control 路由，控制步骤仅 Android |
 | `phonebridge_control` | 原控制参数 + `returnScreen?`, `settleMs?`, `waitFor?`, `screenOptions?`, 会话/状态/上下文/帧年龄/过期保护, `device?` | 执行 Android 控制；默认不取图；支持会话版本、旧采样/语义状态与过期保护 |
 | `phonebridge_control_batch` | `actions[]`, `returnScreen?`, `screenOptions?`, `stopOnError?`, `continueOnExpired?`, 会话/状态/上下文/帧年龄保护, `device?` | 一次调用串行执行 1..50 个已知 `/v1/control` 动作；最终/逐步/不取图；取消跳过未执行动作 |
+| `phonebridge_cast_start` | `maxWidth?`, `fps?`, `bitrate?`, `control?`, `device?` | 启动连续 H.264 投屏，返回 `sessionId/viewerUrl/state`；Agent 应立即把 `viewerUrl` 作为网页预览打开 |
+| `phonebridge_cast_status` | `sessionId` | 只读 PC 缓存中的连接状态、帧数、字节数、尺寸与错误，不访问手机 |
+| `phonebridge_cast_stop` | `sessionId` | 中断视频流、关闭 Viewer WebSocket 并释放手机采集/编码资源 |
 | `phonebridge_read_text` | `path`, `offset?`, `limit?`, `encoding?`, `lines?`, `device?` | 小文本内联返回，支持 GBK/UTF-16 与行范围；二进制或超大文件报错并提示 `phonebridge_fetch` |
 | `phonebridge_fetch` | `path?` 或 `paths[]`, `dest?`, `ifChanged?`, `device?` | 单文件或批量（≤20）流式下载到工作区；`ifChanged` 默认 true |
 | `phonebridge_fetch_many` | `paths[]`(1..20), `zip?`, `destDir?`, `ifChanged?`, `device?` | 批量下载；`zip:true` 时手机打包 zip 并解包到 `destDir`，返回逐文件 `{name,localPath,size,sha256}`；`zip:false` 时逐项结果 + 失败清单 |
